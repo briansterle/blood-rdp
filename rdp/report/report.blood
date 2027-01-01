@@ -21,6 +21,8 @@ pub enum Why {
     PasswordExpired
     /// The account exists, but may not log on now or here.
     AccountRefused
+    /// The server gives out licenses, and has none left.
+    Unlicensed
     /// The server insists on something this client does not do.
     Unsupported
     /// Anything else. Only the text says more.

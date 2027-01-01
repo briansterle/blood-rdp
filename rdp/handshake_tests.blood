@@ -1,5 +1,7 @@
 namespace rdp
 
+const NO_SEEDS: LicenseSeeds = LicenseSeeds { random: [0; 32], secret: [0; 48] }
+
 enum ClientEnd { Running(ClientHandshake), Active(Session) }
 enum ServerEnd { Running(ServerHandshake), Active(Session, ClientInfo) }
 
@@ -16,7 +18,7 @@ priv fn whole(rx: [u8]) -> Option<u64> fails { Error } {
 priv fn connect(move options: ClientOptions, server: ServerOptions) -> (Session, Session, ClientInfo, u64) fails { Error } {
     let up: Vec<u8> = []
     let down: Vec<u8> = []
-    let client: ClientEnd = .Running(ClientHandshake.start(move options, mut up))
+    let client: ClientEnd = .Running(ClientHandshake.start(move options, NO_SEEDS.clone(), mut up))
     let host: ServerEnd = .Running(ServerHandshake.new(server))
     let flights: u64 = 0
     while flights < 20 {
@@ -99,7 +101,7 @@ test "a server that requires NLA turns TLS-only clients down" {
 
 test "a handshake never traps when the peer sends garbage at any point" (seed: u64, mut tape: std.Tape) {
     let tx: Vec<u8> = []
-    let client: Option<ClientHandshake> = .Some(ClientHandshake.start(options(Offer {}), mut tx).secured(mut tx))
+    let client: Option<ClientHandshake> = .Some(ClientHandshake.start(options(Offer {}), NO_SEEDS.clone(), mut tx).secured(mut tx))
     let server: Option<ServerHandshake> = .Some(ServerHandshake.new(ServerOptions {}).secured())
     for _ in 0..4u64 {
         let pdu: Vec<u8> = [3, 0, 0, 40, 2, 0xF0, 0x80, (tape.pick(64) * 4).to_u8()]

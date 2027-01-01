@@ -21,6 +21,7 @@ pub fn advise(pc: Computer, reason: Reason) -> Advice {
         .Session(.LoginRequired) => Advice { title: "$name needs a user name and password", text: "Try again and fill in both.", login: true },
         .Session(.WrongLogin) => Advice { title: "$name did not accept the login", text: "Check the user name and the password. For an account of a domain, write DOMAIN\\user.", login: true },
         .Session(.PasswordExpired) => Advice { title: "Your password has expired", text: "Change it on the PC itself or on another computer that uses the same account, then try again.", login: true },
+        .Session(.Unlicensed) => Advice { title: "$name has no license for this computer", text: "The PC needs a license for each computer or user that connects, and has none left. Ask its administrator.", login: false },
         .Session(.AccountRefused) => Advice { title: "$name did not let you in", text: "The password may be right, but the PC does not accept this account now. Ask its administrator, or use another account.", login: true },
         .Session(.Unsupported) => Advice { title: "$name refused the connection", text: "The PC requires something that Blood-RDP does not support." },
         .Session(.Other) => Advice { title: "Unable to connect to $name", text: "Something went wrong with the session. Try again, or check the settings of this PC." },

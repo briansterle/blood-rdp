@@ -38,6 +38,8 @@ pub enum Error {
     /// The peer needs something this implementation leaves out on purpose.
     Unsupported { part: Part },
     Refused(Refusal),
+    /// The server has no license for this client ([MS-RDPBCGR] 2.2.1.12.1.3).
+    Unlicensed { code: u32 },
 }
 
 pub fn Refusal.code(r: Refusal) -> u32 {

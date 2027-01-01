@@ -40,12 +40,6 @@ test "logon details survive the wire" {
     assert ClientInfo.decode(wire)? == sent
 }
 
-test "a granted license is recognized" {
-    let wire: Vec<u8> = []
-    push_license_granted(mut wire)
-    assert License.decode(wire)? == .Granted
-}
-
 test "input events survive the fast path in any batch size" {
     let kinds: [Input; 9] = [
         .Scancode { code: 0x1E, extended: false, key: .Down }, .Scancode { code: 0x48, extended: true, key: .Up },
@@ -93,7 +87,7 @@ test "no session decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape)
     let _ = try Share.decode(wire)
     let _ = try Capabilities.decode(wire)
     let _ = try ClientInfo.decode(wire)
-    let _ = try License.decode(wire)
+    let _ = try LicenseMessage.decode(wire)
     let _ = try decode_slow_input(wire, mut events)
     if (Frame.peek(wire) ?? .Incomplete) is .Fast { head, .. } { let _ = try decode_input(wire, head, mut events) }
 }

@@ -55,6 +55,8 @@ priv struct Surroundings {
     password: str
     /// Where the certificates of known servers are kept.
     folder: str
+    /// What this computer is called.
+    computer: str
     /// The keyboard's layout, by the number that Windows has for it.
     keyboard: u32
 }
@@ -72,7 +74,17 @@ const MAX_PASSWORD: u64 = 512
 
 priv fn surroundings(args: Cli, keyboard: u32) -> Surroundings needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
     let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
-    Surroundings { password: find_password(args)?, folder, keyboard }
+    Surroundings { password: find_password(args)?, folder, computer: computer_name(), keyboard }
+}
+
+/// This computer's name as Windows would have it, which ends at the first dot and after 15 letters.
+priv fn computer_name() -> str needs { std.sys.Env } {
+    let name = ""
+    for c in (std.sys.Env.hostname() ?? "").chars() {
+        if c == '.' || name.len() >= 15 { break }
+        if c < 0x80 { name.push_char(c) }
+    }
+    if name.is_empty() { "blood-rdp" } else { name }
 }
 
 /// How long connecting may take, in milliseconds.
@@ -80,19 +92,30 @@ priv fn limit_of(args: Cli) -> u64 { args.timeout.saturating_mul(1000) }
 
 /// Connects, unless the server's certificate changed since it was first seen.
 priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let Surroundings { password, folder, keyboard } = around.clone()
+    let licenses = read_licenses(around.folder) ?? []
+    let any = !licenses.is_empty()
+    connect_with(args, around, size, limit_ms, licenses) catch {
+        // A server may not like the license that another one gave, and gives a new one to those who have none.
+        rdp.Error.Unlicensed { .. } if any => connect_with(args, around, size, limit_ms, [])?,
+        e => fail e,
+    }
+}
+
+priv fn connect_with(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64, move licenses: Vec<rdp.License>) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    let Surroundings { password, folder, computer, keyboard } = around.clone()
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
         data: rdp.ClientData {
             width: size.width
             height: size.height
-            name: "blood-rdp"
+            name: computer
             keyboard_layout: keyboard
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
             channels: channels(args)
         }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
+        licenses
     }
     let server = "${args.host}:${args.port}"
     let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
@@ -121,6 +144,9 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
             replace_pin(folder, server, fingerprint) catch { _ => fail Stop { message: "cannot write $folder/known_hosts" } }
         }
         .Some(_) => {}
+    }
+    if client.session.license is .Some(license) {
+        keep_license(folder, license) catch { _ => std.sys.Stdio.eprintln("cannot write $folder/licenses: the server will give this computer another license next time") }
     }
     client
 }
@@ -250,6 +276,7 @@ priv fn attempt(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
         rdp.nla.Error.Denied(denial) => fail Stop { message: "the network came back, but the server refused the login: $denial" },
         rdp.nla.Error.Intercepted | rdp.nla.Error.Tampered | rdp.nla.Error.Unsupported => fail Stop { message: "the network came back, but the login is not safe any more" },
         rdp.Error.Refused(refusal) => fail Stop { message: "the network came back, but the server refused: $refusal" },
+        rdp.Error.Unlicensed { .. } => fail Stop { message: "the network came back, but the server has no license for this computer" },
         rdp.Error.Truncated { .. } | rdp.Error.Malformed { .. } | rdp.Error.Unsupported { .. } => fail Stop { message: "the network came back, but the server broke the protocol" },
         Stop { message, event } => fail Stop { message, event },
     }
@@ -329,7 +356,7 @@ priv fn run(args: Cli, move client: rdp.client.Client, mut window: rdp.window.Wi
 
 /// Carries everything between the window and the server until the user closes the window.
 priv fn talk(args: Cli, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
-    client.share(names, "blood-rdp")
+    client.share(names)
     client.stop_waiting()?
     if args.no_sound { client.refuse_sound() }
     let waits_for_room = false
@@ -430,6 +457,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             rdp.link.Error.Tls(e) => complain(args, .Insecure, "TLS failed: $e"),
             rdp.Error.Refused(.NlaRequired) => complain(args, .LoginRequired, "the server wants a user name and a password: give -u, and the password when asked or in BLOOD_RDP_PASSWORD"),
             rdp.Error.Refused(refusal) => complain(args, .Unsupported, "the server refused: $refusal"),
+            rdp.Error.Unlicensed { code } => complain(args, .Unlicensed, "the server has no license for this computer (error $code)"),
             rdp.Error.Truncated { at } => complain(args, .Other, "the server sent a PDU cut short at byte $at"),
             rdp.Error.Malformed { part } => complain(args, .Other, "the server broke the protocol in $part"),
             rdp.Error.Unsupported { part } => complain(args, .Unsupported, "the server needs an unsupported feature of $part"),

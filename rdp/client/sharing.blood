@@ -96,9 +96,9 @@ fn Sharing.push_piece(mut s: Sharing, from: rdp.Sender, mut tx: Vec<u8>) {
 }
 
 /// Offers folders by these `names` to the server.
-pub fn Client.share(mut c: Client, names: [str], computer: str) {
+pub fn Client.share(mut c: Client, names: [str]) {
     for channel in c.session.channels {
-        if channel.name == rdp.DRIVE_CHANNEL { c.sharing = Sharing.new(.Some(channel.id), names.to_vec(), computer) }
+        if channel.name == rdp.DRIVE_CHANNEL { c.sharing = Sharing.new(.Some(channel.id), names.to_vec(), c.computer) }
     }
 }
 

@@ -45,8 +45,8 @@ test "digests match RFC 1320, RFC 2202 and the usual RC4 vector" {
     assert std.enc.hex_str(md4(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")) == "e33b4ddc9c38f2199c3e7b164fcc0536"
     assert std.enc.hex_str(hmac_md5(b"Jefe", b"what do ya want for nothing?")) == "750c783e6ab0b503eaa86e310a5db738"
     let text = b"Plaintext".to_vec()
-    let stream = rc4(b"Key")
-    rc4_apply(mut stream, mut text)
+    let stream = rdp.Rc4.new(b"Key")
+    stream.apply(mut text)
     assert std.enc.hex_str(text) == "bbf316e8d940af0ad3"
 }
 

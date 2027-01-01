@@ -1,0 +1,339 @@
+/// Licenses for Remote Desktop Services ([MS-RDPELE]). Such a server asks each client for one. A new client
+/// gets its license from the server, keeps it, and shows it the next time.
+namespace rdp
+
+const SEC_LICENSE: u16 = 0x0080
+
+/// The randomness that goes into the keys for one talk about licenses.
+pub struct LicenseSeeds { pub random: [u8; 32], pub secret: [u8; 48] }
+
+/// A license that a server gave this client.
+@derive(Eq, Show)
+pub struct License {
+    /// Names the product and its maker, in hexadecimal. Any server that asks for the same takes the license.
+    pub subject: str
+    pub bytes: Vec<u8>
+}
+
+/// Who asks for a license.
+pub struct Licensee {
+    pub user: str
+    pub computer: str
+    pub seeds: LicenseSeeds
+    /// The licenses it was given before.
+    pub held: Vec<License>
+}
+
+/// How far the talk has come.
+pub enum Licensing {
+    Waiting,
+    Talking { keys: LicenseKeys, subject: str },
+}
+
+pub enum LicenseProgress {
+    Continue(Licensing),
+    /// The server is satisfied, and may have given a new license.
+    Done(Option<License>),
+}
+
+/// What a server says about licenses.
+pub enum LicenseMessage {
+    Request { random: [u8; 32], subject: str, key: RsaKey },
+    Challenge(Sealed),
+    Issued(Sealed),
+    /// Nothing more is needed.
+    Satisfied,
+    Again,
+    Refused { code: u32 },
+}
+
+/// Encrypted data, and the checksum of what is in it.
+pub struct Sealed { bytes: Vec<u8>, mac: [u8; 16] }
+
+pub fn LicenseMessage.decode(payload: [u8]) -> LicenseMessage fails { Error } {
+    let r = Reader.new(payload)
+    if r.u16_le()? & SEC_LICENSE == 0 { fail Error.Malformed { part: .License } }
+    r.skip(2)?
+    let kind = r.u8()?
+    r.skip(3)?
+    match kind {
+        0x01 => {
+            let random: [u8; 32] = [0; 32]
+            random.copy_from(r.take(32)?)
+            r.skip(4)? // the product's version
+            let names: Vec<u8> = []
+            for _ in 0..2u64 { names.push_bytes(r.counted()?) }
+            let _ = r.blob()? // ways to exchange keys, of which there is only one
+            let key = RsaKey.of_server(r.blob()?)?
+            for _ in 0..r.u32_le()? { names.push_bytes(r.blob()?) }
+            .Request { random, subject: std.enc.hex_str(std.crypto.sha256(names)), key }
+        }
+        0x02 => {
+            r.skip(4)?
+            .Challenge(r.sealed()?)
+        }
+        0x03 | 0x04 => .Issued(r.sealed()?),
+        0xFF => {
+            let code = r.u32_le()?
+            match (code, r.u32_le()?) {
+                (7, _) | (_, 2) => .Satisfied,
+                (_, 3) => .Again,
+                _ => .Refused { code },
+            }
+        }
+        _ => fail Error.Malformed { part: .License },
+    }
+}
+
+/// Bytes after their length.
+priv fn Reader.counted(mut r: Reader) -> [u8] fails { Error } { r.take(r.u32_le()?.to_u64())? }
+
+/// The bytes of a LICENSE_BINARY_BLOB. Old servers give some of them wrong types, so nobody checks these.
+priv fn Reader.blob(mut r: Reader) -> [u8] fails { Error } {
+    r.skip(2)?
+    r.take(r.u16_le()?.to_u64())?
+}
+
+priv fn Reader.sealed(mut r: Reader) -> Sealed fails { Error } {
+    let bytes = r.blob()?.to_vec()
+    let mac: [u8; 16] = [0; 16]
+    mac.copy_from(r.take(16)?)
+    Sealed { bytes, mac }
+}
+
+priv fn push_blob(mut out: Vec<u8>, kind: u16, bytes: [u8]) {
+    out.push_u16_le(kind)
+    out.push_u16_le(bytes.len().to_u16())
+    out.push_bytes(bytes)
+}
+
+/// Appends the payload that tells a client it needs no license.
+pub fn push_license_granted(mut out: Vec<u8>) {
+    push_license_message(mut out, 0xFF, 0x03, b"\x07\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00")
+}
+
+priv fn push_license_message(mut out: Vec<u8>, kind: u8, flags: u8, body: [u8]) {
+    out.push_u16_le(SEC_LICENSE)
+    out.push_u16_le(0)
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u16_le((body.len() + 4).to_u16())
+    out.push_bytes(body)
+}
+
+const ENCRYPTED: u16 = 9
+/// Longest license to keep, and longest challenge to answer. Real ones have a few thousand and a few bytes.
+const MAX_LICENSE: u64 = 0x2000
+const MAX_CHALLENGE: u64 = 0x400
+/// Windows, as the license server counts clients of its own kind.
+const PLATFORM: u32 = 0x0401_0000
+
+/// Takes one message of the server, and appends the answer that it calls for.
+pub fn Licensing.step(move state: Licensing, who: Licensee, payload: [u8], mut answer: Vec<u8>) -> LicenseProgress fails { Error } {
+    let body: Vec<u8> = []
+    match (LicenseMessage.decode(payload)?, move state) {
+        (.Satisfied, _) => .Done(.None),
+        (.Again, _) => .Continue(.Waiting),
+        (.Refused { code }, _) => fail Error.Unlicensed { code },
+        (.Request { random, subject, key }, .Waiting) => {
+            let keys = LicenseKeys.derive(who.seeds, random)
+            body.push_u32_le(1) // RSA
+            body.push_u32_le(PLATFORM)
+            body.push_bytes(who.seeds.random)
+            push_blob(mut body, 2, key.encrypt(who.seeds.secret))
+            let kind: u8 = if who.find(subject) is .Some(license) {
+                push_blob(mut body, 1, license.bytes)
+                push_blob(mut body, ENCRYPTED, keys.cipher(who.hardware()))
+                body.push_bytes(keys.checksum(who.hardware()))
+                0x12
+            } else {
+                push_blob(mut body, 15, std.bytes.of_str("${who.user}\0"))
+                push_blob(mut body, 16, std.bytes.of_str("${who.computer}\0"))
+                0x13
+            }
+            push_license_message(mut answer, kind, 0x83, body)
+            .Continue(.Talking { keys, subject })
+        }
+        (.Challenge(sealed), .Talking { keys, subject }) => {
+            let challenge = keys.open(sealed)?
+            if challenge.len() > MAX_CHALLENGE { fail Error.Unsupported { part: .License } }
+            let proof: Vec<u8> = []
+            for field in [0x0100u16, 0xFF00, 3, challenge.len().to_u16()] { proof.push_u16_le(field) }
+            proof.push_bytes(challenge)
+            push_blob(mut body, ENCRYPTED, keys.cipher(proof))
+            push_blob(mut body, ENCRYPTED, keys.cipher(who.hardware()))
+            proof.push_bytes(who.hardware())
+            body.push_bytes(keys.checksum(proof))
+            push_license_message(mut answer, 0x15, 0x83, body)
+            .Continue(.Talking { keys, subject })
+        }
+        (.Issued(sealed), .Talking { keys, subject }) => {
+            let opened = keys.open(sealed)?
+            let r = Reader.new(opened)
+            r.skip(4)?
+            for _ in 0..3u64 { let _ = r.counted()? } // whom it is for, which the request has said
+            .Done(.Some(License { subject, bytes: r.counted()?.to_vec() }))
+        }
+        _ => fail Error.Malformed { part: .License },
+    }
+}
+
+/// The license it has for a product.
+priv fn Licensee.find(who: Licensee, subject: str) -> Option<License> {
+    for license in who.held {
+        if license.subject == subject && license.bytes.len() <= MAX_LICENSE { return .Some(license.clone()) }
+    }
+    .None
+}
+
+/// What the license is bound to. It must stay the same, or this computer uses up one license after the other.
+priv fn Licensee.hardware(who: Licensee) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(PLATFORM)
+    out.push_bytes(std.crypto.md5(std.bytes.of_str(who.computer)))
+    out
+}
+
+@derive(Copy)
+pub struct LicenseKeys { salt: [u8; 16], key: [u8; 16] }
+
+/// 48 bytes that only those who know `secret` can make ([MS-RDPELE] 5.1.3).
+priv fn stretched(secret: [u8], first: [u8], second: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for label in ["A", "BB", "CCC"] {
+        let inner = std.bytes.of_str(label)
+        for part in [secret, first, second] { inner.push_bytes(part) }
+        let outer = secret.to_vec()
+        outer.push_bytes(std.crypto.sha1(inner))
+        out.push_bytes(std.crypto.md5(outer))
+    }
+    out
+}
+
+priv fn LicenseKeys.derive(seeds: LicenseSeeds, server: [u8; 32]) -> LicenseKeys {
+    let master = stretched(seeds.secret, seeds.random, server)
+    let blob = stretched(master, server, seeds.random)
+    let salt: [u8; 16] = [0; 16]
+    salt.copy_from(blob.view_range(0, 16))
+    let rest = blob.view_range(16, 32).to_vec()
+    for part in [seeds.random, server] { rest.push_bytes(part) }
+    LicenseKeys { salt, key: std.crypto.md5(rest) }
+}
+
+priv fn LicenseKeys.checksum(k: LicenseKeys, data: [u8]) -> [u8; 16] {
+    let inner = k.salt.to_vec()
+    inner.resize_u8(56, 0x36)
+    inner.push_u32_le(data.len().to_u32())
+    inner.push_bytes(data)
+    let outer = k.salt.to_vec()
+    outer.resize_u8(64, 0x5C)
+    outer.push_bytes(std.crypto.sha1(inner))
+    std.crypto.md5(outer)
+}
+
+/// Encrypts or decrypts. Each piece of data starts the key stream anew.
+priv fn LicenseKeys.cipher(k: LicenseKeys, data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    let stream = Rc4.new(k.key)
+    stream.apply(mut out)
+    out
+}
+
+priv fn LicenseKeys.open(k: LicenseKeys, sealed: Sealed) -> Vec<u8> fails { Error } {
+    let data = k.cipher(sealed.bytes)
+    if !std.crypto.ct_eq(k.checksum(data), sealed.mac) { fail Error.Malformed { part: .License } }
+    data
+}
+
+/// The public key in a server's certificate for licenses. The certificate itself proves nothing that TLS has
+/// not proved already.
+pub struct RsaKey { modulus: std.bigint.BigInt, exponent: u32, size: u64 }
+
+/// Sizes of a modulus in bytes that a server may use.
+const MIN_MODULUS: u64 = 64
+const MAX_MODULUS: u64 = 512
+
+priv fn RsaKey.of_server(certificate: [u8]) -> RsaKey fails { Error } {
+    let r = Reader.new(certificate)
+    match r.u32_le()? & 0x7FFF_FFFF {
+        // Microsoft's own form ([MS-RDPBCGR] 2.2.1.4.3.1.1)
+        1 => {
+            r.skip(12)?
+            if r.take(4)? != b"RSA1" { fail Error.Malformed { part: .License } }
+            let size = r.u32_le()?.to_u64()
+            r.skip(8)?
+            let exponent = r.u32_le()?
+            RsaKey.new(r.take(size)?.to_vec(), exponent)?
+        }
+        // A chain of X.509 certificates, of which the last is the server's
+        2 => {
+            let last: [u8] = []
+            for _ in 0..r.u32_le()? { last = r.counted()? }
+            RsaKey.of_x509(last)?
+        }
+        _ => fail Error.Unsupported { part: .License },
+    }
+}
+
+const SEQUENCE: u8 = 0x30
+const INTEGER: u8 = 0x02
+
+priv fn RsaKey.of_x509(certificate: [u8]) -> RsaKey fails { Error } {
+    let whole = Reader.new(certificate)
+    let signed = Reader.new(whole.ber(SEQUENCE)?)
+    let body = Reader.new(signed.ber(SEQUENCE)?)
+    let _ = body.ber_optional(0xA0)? // version
+    let _ = body.ber(INTEGER)? // serial number
+    for _ in 0..4u64 { let _ = body.ber(SEQUENCE)? } // signature, issuer, validity, subject
+    let info = Reader.new(body.ber(SEQUENCE)?)
+    // These certificates name the wrong algorithm, so it says nothing.
+    let _ = info.ber(SEQUENCE)?
+    let bits = Reader.new(info.ber(0x03)?)
+    bits.skip(1)?
+    let numbers = Reader.new(bits.ber(SEQUENCE)?)
+    let modulus = numbers.ber(INTEGER)?.to_vec()
+    modulus.reverse()
+    let exponent = numbers.ber_uint()?
+    if exponent > 0xFFFF_FFFF { fail Error.Unsupported { part: .License } }
+    RsaKey.new(modulus, exponent.to_u32())?
+}
+
+/// A key from its modulus, lowest byte first.
+priv fn RsaKey.new(move modulus: Vec<u8>, exponent: u32) -> RsaKey fails { Error } {
+    while modulus.len() > 0 && modulus[modulus.len() - 1] == 0 { modulus.truncate(modulus.len() - 1) }
+    let size = modulus.len()
+    if size < MIN_MODULUS || size > MAX_MODULUS { fail Error.Unsupported { part: .License } }
+    RsaKey { modulus: number(modulus), exponent, size }
+}
+
+/// A secret that only the server can read, as long as the modulus and eight zeros after it.
+priv fn RsaKey.encrypt(k: RsaKey, secret: [u8]) -> Vec<u8> {
+    let out = bytes_of(power(number(secret), k.exponent, k.modulus))
+    out.resize_u8(k.size + 8, 0)
+    out
+}
+
+/// The number in `bytes`, lowest first.
+priv fn number(bytes: [u8]) -> std.bigint.BigInt {
+    let digits = bytes.to_vec()
+    digits.reverse()
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(digits), 16) ?? std.bigint.BigInt.zero()
+}
+
+/// The bytes of a number that is not negative, lowest first.
+priv fn bytes_of(n: std.bigint.BigInt) -> Vec<u8> {
+    let digits = n.to_str_radix(16)
+    let out = std.enc.hex_decode_vec(if digits.len() % 2 == 1 { "0$digits" } else { digits }) ?? []
+    out.reverse()
+    out
+}
+
+/// `base` to the power of `exponent`, modulo `modulus`, which is not zero.
+priv fn power(base: std.bigint.BigInt, exponent: u32, modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result = std.bigint.BigInt.one()
+    for bit in 0..32u32 {
+        result = result.mul(result).rem(modulus) ?? std.bigint.BigInt.zero()
+        if (exponent >> (31 - bit)) & 1 == 1 { result = result.mul(base).rem(modulus) ?? std.bigint.BigInt.zero() }
+    }
+    result
+}

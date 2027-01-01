@@ -165,8 +165,8 @@ priv fn prove(login: Login, host: str, negotiate: [u8], challenge: [u8], client_
     let signature = hmac_md5(key, joined([server.nonce, blob]))
     let response = joined([signature, blob])
     let wrapped = session.to_vec()
-    let stream = rc4(hmac_md5(key, signature))
-    rc4_apply(mut stream, mut wrapped)
+    let stream = rdp.Rc4.new(hmac_md5(key, signature))
+    stream.apply(mut wrapped)
 
     let domain: Vec<u8> = []
     rdp.push_utf16(mut domain, login.domain)
@@ -234,9 +234,9 @@ priv fn verify(claim: Claim, hash: NtHash, negotiate: [u8], challenge: [u8], non
     let signature = hmac_md5(key, joined([nonce, response[16..]]))
     if !std.crypto.ct_eq(signature, response[0..16]) { fail Error.Denied(.WrongPassword) }
     let session: [u8; 16] = [0; 16]
-    let stream = rc4(hmac_md5(key, signature))
+    let stream = rdp.Rc4.new(hmac_md5(key, signature))
     let unwrapped = claim.wrapped.clone()
-    rc4_apply(mut stream, mut unwrapped)
+    stream.apply(mut unwrapped)
     for i in 0..16u64 { session[i] = unwrapped[i] }
     // The signature covers this flag, so nobody can strip the check on the way.
     let flags = find_pair(response[44..], PAIR_FLAGS)? ?? []

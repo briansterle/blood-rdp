@@ -51,33 +51,3 @@ priv fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] requires key.len() <= 64 {
     outer.push_bytes(std.crypto.md5(inner))
     std.crypto.md5(outer)
 }
-
-priv struct Rc4 { state: [u8; 256], i: u8, j: u8 }
-
-@overflow(wrap)
-priv fn rc4(key: [u8]) -> Rc4 requires key.len() > 0 {
-    let state: [u8; 256] = [0; 256]
-    for i in 0..256u64 { state[i] = i.to_u8() }
-    let j: u8 = 0
-    for i in 0..256u64 {
-        j = j + state[i] + key[i % key.len()]
-        let held = state[i]
-        state[i] = state[j.to_u64()]
-        state[j.to_u64()] = held
-    }
-    Rc4 { state, i: 0, j: 0 }
-}
-
-/// Encrypts or decrypts `data` in place, and moves the key stream on.
-@overflow(wrap)
-priv fn rc4_apply(mut r: Rc4, mut data: [u8]) {
-    for at in 0..data.len() {
-        r.i = r.i + 1
-        let a = r.state[r.i.to_u64()]
-        r.j = r.j + a
-        let b = r.state[r.j.to_u64()]
-        r.state[r.i.to_u64()] = b
-        r.state[r.j.to_u64()] = a
-        data[at] = data[at] ^ r.state[(a + b).to_u64()]
-    }
-}

@@ -209,6 +209,7 @@ priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u
         rdp.Error.Truncated { at } => gave_up("PDU cut short at byte $at"),
         rdp.Error.Malformed { part } => gave_up("broken $part"),
         rdp.Error.Unsupported { part } => gave_up("unsupported $part"),
+        rdp.Error.Unlicensed { code } => gave_up("license error $code"),
     }
     if totals.is_in { let _ = present.fetch_sub(1, .Relaxed) }
     std.sys.Stdio.eprintln("client left after ${totals.frames} frames, ${totals.bytes} bytes")

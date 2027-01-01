@@ -5,7 +5,7 @@ const VIA: rdp.ChannelId = rdp.ChannelId { raw: 1004 }
 /// A pipeline towards a client whose dynamic channels are on `VIA`.
 priv fn towards(graphics: bool, resizable: bool, mut tx: Vec<u8>) -> Pipeline {
     let sender = rdp.Sender { side: .Server, user: rdp.UserId(1007) }
-    let session = rdp.Session { sender, channels: [rdp.Channel { name: rdp.DYNAMIC_CHANNEL, id: VIA }], peer: rdp.Capabilities { width: 800, height: 600 }, desktop: rdp.Desktop { width: 800, height: 600 } }
+    let session = rdp.Session { sender, channels: [rdp.Channel { name: rdp.DYNAMIC_CHANNEL, id: VIA }], peer: rdp.Capabilities { width: 800, height: 600 }, desktop: rdp.Desktop { width: 800, height: 600 }, license: .None }
     let client = rdp.ClientData { width: 800, height: 600, name: "test", early: if graphics { rdp.SUPPORTS_GRAPHICS_PIPELINE } else { 0 } }
     Pipeline.start(session, client, resizable, mut tx)
 }

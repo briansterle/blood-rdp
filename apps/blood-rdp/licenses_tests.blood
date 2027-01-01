@@ -1,0 +1,12 @@
+namespace blood_rdp
+
+test "a new license takes the place of the old one for the same product" {
+    provide { std.sys.MemFs } {
+        let folder = "/home/me/blood-rdp"
+        assert read_licenses(folder)? == []
+        for (subject, byte) in [("aa", 1u8), ("bb", 2), ("aa", 3)] { keep_license(folder, rdp.License { subject: subject.clone(), bytes: [byte; 100].to_vec() })? }
+        let found = read_licenses(folder)?
+        assert [license.subject.clone() for license in found] == ["aa", "bb"]
+        assert [license.bytes[99] for license in found] == [3, 2]
+    }
+}

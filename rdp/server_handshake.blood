@@ -129,7 +129,7 @@ pub fn ServerHandshake.step(move h: ServerHandshake, pdu: [u8], mut tx: Vec<u8>)
                 .Some(.FontList) => {
                     Share.FontMap.encode(sender, mut tx)
                     let desktop = desktop_of(options, client)
-                    return .Active { session: Session { sender, channels, peer, desktop }, client, info }
+                    return .Active { session: Session { sender, channels, peer, desktop, license: .None }, client, info }
                 }
                 _ => .Finishing { client, channels, info, peer },
             },

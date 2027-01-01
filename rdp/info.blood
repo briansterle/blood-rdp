@@ -1,8 +1,7 @@
-/// The client info PDU and licensing ([MS-RDPBCGR] 2.2.1.11, 2.2.1.12).
+/// The client info PDU ([MS-RDPBCGR] 2.2.1.11).
 namespace rdp
 
 const SEC_INFO: u16 = 0x0040
-const SEC_LICENSE: u16 = 0x0080
 
 /// Logon details, sent inside TLS. With NLA the server already has them and ignores the password.
 @derive(Eq)
@@ -63,38 +62,4 @@ pub fn ClientInfo.decode(payload: [u8]) -> ClientInfo fails { Error } {
     let shell = utf16_to_str(r.take(sizes[3] + 2)?)
     let directory = utf16_to_str(r.take(sizes[4] + 2)?)
     ClientInfo { domain, user, password, auto_logon: flags & 8 != 0, shell, directory }
-}
-
-/// What a server's licensing PDU asks of the client.
-@derive(Copy, Eq, Show)
-pub enum License {
-    /// No license is needed: the connection goes on.
-    Granted,
-    /// A Remote Desktop Services host wants a client access license.
-    Requested,
-}
-
-pub fn License.decode(payload: [u8]) -> License fails { Error } {
-    let r = Reader.new(payload)
-    if r.u16_le()? & SEC_LICENSE == 0 { fail Error.Malformed { part: .License } }
-    r.skip(2)?
-    let kind = r.u8()?
-    r.skip(3)?
-    match kind {
-        0xFF => if r.u32_le()? == 7 { .Granted } else { fail Error.Refused(.Unknown { code: 7 }) },
-        3 | 4 => .Granted,
-        1 | 2 => .Requested,
-        _ => fail Error.Malformed { part: .License },
-    }
-}
-
-/// Appends the payload that tells a client it needs no license.
-pub fn push_license_granted(mut out: Vec<u8>) {
-    out.push_u16_le(SEC_LICENSE)
-    out.push_u16_le(0)
-    out.push_bytes(b"\xFF\x03\x10\x00")
-    out.push_u32_le(7)
-    out.push_u32_le(2)
-    out.push_u16_le(4)
-    out.push_u16_le(0)
 }

@@ -1,0 +1,25 @@
+/// The licenses that Remote Desktop Services gave this computer, one `subject license` per line. Whoever
+/// loses one takes another from the server's stock, so they are kept.
+namespace blood_rdp
+
+pub fn read_licenses(folder: str) -> Vec<rdp.License> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "$folder/licenses"
+    let licenses: Vec<rdp.License> = []
+    if !std.sys.Fs.exists(path)? { return licenses }
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 2 { continue }
+        licenses.push(rdp.License { subject: parts[0].clone(), bytes: std.enc.base64_decode_vec(parts[1], .Standard)? })
+    }
+    licenses
+}
+
+/// Records a license in place of an older one for the same product.
+pub fn keep_license(folder: str, license: rdp.License) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "${license.subject} ${std.enc.base64_str(license.bytes, .Standard)}\n"
+    for old in read_licenses(folder) ?? [] {
+        if old.subject != license.subject { text = "$text${old.subject} ${std.enc.base64_str(old.bytes, .Standard)}\n" }
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/licenses", std.bytes.of_str(text))?
+}

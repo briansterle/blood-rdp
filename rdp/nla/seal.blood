@@ -5,7 +5,7 @@ namespace rdp.nla
 priv enum Origin { Client, Server }
 
 /// One direction of a sealed session.
-priv struct Seal { signing: [u8; 16], sealing: [u8; 16], stream: Rc4, sequence: u32 }
+priv struct Seal { signing: [u8; 16], sealing: [u8; 16], stream: rdp.Rc4, sequence: u32 }
 
 priv fn derive(session: [u8; 16], purpose: str) -> [u8; 16] {
     let input: Vec<u8> = []
@@ -27,7 +27,7 @@ priv fn seal_from(session: [u8; 16], from: Origin) -> Seal {
             derive(session, "session key to server-to-client sealing key magic constant"),
         ),
     }
-    Seal { signing, sealing, stream: rc4(sealing), sequence: 0 }
+    Seal { signing, sealing, stream: rdp.Rc4.new(sealing), sequence: 0 }
 }
 
 /// The 16-byte signature of `message`, which uses up one sequence number.
@@ -37,7 +37,7 @@ priv fn sign(mut s: Seal, message: [u8]) -> [u8; 16] {
     numbered.push_bytes(message)
     let digest = hmac_md5(s.signing, numbered)
     let checksum = digest[0..8].to_vec()
-    rc4_apply(mut s.stream, mut checksum)
+    s.stream.apply(mut checksum)
     let out: [u8; 16] = [0; 16]
     out[0] = 1
     for i in 0..8u64 { out[4 + i] = checksum[i] }
@@ -48,7 +48,7 @@ priv fn sign(mut s: Seal, message: [u8]) -> [u8; 16] {
 
 priv fn seal(mut s: Seal, message: [u8]) -> Vec<u8> {
     let body = message.to_vec()
-    rc4_apply(mut s.stream, mut body)
+    s.stream.apply(mut body)
     let out: Vec<u8> = []
     out.push_bytes(sign(mut s, message))
     out.push_bytes(body)
@@ -58,7 +58,7 @@ priv fn seal(mut s: Seal, message: [u8]) -> Vec<u8> {
 priv fn unseal(mut s: Seal, sealed: [u8]) -> Vec<u8> fails { Error } {
     if sealed.len() < 16 { fail .Tampered }
     let message = sealed[16..].to_vec()
-    rc4_apply(mut s.stream, mut message)
+    s.stream.apply(mut message)
     if !std.crypto.ct_eq(sign(mut s, message), sealed[0..16]) { fail .Tampered }
     message
 }
@@ -67,6 +67,6 @@ priv fn unseal(mut s: Seal, sealed: [u8]) -> Vec<u8> fails { Error } {
 /// number does not ([MS-SPNG] 3.3.5.1).
 priv fn sign_mechanisms(mut s: Seal, mechanisms: [u8]) -> [u8; 16] {
     let signature = sign(mut s, mechanisms)
-    s.stream = rc4(s.sealing)
+    s.stream = rdp.Rc4.new(s.sealing)
     signature
 }
