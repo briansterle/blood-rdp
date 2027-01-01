@@ -1,9 +1,10 @@
 /// The clipboard static virtual channel (`cliprdr`, [MS-RDPECLIP]).
 ///
 /// Both sides run the same state machine over whole channel messages. It carries plain text, as
-/// CF_UNICODETEXT with CRLF on the wire and LF locally, and pictures. Text is fetched as soon as the peer
-/// announces it, so that a paste never has to wait on the network. Pictures are large and most are
-/// never pasted on the other side, so they stay where they are until `fetch`.
+/// CF_UNICODETEXT with CRLF on the wire and LF locally, pictures, and files. Text is fetched as soon as the
+/// peer announces it, so that a paste never has to wait on the network. Pictures are large and most are
+/// never pasted on the other side, so they stay where they are until `fetch`. Of files only the list comes at
+/// once, and `ask_part` gets what is in them.
 namespace rdp
 
 /// Static virtual channel name requested during MCS connect.
@@ -35,6 +36,10 @@ const CB_CAPSTYPE_GENERAL: u16 = 0x0001
 const CB_CAPSTYPE_GENERAL_LEN: u16 = 12
 const CB_CAPS_VERSION_2: u32 = 2
 const CB_USE_LONG_FORMAT_NAMES: u32 = 0x0000_0002
+const CB_STREAM_FILECLIP_ENABLED: u32 = 0x0000_0004
+const CB_FILECLIP_NO_FILE_PATHS: u32 = 0x0000_0008
+const CB_CAN_LOCK_CLIPDATA: u32 = 0x0000_0010
+const CB_HUGE_FILE_SUPPORT_ENABLED: u32 = 0x0000_0020
 
 const CF_DIB: u32 = 8
 const CF_UNICODETEXT: u32 = 13
@@ -45,12 +50,18 @@ const CF_DIBV5: u32 = 17
 const PNG: u32 = 0xC0D1
 const PNG_BY_TYPE: u32 = 0xC0D2
 
+/// The same for lists of files.
+const FILES: u32 = 0xC0D3
+const FILES_NAME: str = "FileGroupDescriptorW"
+
 /// What a clipboard holds.
 @derive(Eq)
 pub enum Clip {
     Text(str),
     /// A PNG file.
     Picture(Vec<u8>),
+    /// Files and folders of this computer, by their full paths.
+    Files(Vec<str>),
 }
 
 /// What a message means for the local clipboard.
@@ -61,11 +72,23 @@ pub enum ClipboardNews {
     Offered,
     /// What `fetch` was to get is not to be had.
     Missing,
+    /// The peer has these files. `ask_part` gets them for as long as it knows the list.
+    Listed { list: u32, files: Vec<CopiedFile> },
+    /// What `ask_part` asked for, or `.None` if it is not to be had.
+    Part { stream: u32, bytes: Option<Vec<u8>> },
+    /// The peer wants to know what there is at these paths of ours. Answer with `give_list`.
+    ListWanted { list: u32, paths: Vec<str> },
+    /// The peer wants something of a file of ours. Answer with `give_part`.
+    PartWanted { stream: u32, path: str, part: FilePart },
 }
 
 /// The one format to ask the peer for, of those it has. Each has the number that the peer gave it.
 @derive(Copy, Eq, Show)
-priv enum Want { Nothing, Dib { id: u32 }, Png { id: u32 }, Text }
+priv enum Want { Nothing, Dib { id: u32 }, Png { id: u32 }, Text, Files { id: u32 } }
+
+/// What the peer is able to do, as far as it has said so.
+@derive(Copy)
+priv struct Skills { long_names: bool = false, files: bool = false, locks: bool = false, huge_files: bool = false }
 
 @derive(Copy, Eq, Show)
 pub enum ClipboardRole { Client, Server }
@@ -74,8 +97,7 @@ pub enum ClipboardRole { Client, Server }
 pub struct Clipboard {
     priv role: ClipboardRole
     priv ready: bool
-    /// True only once the peer has advertised CB_USE_LONG_FORMAT_NAMES.
-    priv long_names: bool
+    priv peer: Skills
     /// The newest content of either side, for the peer to fetch.
     priv held: Option<Clip>
     /// Whether the peer has what is `held` or was told of it. Announcing it again would only echo.
@@ -85,10 +107,27 @@ pub struct Clipboard {
     priv asked: Want
     /// Whether the peer changed its mind while we waited, so that it may still answer the older question.
     priv overtaken: bool
+    /// The files of this side.
+    priv shelf: Shelf
+    /// The peer's lists that are still good, by our numbers for them, and the last number.
+    priv lists: Vec<u32>
+    priv last_list: u32
 }
 
 pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
-    Clipboard { role, ready: false, long_names: false, held: .None, known: false, offered: .Nothing, asked: .Nothing, overtaken: false }
+    Clipboard {
+        role
+        ready: false
+        peer: Skills {}
+        held: .None
+        known: false
+        offered: .Nothing
+        asked: .Nothing
+        overtaken: false
+        shelf: Shelf.new()
+        lists: []
+        last_list: 0
+    }
 }
 
 /// Begins the clipboard handshake. Call once the session is active.
@@ -100,15 +139,17 @@ pub fn Clipboard.start(c: Clipboard, mut out: Vec<Vec<u8>>) {
 }
 
 /// Records what was copied here and announces it to the peer when ready. What is too large, or what
-/// the peer already has, is ignored.
+/// the peer already has, is ignored. Files may have changed even if they are the same.
 pub fn Clipboard.set_local(mut c: Clipboard, move clip: Clip, mut out: Vec<Vec<u8>>) {
     let fits = match clip {
         .Text(text) => text.len() <= MAX_CLIPBOARD_TEXT,
         .Picture(png) => png.len() <= MAX_CLIPBOARD_PICTURE,
+        .Files(paths) => paths.len() > 0 && paths.len() <= MAX_COPIED_FILES,
     }
     if !fits { return }
+    if clip is .Files(paths) { c.shelf.put(paths) } else { c.shelf.clear() }
     let held: Option<Clip> = .Some(clip)
-    if c.known && c.held == held { return }
+    if c.known && c.held == held && !c.shelf.current { return }
     c.held = held
     c.known = false
     c.offered = .Nothing
@@ -126,6 +167,7 @@ pub fn Clipboard.fetch(mut c: Clipboard, mut out: Vec<Vec<u8>>) -> Option<Clipbo
 pub fn Clipboard.limit(c: Clipboard) -> u64 {
     CLIPBOARD_HEADER + match c.asked {
         .Dib { .. } | .Png { .. } => MAX_CLIPBOARD_PICTURE,
+        .Files { .. } => MAX_LIST_WIRE,
         .Text | .Nothing => MAX_CLIPBOARD_WIRE,
     }
 }
@@ -143,7 +185,7 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
 
     match msg_type {
         CB_CLIP_CAPS => {
-            c.long_names = read_long_names(body)?
+            c.peer = read_skills(body)?
             if c.role == .Server && !c.ready {
                 c.ready = true
                 c.announce(mut out)
@@ -158,7 +200,7 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
         }
         CB_FORMAT_LIST => {
             if c.role == .Server && !c.ready { c.ready = true }
-            let best = best_format(body, c.long_names)?
+            let best = best_format(body, c.peer)?
             out.push(encode_header(CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, []))
             let hoped = c.offered.is_picture()
             c.overtaken = c.asked != .Nothing
@@ -166,13 +208,17 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
             c.offered = best
             // The peer holds something else now, so what it had before would be news to it again.
             c.known = false
-            if best == .Text { c.ask(mut out) }
+            c.shelf.clear()
+            if !c.peer.locks { c.lists.clear() }
+            if best is .Files { .. } { c.expect_list(mut out) }
+            if best == .Text || best is .Files { .. } { c.ask(mut out) }
             if best.is_picture() { return .Some(.Offered) }
             if hoped && best == .Nothing { return .Some(.Missing) }
         }
         CB_FORMAT_DATA_REQUEST => {
             let req = Reader.new(body)
             let format = req.u32_le()?
+            if format == FILES && !busy && c.shelf.now() is .Some((list, paths)) { return .Some(.ListWanted { list, paths }) }
             let answer: Option<Vec<u8>> = if busy { .None } else { c.encode_as(format) }
             out.push(match answer {
                 .Some(data) => encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, data),
@@ -181,6 +227,10 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
         }
         CB_FORMAT_DATA_RESPONSE => {
             let asked = std.mem.replace(mut c.asked, .Nothing)
+            if asked is .Files { .. } && !c.overtaken {
+                if msg_flags & CB_RESPONSE_OK == 0 { return .None }
+                return .Some(.Listed { list: c.last_list, files: decode_list(body)? })
+            }
             let clip: Option<Clip> = if msg_flags & CB_RESPONSE_OK == 0 { .None } else { asked.decode(body) }
             let overtaken = std.mem.replace(mut c.overtaken, false)
             if clip is .Some(one) {
@@ -190,25 +240,93 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
             }
             if overtaken { c.asked = asked } else if asked.is_picture() { return .Some(.Missing) }
         }
-        // Format list acks, temp dir, lock/unlock and file contents need no action here.
+        CB_LOCK_CLIPDATA | CB_UNLOCK_CLIPDATA => {
+            let r = Reader.new(body)
+            let lock = r.u32_le()?
+            if msg_type == CB_LOCK_CLIPDATA { c.shelf.lock(lock) } else { c.shelf.unlock(lock) }
+        }
+        CB_FILECONTENTS_REQUEST => {
+            let wish = decode_wish(body)?
+            if !c.shelf.wish(wish) { out.push(encode_part(wish.stream, .None)) }
+        }
+        CB_FILECONTENTS_RESPONSE => {
+            let answer = Reader.new(body)
+            let stream = answer.u32_le()?
+            return .Some(.Part { stream, bytes: if msg_flags & CB_RESPONSE_OK == 0 { .None } else { .Some(answer.rest().to_vec()) } })
+        }
+        // Format list acks and the temporary folder need no action here.
         _ => {}
     }
     .None
+}
+
+/// Answers `ListWanted` with what is there, or with `.None` if that cannot be told.
+pub fn Clipboard.give_list(mut c: Clipboard, list: u32, move files: Option<Vec<LocalFile>>, mut out: Vec<Vec<u8>>) {
+    let answer: Option<Vec<u8>> = match files {
+        .Some(some) if some.len() > 0 && some.len() <= MAX_COPIED_FILES => .Some(encode_list(some)),
+        _ => .None,
+    }
+    let fits = answer is .Some(_) && c.shelf.fill(list, files ?? [])
+    out.push(if fits { encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, answer ?? []) } else { encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, []) })
+}
+
+/// The next part of a file that the peer waits for, as `PartWanted`.
+pub fn Clipboard.take_wish(mut c: Clipboard, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> {
+    while c.shelf.wishes.pop_front() is .Some(wish) {
+        if c.shelf.find(wish) is .Some(path) && wish.part is .Some(part) { return .Some(.PartWanted { stream: wish.stream, path, part }) }
+        out.push(encode_part(wish.stream, .None))
+    }
+    .None
+}
+
+pub fn Clipboard.has_wishes(c: Clipboard) -> bool { !c.shelf.wishes.is_empty() }
+
+/// Answers `PartWanted`, with `.None` if the file cannot be read.
+pub fn encode_part(stream: u32, bytes: Option<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(4 + (if bytes is .Some(some) { some.len() } else { 0 }))
+    body.push_u32_le(stream)
+    if bytes is .Some(some) { body.push_bytes(some) }
+    encode_header(CB_FILECONTENTS_RESPONSE, if bytes is .Some(_) { CB_RESPONSE_OK } else { CB_RESPONSE_FAIL }, body)
+}
+
+/// Asks for a part of one of the peer's files. It arrives as news, or is returned if it cannot be had.
+pub fn Clipboard.ask_part(mut c: Clipboard, wish: FileWish, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> {
+    // Older peers ignore the upper half of an offset and would send another part of the file.
+    let too_far = !c.peer.huge_files && wish.part is .Bytes { offset, .. } && offset > 0xFFFF_FFFF
+    if too_far || !c.lists.contains(wish.list) { return .Some(.Part { stream: wish.stream, bytes: .None }) }
+    out.push(encode_header(CB_FILECONTENTS_REQUEST, 0, encode_wish(wish, c.peer.locks)))
+    .None
+}
+
+/// Gives the list that comes a number, and has the peer keep it beyond the next thing that is copied there.
+priv fn Clipboard.expect_list(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
+    c.last_list = c.last_list.wrapping_add(1)
+    c.lists.push(c.last_list)
+    if !c.peer.locks { return }
+    out.push(encode_lock(CB_LOCK_CLIPDATA, c.last_list))
+    if c.lists.len() > KEPT_LISTS && c.lists.try_remove(0) is .Some(oldest) { out.push(encode_lock(CB_UNLOCK_CLIPDATA, oldest)) }
+}
+
+priv fn encode_lock(msg_type: u16, list: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_le(list)
+    encode_header(msg_type, 0, body)
 }
 
 /// Tells the peer about what we hold, unless it knows.
 priv fn Clipboard.announce(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
     if c.known { return }
     let .Some(held) = c.held else { return }
+    if held is .Files(_) && !(c.peer.files && c.peer.long_names) { return }
     c.known = true
-    out.push(encode_format_list(c.long_names, held))
+    out.push(encode_format_list(c.peer.long_names, held))
 }
 
 priv fn Clipboard.ask(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
     let id = match c.offered {
         .Nothing => return,
         .Text => CF_UNICODETEXT,
-        .Dib { id } | .Png { id } => id,
+        .Dib { id } | .Png { id } | .Files { id } => id,
     }
     c.asked = c.offered
     let body: Vec<u8> = []
@@ -239,26 +357,30 @@ priv fn Want.decode(w: Want, body: [u8]) -> Option<Clip> {
     match w {
         .Nothing => .None,
         .Text => {
-            if body.len() > MAX_CLIPBOARD_WIRE || is_png(body) || is_dib(body) { return .None }
+            if body.len() > MAX_CLIPBOARD_WIRE || is_png(body) || is_dib(body) || is_list(body) { return .None }
             let text = decode_text(body)
             if text.len() > MAX_CLIPBOARD_TEXT { .None } else { .Some(.Text(text)) }
         }
         .Png { .. } => if is_png(body) { .Some(.Picture(body.to_vec())) } else { .None },
         .Dib { .. } => .Some(.Picture(png_of_dib(body)?)),
+        .Files { .. } => .None, // the one who asks has to number it
     }
 }
 
-/// How much we prefer a format. Text comes before pictures of it, and a small file before a bitmap.
+/// How much we prefer a format. Files come before their names, text before pictures of it, and a small
+/// picture before a bitmap.
 priv fn Want.rank(w: Want) -> u32 {
     match w {
         .Nothing => 0,
         .Dib { id } => if id == CF_DIB { 2 } else { 1 },
         .Png { .. } => 3,
         .Text => 4,
+        .Files { .. } => 5,
     }
 }
 
-priv fn Want.of(id: u32, name: str) -> Want {
+priv fn Want.of(id: u32, name: str, peer: Skills) -> Want {
+    if name.eq_ignore_ascii_case(FILES_NAME) { return if peer.files { .Files { id } } else { .Nothing } }
     match id {
         CF_UNICODETEXT => .Text,
         CF_DIB | CF_DIBV5 => .Dib { id },
@@ -282,13 +404,14 @@ priv fn encode_caps() -> Vec<u8> {
     body.push_u16_le(CB_CAPSTYPE_GENERAL)
     body.push_u16_le(CB_CAPSTYPE_GENERAL_LEN)
     body.push_u32_le(CB_CAPS_VERSION_2)
-    body.push_u32_le(CB_USE_LONG_FORMAT_NAMES)
+    body.push_u32_le(CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_CAN_LOCK_CLIPDATA | CB_HUGE_FILE_SUPPORT_ENABLED)
     encode_header(CB_CLIP_CAPS, 0, body)
 }
 
 priv fn encode_format_list(long_names: bool, clip: Clip) -> Vec<u8> {
     let formats: Vec<(u32, str)> = match clip {
         .Text(_) => [(CF_UNICODETEXT, "")],
+        .Files(_) => [(FILES, FILES_NAME)],
         .Picture(_) if long_names => [(PNG, "PNG"), (PNG_BY_TYPE, "image/png"), (CF_DIB, "")],
         .Picture(_) => [(CF_DIB, "")],
     }
@@ -305,11 +428,11 @@ priv fn encode_format_list(long_names: bool, clip: Clip) -> Vec<u8> {
     encode_header(CB_FORMAT_LIST, 0, body)
 }
 
-priv fn read_long_names(body: [u8]) -> bool fails { Error } {
+priv fn read_skills(body: [u8]) -> Skills fails { Error } {
     let r = Reader.new(body)
     let count = r.u16_le()?.to_u64()
     r.skip(2)? // pad1
-    let long_names = false
+    let skills = Skills {}
     for _ in 0..count {
         let kind = r.u16_le()?
         let len = r.u16_le()?.to_u64()
@@ -318,21 +441,27 @@ priv fn read_long_names(body: [u8]) -> bool fails { Error } {
         if kind == CB_CAPSTYPE_GENERAL && set_body.len() >= 8 {
             let sr = Reader.new(set_body)
             sr.skip(4)? // version
-            long_names = sr.u32_le()? & CB_USE_LONG_FORMAT_NAMES != 0
+            let flags = sr.u32_le()?
+            skills = Skills {
+                long_names: flags & CB_USE_LONG_FORMAT_NAMES != 0
+                files: flags & CB_STREAM_FILECLIP_ENABLED != 0
+                locks: flags & CB_CAN_LOCK_CLIPDATA != 0
+                huge_files: flags & CB_HUGE_FILE_SUPPORT_ENABLED != 0
+            }
         }
     }
-    long_names
+    skills
 }
 
 /// The best of the formats in a list.
-priv fn best_format(body: [u8], long_names: bool) -> Want fails { Error } {
+priv fn best_format(body: [u8], peer: Skills) -> Want fails { Error } {
     let r = Reader.new(body)
     let best = Want.Nothing
     // Some clients leave trailing padding shorter than one entry.
-    while r.remaining() >= (if long_names { 6 } else { 36 }) {
+    while r.remaining() >= (if peer.long_names { 6 } else { 36 }) {
         let id = r.u32_le()?
-        let name = utf16_to_str(r.take(if long_names { name_length(r)? } else { 32 })?)
-        let found = Want.of(id, name)
+        let name = utf16_to_str(r.take(if peer.long_names { name_length(r)? } else { 32 })?)
+        let found = Want.of(id, name, peer)
         if found.rank() > best.rank() { best = found }
     }
     best

@@ -29,8 +29,8 @@ priv fn look(parent: std.os.DirFd, name: str) -> Option<std.sys.CStat> needs { s
     .Some(stat)
 }
 
-priv fn is_file(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == REGULAR }
-priv fn is_folder(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == DIRECTORY }
+fn is_file(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == REGULAR }
+fn is_folder(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == DIRECTORY }
 
 fn open_body(share: Share, names: Vec<str>, want: rdp.DriveOpen) -> Body needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
     let replaces = want.how is .Supersede | .Overwrite | .OverwriteOrCreate
@@ -114,7 +114,12 @@ priv fn check_same(parent: std.os.DirFd, name: str, stat: std.sys.CStat) needs {
 
 fn read(body: Body, offset: u64, length: u64) -> Vec<u8> needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
     let .File(file) = body else { fail .IsDirectory }
-    if length > rdp.MAX_DRIVE_IO || offset > LAST_OFFSET { fail .BadRequest }
+    if length > rdp.MAX_DRIVE_IO { fail .BadRequest }
+    read_at(file, offset, length)?
+}
+
+fn read_at(file: std.os.Fd, offset: u64, length: u64) -> Vec<u8> needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    if offset > LAST_OFFSET { fail .BadRequest }
     let size = std.sys.stat_size(file.fstat()?).to_u64()
     let out: Vec<u8> = []
     if offset >= size { return out }
@@ -159,7 +164,7 @@ fn Handle.facts(h: Handle) -> rdp.FileFacts needs { std.os.Libc } fails { std.os
     rdp.FileFacts { hidden, doomed: h.doomed, ..facts_of(h.stat()?) }
 }
 
-priv fn facts_of(stat: std.sys.CStat) -> rdp.FileFacts {
+fn facts_of(stat: std.sys.CStat) -> rdp.FileFacts {
     let folder = is_folder(stat)
     let written = ticks(std.sys.stat_mtime(stat))
     rdp.FileFacts {

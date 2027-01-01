@@ -35,13 +35,23 @@ pub fn Outbox.cut(mut o: Outbox) {
 
 /// Appends the next piece to `tx`.
 pub fn Outbox.push_piece(mut o: Outbox, from: Sender, channel: ChannelId, mut tx: Vec<u8>) {
-    let start = tx.len()
-    while tx.len() - start < PIECE_BYTES && o.waiting.front() is .Some(message) {
+    let end = tx.len() + PIECE_BYTES
+    while tx.len() < end && !o.is_empty() { o.push_some(from, channel, mut tx, end) }
+}
+
+/// Whether a part of a message has left, so that its rest has to come before anything else on the channel.
+pub fn Outbox.is_midway(o: Outbox) -> bool { o.sent > 0 }
+
+/// Goes on with one message until it is through or `tx` has `end` bytes.
+pub fn Outbox.push_some(mut o: Outbox, from: Sender, channel: ChannelId, mut tx: Vec<u8>, end: u64) {
+    let .Some(message) = o.waiting.front() else { return }
+    while tx.len() < end {
         o.sent = push_chunk(mut tx, from, channel, message.view_of(), o.sent)
         if o.sent == message.len() {
             o.bytes -= message.len()
             o.sent = 0
             let _ = o.waiting.pop_front()
+            return
         }
     }
 }

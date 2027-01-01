@@ -126,9 +126,11 @@ Limits
 
 The server needs X11 and resizes the session when the screen changes size. It
 never changes the size of a screen that it did not start itself. The clipboard
-carries plain text up to 1 MiB and pictures, but no files. The client fetches a
-picture when you leave its window, as only then you can paste it. It hears
-what the server's default output plays, if PulseAudio or PipeWire runs there.
+carries plain text up to 1 MiB, pictures, and up to 16384 files and folders. The
+client fetches a picture when you leave its window, as only then you can paste it.
+What is in files moves while you paste them. The side where you do that needs
+Linux and fusermount3, from the package fuse3. xrdp leaves out folders. The client
+hears what the server's default output plays, if PulseAudio or PipeWire runs there.
 The client shares folders, but blood-rdp-server does not show the folders of its
 clients. Shared folders have been tried with xrdp, not yet with Windows. There is
 no microphone and no printer sharing.

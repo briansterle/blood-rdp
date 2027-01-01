@@ -1,0 +1,212 @@
+/// What the kernel asks about the files of a FUSE folder, and the form of the answers (`linux/fuse.h`).
+namespace rdp.mount
+
+const HEADER_IN: u64 = 40
+const HEADER_OUT: u64 = 16
+
+const MAJOR: u32 = 7
+/// The newest version whose messages we know. Kernels also speak all older ones.
+const MINOR: u32 = 31
+
+const ASYNC_READ: u32 = 1 << 0
+const PARALLEL_LISTS: u32 = 1 << 18
+const MAX_PAGES: u32 = 1 << 22
+
+/// Largest read, in pages of 4 KiB, and how many may go on at a time.
+const READ_PAGES: u16 = 256
+const READS_AT_ONCE: u16 = 64
+
+/// How long the kernel may trust what it knows, in seconds. Nothing here ever changes.
+const FOREVER: u64 = 86400
+
+const EIO: u32 = 5
+const EINTR: u32 = 4
+const ENOENT: u32 = 2
+const EROFS: u32 = 30
+const ENOSYS: u32 = 38
+const ESTALE: u32 = 116
+
+/// The folder that everything is in.
+const ROOT: u64 = 1
+
+@derive(Eq, Show)
+enum Question {
+    Hello { flags: u32 },
+    Find { name: str },
+    Look,
+    Open,
+    OpenFolder,
+    Read { handle: u64, offset: u64, size: u64 },
+    List { offset: u64, size: u64 },
+    Close { handle: u64 },
+    CloseFolder,
+    Space,
+    /// Nobody waits for that answer any more.
+    Interrupt { id: u64 },
+    /// The kernel has forgotten something, and wants no answer.
+    Forget,
+    /// Nothing can be written here.
+    Write,
+    Unknown,
+}
+
+@derive(Eq, Show)
+struct Request { id: u64, node: u64, user: u32, group: u32, question: Question }
+
+fn Request.decode(message: [u8]) -> Request fails { rdp.Error } {
+    let r = rdp.Reader.new(message)
+    r.skip(4)? // its length
+    let code = r.u32_le()?
+    let id = r.u64_le()?
+    let node = r.u64_le()?
+    let user = r.u32_le()?
+    let group = r.u32_le()?
+    r.skip(HEADER_IN - 32)?
+    let question: Question = match code {
+        1 => .Find { name: until_nul(r.rest()) },
+        2 | 42 => .Forget,
+        3 => .Look,
+        14 => .Open,
+        15 | 28 => {
+            let handle = r.u64_le()?
+            let offset = r.u64_le()?
+            let size = r.u32_le()?.to_u64()
+            if code == 15 { .Read { handle, offset, size } } else { .List { offset, size } }
+        }
+        17 => .Space,
+        18 => .Close { handle: r.u64_le()? },
+        26 => {
+            r.skip(12)?
+            .Hello { flags: r.u32_le()? }
+        }
+        27 => .OpenFolder,
+        29 | 38 => .CloseFolder,
+        36 => .Interrupt { id: r.u64_le()? },
+        // Set attributes, make, remove, rename, link, write and create.
+        4 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 16 | 21 | 24 | 35 | 43 | 45 | 47 => .Write,
+        _ => .Unknown,
+    }
+    Request { id, node, user, group, question }
+}
+
+/// Names of ours are UTF-8, so one that is not does not exist.
+priv fn until_nul(bytes: [u8]) -> str {
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(bytes[..end])
+}
+
+/// Begins an answer whose body follows. `finish` completes it.
+fn begin(id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(id)
+    out
+}
+
+fn finish(move out: Vec<u8>) -> Vec<u8> {
+    let length = out.len().to_u32()
+    for i in 0..4u32 { out[i.to_u64()] = (length >> (8 * i) & 0xFF).to_u8() }
+    out
+}
+
+fn done(id: u64) -> Vec<u8> { finish(begin(id)) }
+
+fn refuse(id: u64, error: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(HEADER_OUT.to_u32())
+    out.push_u32_le(0u32.wrapping_sub(error))
+    out.push_u64_le(id)
+    out
+}
+
+fn hello(id: u64, flags: u32) -> Vec<u8> {
+    let out = begin(id)
+    out.push_u32_le(MAJOR)
+    out.push_u32_le(MINOR)
+    out.push_u32_le(READ_PAGES.to_u32() * 4096) // read ahead
+    out.push_u32_le(flags & (ASYNC_READ | PARALLEL_LISTS | MAX_PAGES))
+    out.push_u16_le(READS_AT_ONCE)
+    out.push_u16_le(READS_AT_ONCE)
+    out.push_u32_le(4096) // largest write
+    out.push_u32_le(1) // times have nanoseconds
+    out.push_u16_le(READ_PAGES)
+    out.resize_u8(HEADER_OUT + 64, 0)
+    finish(out)
+}
+
+/// A handle for something that was opened.
+fn opened(id: u64, handle: u64) -> Vec<u8> {
+    let out = begin(id)
+    out.push_u64_le(handle)
+    out.push_u64_le(0)
+    finish(out)
+}
+
+fn no_space(id: u64) -> Vec<u8> {
+    let out = begin(id)
+    out.resize_u8(HEADER_OUT + 40, 0)
+    out.push_u32_le(4096)
+    out.push_u32_le(255) // longest name
+    out.push_u32_le(4096)
+    out.resize_u8(HEADER_OUT + 80, 0)
+    finish(out)
+}
+
+/// What programs see of a file before they open it.
+@derive(Copy, Eq, Show)
+struct Look { node: u64, is_folder: bool, read_only: bool, size: u64, written: u64 }
+
+/// The answer to `Find`.
+fn found(request: Request, look: Look) -> Vec<u8> {
+    let out = begin(request.id)
+    out.push_u64_le(look.node)
+    out.push_u64_le(0)
+    out.push_u64_le(FOREVER)
+    out.push_u64_le(FOREVER)
+    out.push_u64_le(0)
+    look.encode(request, mut out)
+    finish(out)
+}
+
+/// The answer to `Look`.
+fn seen(request: Request, look: Look) -> Vec<u8> {
+    let out = begin(request.id)
+    out.push_u64_le(FOREVER)
+    out.push_u64_le(0)
+    look.encode(request, mut out)
+    finish(out)
+}
+
+/// The files belong to whoever looks, as only the user who mounted them may.
+priv fn Look.encode(look: Look, request: Request, mut out: Vec<u8>) {
+    let (seconds, nanos) = if look.written == 0 { (0i64, 0i64) } else { rdp.unix_time(look.written) }
+    out.push_u64_le(look.node)
+    out.push_u64_le(look.size)
+    out.push_u64_le(look.size / 512 + (if look.size % 512 > 0 { 1 } else { 0 }))
+    for _ in 0..3 { out.push_u64_le(seconds.cast_unsigned()) }
+    for _ in 0..3 { out.push_u32_le(nanos.to_u32()) }
+    // Copies get these rights too, so they say what the files were and not that nothing can be written here.
+    out.push_u32_le(if look.is_folder { 0o040755 } else if look.read_only { 0o100444 } else { 0o100644 })
+    out.push_u32_le(1)
+    out.push_u32_le(request.user)
+    out.push_u32_le(request.group)
+    out.push_u32_le(0)
+    out.push_u32_le(4096)
+    out.push_u32_le(0)
+}
+
+/// Appends a name to a list if it leaves it within `limit`. `next` is where the list goes on after it.
+fn push_name(mut out: Vec<u8>, limit: u64, node: u64, next: u64, is_folder: bool, name: str) -> bool {
+    let length = (24 + name.len() + 7) / 8 * 8
+    if out.len() + length > limit { return false }
+    let end = out.len() + length
+    out.push_u64_le(node)
+    out.push_u64_le(next)
+    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(if is_folder { 4 } else { 8 })
+    out.push_bytes(std.bytes.of_str(name))
+    out.resize_u8(end, 0)
+    true
+}

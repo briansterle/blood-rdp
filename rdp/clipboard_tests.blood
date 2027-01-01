@@ -236,12 +236,12 @@ priv fn list(formats: [(u32, str)]) -> Vec<u8> {
 }
 
 test "the small format is chosen by either of its names" {
-    assert best_format(list([(17, ""), (8, ""), (49300, "PNG"), (2, "")]), true)? == .Png { id: 49300 }
-    assert best_format(list([(50000, "image/png"), (8, "")]), true)? == .Png { id: 50000 }
-    assert best_format(list([(17, ""), (8, ""), (49300, "HTML Format")]), true)? == .Dib { id: 8 }
-    assert best_format(list([(17, "")]), true)? == .Dib { id: 17 }
-    assert best_format(list([(8, ""), (13, ""), (49300, "PNG")]), true)? == .Text
-    assert best_format(list([(49300, "FileGroupDescriptorW")]), true)? == .Nothing
+    assert best_format(list([(17, ""), (8, ""), (49300, "PNG"), (2, "")]), Skills { long_names: true })? == .Png { id: 49300 }
+    assert best_format(list([(50000, "image/png"), (8, "")]), Skills { long_names: true })? == .Png { id: 50000 }
+    assert best_format(list([(17, ""), (8, ""), (49300, "HTML Format")]), Skills { long_names: true })? == .Dib { id: 8 }
+    assert best_format(list([(17, "")]), Skills { long_names: true })? == .Dib { id: 17 }
+    assert best_format(list([(8, ""), (13, ""), (49300, "PNG")]), Skills { long_names: true })? == .Text
+    assert best_format(list([(49300, "FileGroupDescriptorW")]), Skills { long_names: true })? == .Nothing
 }
 
 test "a picture survives the way to a program that only knows bitmaps, and back" {

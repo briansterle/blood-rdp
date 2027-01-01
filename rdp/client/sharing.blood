@@ -108,11 +108,29 @@ pub fn Client.stop_waiting(mut c: Client) needs { std.sys.Net, std.os.Libc, rdp.
 /// Whether the network has yet to take data.
 pub fn Client.is_full(c: Client) -> bool { c.link.is_full() }
 
-/// Whether the shared folders need `next_errand`, or something large needs `send_answers`, now and without
-/// waiting for the network.
-pub fn Client.has_errand(c: Client) -> bool { c.sharing.has_errand() || c.is_sending() && !c.link.is_full() }
+/// In how many milliseconds the shared folders need `next_errand`, or something large needs `send_answers` or
+/// `take_clipboard`, if it is not the network that has to come first.
+pub fn Client.pause(c: Client) -> Option<u64> needs { std.sys.Clock } {
+    if c.sharing.has_errand() { return .Some(0) }
+    if c.link.is_full() { return .None }
+    if c.clipboard.is_urgent() || c.clipboard.has_news() { return .Some(0) }
+    if c.is_sending() { .Some(c.courtesy.rest(c.clock.elapsed_ms())) } else { .None }
+}
 
 priv fn Client.is_sending(c: Client) -> bool { !c.sharing.leaving.is_empty() || c.clipboard.is_sending() }
+
+/// Hands the next pieces of what is large to the network.
+fn Client.push_pieces(mut c: Client) needs { std.sys.Clock, rdp.link.Sys } {
+    let now = c.clock.elapsed_ms()
+    let is_due = c.courtesy.is_due(now)
+    let files = c.clipboard.push_piece(c.session.sender, is_due, mut c.link.tx)
+    if is_due {
+        let before = c.link.tx.len()
+        c.sharing.push_piece(c.session.sender, mut c.link.tx)
+        files += c.link.tx.len() - before
+    }
+    if files > 0 { c.courtesy.sent(files, c.link.way(), now) }
+}
 
 /// What the server wants of the shared folders next, if its last question is answered.
 pub fn Client.next_errand(mut c: Client) -> Option<Errand> { c.sharing.next() }
@@ -121,11 +139,11 @@ pub fn Client.next_errand(mut c: Client) -> Option<Errand> { c.sharing.next() }
 pub fn Client.answer(mut c: Client, move message: Vec<u8>) { c.sharing.leaving.push(message) }
 
 /// Sends answers, and what was copied, until the network or the time for them is used up.
-pub fn Client.send_answers(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+pub fn Client.send_answers(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
-    while sent < TURN_BYTES && c.is_sending() && !c.link.is_full() {
-        c.clipboard.push_piece(c.session.sender, mut c.link.tx)
-        c.sharing.push_piece(c.session.sender, mut c.link.tx)
+    while sent < TURN_BYTES && !c.link.is_full() {
+        c.push_pieces()
+        if c.link.tx.is_empty() { break }
         sent += c.link.tx.len()
         c.link.flush()?
     }

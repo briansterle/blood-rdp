@@ -1,0 +1,345 @@
+/// Answers the kernel with what the peer sends.
+///
+/// The peer is a network away, so what will be read next is asked for before anybody wants it: more and more of
+/// a file that is read from front to back, and the files that follow when one after the other is opened. That
+/// makes copying as fast as the network and not as fast as its round trips.
+namespace rdp.mount
+
+/// How much is asked for at a time.
+const CHUNK: u64 = 256 * 1024
+
+/// How far to read ahead at most, in one file.
+const MAX_AHEAD: u64 = 8 * 1024 * 1024
+
+/// How many files to fetch before they are opened, and how large they may be together.
+const MAX_FILES_AHEAD: u64 = 64
+const MAX_BYTES_AHEAD: u64 = 4 * 1024 * 1024
+
+/// Most chunks to hold or wait for. What a program waits for comes on top of that.
+const MAX_CHUNKS: u64 = 96
+
+/// Reads that go on at a time may come in another order than they were made.
+const DISORDER: u64 = 2 * 1024 * 1024
+
+/// A part of a file that is here or on its way.
+struct Chunk {
+    stream: u32
+    node: u64
+    offset: u64
+    length: u64
+    bytes: Vec<u8>
+    failed: bool
+}
+
+/// A program that waits for an answer.
+struct Job { request: Request, wants: Want }
+
+@derive(Copy, Eq)
+enum Want { Bytes { offset: u64, end: u64 }, Size }
+
+/// An open file. `run` is how much of it has been read from front to back without a leap.
+@derive(Copy)
+struct Handle { id: u64, node: u64, next: u64, run: u64 }
+
+@derive(Copy, Eq)
+struct Measure { stream: u32, node: u64 }
+
+pub struct Depot {
+    priv trees: Vec<Tree>
+    priv handles: Vec<Handle>
+    priv last_handle: u64
+    priv jobs: Vec<Job>
+    priv chunks: Vec<Chunk>
+    /// Sizes that the peer was asked for.
+    priv measures: Vec<Measure>
+    priv last_stream: u32
+    /// The file that was opened last, and how many were opened in the peer's order until then.
+    priv last_opened: u64
+    priv row: u64
+    priv answers: Vec<Vec<u8>>
+    priv wishes: Vec<rdp.FileWish>
+}
+
+pub fn Depot.new() -> Depot {
+    Depot { trees: [], handles: [], last_handle: 0, jobs: [], chunks: [], measures: [], last_stream: 0, last_opened: 0, row: 0, answers: [], wishes: [] }
+}
+
+priv fn node_of(list: u32, at: u64) -> u64 { list.to_u64() << 32 | at }
+priv fn list_of(node: u64) -> u32 { (node >> 32).to_u32() }
+
+/// Shows the files of a new list. Returns what is at its top, relative to the mounted folder. Old lists go.
+pub fn Depot.add(mut d: Depot, list: u32, files: [rdp.CopiedFile]) -> Vec<str> {
+    let tree = Tree.new(list, files)
+    let tops: Vec<str> = []
+    for at in tree.nodes[0].inside { tops.push("$list/${tree.nodes[at].name}") }
+    d.trees.push(tree)
+    while d.trees.len() > rdp.KEPT_LISTS {
+        let .Some(oldest) = d.trees.try_remove(0) else { break }
+        let gone = oldest.list
+        d.chunks.retain({ chunk => list_of(chunk.node) != gone })
+        d.measures.retain({ one => list_of(one.node) != gone })
+        d.settle()
+    }
+    tops
+}
+
+/// What the kernel gets to read.
+pub fn Depot.take_answers(mut d: Depot) -> Vec<Vec<u8>> { std.mem.take(mut d.answers) }
+
+/// What the peer has to be asked for.
+pub fn Depot.take_wishes(mut d: Depot) -> Vec<rdp.FileWish> { std.mem.take(mut d.wishes) }
+
+/// Where a node is: the tree and the place in it.
+priv fn Depot.locate(d: Depot, node: u64) -> Option<(u64, u64)> {
+    let list = list_of(node)
+    let at = node & 0xFFFF_FFFF
+    let tree = d.trees.find_index({ one => one.list == list })?
+    if at < d.trees[tree].nodes.len() { .Some((tree, at)) } else { .None }
+}
+
+/// Takes a question of the kernel.
+pub fn Depot.ask(mut d: Depot, message: [u8]) {
+    let .Ok(request) = try Request.decode(message) else { return }
+    match request.question {
+        .Forget => {}
+        .Hello { flags } => d.answers.push(hello(request.id, flags)),
+        .Find { name } => {
+            let at: Option<u64> = if request.node == ROOT {
+                let place = d.trees.find_index({ one => one.nodes[0].name == name })
+                if place is .Some(tree) { .Some(node_of(d.trees[tree].list, 0)) } else { .None }
+            } else if d.locate(request.node) is .Some((tree, parent)) {
+                let place = d.trees[tree].find(parent, name)
+                if place is .Some(child) { .Some(node_of(d.trees[tree].list, child)) } else { .None }
+            } else {
+                .None
+            }
+            match at {
+                .Some(node) => d.look(request, node),
+                .None => d.answers.push(refuse(request.id, ENOENT)),
+            }
+        }
+        .Look => d.look(request, request.node),
+        .Open => d.open(request),
+        .OpenFolder | .Close { .. } | .CloseFolder => {
+            if request.question is .Close { handle } { d.handles.retain({ one => one.id != handle }) }
+            d.answers.push(if request.question == .OpenFolder { opened(request.id, 0) } else { done(request.id) })
+        }
+        .Read { handle, offset, size } => d.read(request, handle, offset, size),
+        .List { offset, size } => d.list(request, offset, size),
+        .Space => d.answers.push(no_space(request.id)),
+        .Interrupt { id } => {
+            if d.jobs.any({ job => job.request.id == id }) { d.answers.push(refuse(id, EINTR)) }
+            d.jobs.retain({ job => job.request.id != id })
+        }
+        .Write => d.answers.push(refuse(request.id, EROFS)),
+        .Unknown => d.answers.push(refuse(request.id, ENOSYS)),
+    }
+}
+
+/// Answers `Find` and `Look`, as soon as the size is known.
+priv fn Depot.look(mut d: Depot, request: Request, node: u64) {
+    let look: Look = if node == ROOT {
+        Look { node: ROOT, is_folder: true, read_only: false, size: 0, written: 0 }
+    } else {
+        let .Some((tree, at)) = d.locate(node) else {
+            d.answers.push(refuse(request.id, ESTALE))
+            return
+        }
+        let one = d.trees[tree].nodes[at]
+        let .Some(size) = one.size else {
+            let (list, file) = (d.trees[tree].list, one.file)
+            d.jobs.push(Job { request: Request { node, ..request.clone() }, wants: .Size })
+            if !d.measures.any({ measure => measure.node == node }) {
+                let stream = d.fresh_stream()
+                d.measures.push(Measure { stream, node })
+                d.wishes.push(rdp.FileWish { stream, list, file, part: .Size })
+            }
+            return
+        }
+        Look { node, is_folder: one.is_folder, read_only: one.read_only, size, written: one.written }
+    }
+    d.answers.push(if request.question == .Look { seen(request, look) } else { found(request, look) })
+}
+
+priv fn Depot.fresh_stream(mut d: Depot) -> u32 {
+    d.last_stream = d.last_stream.wrapping_add(1)
+    d.last_stream
+}
+
+priv fn Depot.open(mut d: Depot, request: Request) {
+    let .Some((tree, at)) = d.locate(request.node) else {
+        d.answers.push(refuse(request.id, ESTALE))
+        return
+    }
+    d.last_handle += 1
+    d.handles.push(Handle { id: d.last_handle, node: request.node, next: 0, run: 0 })
+    d.answers.push(opened(request.id, d.last_handle))
+
+    let in_row = list_of(d.last_opened) == list_of(request.node) && d.trees[tree].next_file(d.last_opened & 0xFFFF_FFFF) == .Some(at)
+    d.row = if in_row { std.num.min(d.row * 2 + 1, MAX_FILES_AHEAD) } else { 0 }
+    d.last_opened = request.node
+    let soon: Vec<u64> = []
+    let bytes: u64 = 0
+    let next = at
+    while soon.len() < d.row && d.trees[tree].next_file(next) is .Some(after) {
+        next = after
+        let size = d.trees[tree].nodes[after].size ?? 0
+        bytes += size
+        if size > CHUNK || bytes > MAX_BYTES_AHEAD { break }
+        if size > 0 { soon.push(node_of(d.trees[tree].list, after)) }
+    }
+    // What was fetched for files that are neither open nor next was not wanted after all.
+    let open: Vec<u64> = []
+    for one in d.handles { open.push(one.node) }
+    d.chunks.retain({ chunk => soon.contains(chunk.node) || open.contains(chunk.node) })
+    for node in soon { if d.chunks.len() < MAX_CHUNKS { d.fetch(node, 0) } }
+}
+
+priv fn Depot.read(mut d: Depot, request: Request, handle: u64, offset: u64, size: u64) {
+    let place = d.locate(request.node)
+    let index = d.handles.find_index({ one => one.id == handle })
+    let (.Some((tree, at)), .Some(reader)) = (place, index) else {
+        d.answers.push(refuse(request.id, ESTALE))
+        return
+    }
+    let total = d.trees[tree].nodes[at].size ?? 0
+    if offset >= total || size == 0 {
+        d.answers.push(done(request.id))
+        return
+    }
+    let end = std.num.min(total, offset.saturating_add(size))
+    let h = d.handles[reader]
+    let goes_on = offset <= h.next + DISORDER && offset + DISORDER >= h.next
+    let run = if goes_on { h.run + (end - offset) } else { 0 }
+    let next = if goes_on { std.num.max(h.next, end) } else { end }
+    d.handles[reader] = Handle { next, run, ..h }
+    d.jobs.push(Job { request: request.clone(), wants: .Bytes { offset, end } })
+
+    for chunk in offset / CHUNK..(end - 1) / CHUNK + 1 { d.fetch(request.node, chunk) }
+    let ahead = std.num.min(total, next + std.num.min(run, MAX_AHEAD))
+    if run > 0 {
+        for chunk in (end - 1) / CHUNK + 1..(ahead - 1) / CHUNK + 1 { if d.chunks.len() < MAX_CHUNKS { d.fetch(request.node, chunk) } }
+    }
+    d.settle()
+}
+
+/// Asks for a chunk of a file unless it is here or on its way.
+priv fn Depot.fetch(mut d: Depot, node: u64, number: u64) {
+    let offset = number * CHUNK
+    if d.chunks.any({ chunk => chunk.node == node && chunk.offset == offset }) { return }
+    let .Some((tree, at)) = d.locate(node) else { return }
+    let length = std.num.min(CHUNK, (d.trees[tree].nodes[at].size ?? 0) - offset)
+    let stream = d.fresh_stream()
+    d.wishes.push(rdp.FileWish { stream, list: list_of(node), file: d.trees[tree].nodes[at].file, part: .Bytes { offset, length: length.to_u32() } })
+    d.chunks.push(Chunk { stream, node, offset, length, bytes: [], failed: false })
+}
+
+/// Takes what the peer answered to a wish.
+pub fn Depot.take(mut d: Depot, stream: u32, move bytes: Option<Vec<u8>>) {
+    if d.chunks.find_index({ chunk => chunk.stream == stream }) is .Some(i) {
+        d.chunks[i].fill(move bytes)
+        // A peer may send less than asked, and then has more to say, unless it sends nothing at all.
+        let missing = d.chunks[i].length - d.chunks[i].bytes.len()
+        if missing > 0 && !d.chunks[i].failed {
+            let fresh = d.fresh_stream()
+            d.chunks[i].stream = fresh
+            let chunk = d.chunks[i]
+            if d.locate(chunk.node) is .Some((tree, at)) {
+                let part: rdp.FilePart = .Bytes { offset: chunk.offset + chunk.bytes.len(), length: missing.to_u32() }
+                d.wishes.push(rdp.FileWish { stream: fresh, list: list_of(chunk.node), file: d.trees[tree].nodes[at].file, part })
+            }
+        }
+        d.settle()
+    } else if d.measures.find_index({ one => one.stream == stream }) is .Some(i) {
+        let node = d.measures[i].node
+        d.measures.retain({ one => one.stream != stream })
+        let answer = std.bytes.Reader.new(bytes ?? [])
+        let size = answer.u64_le()
+        if (d.locate(node) is .Some((tree, at))) && size is .Some(_) { d.trees[tree].nodes[at].size = size }
+        d.settle()
+    }
+}
+
+priv fn Chunk.fill(mut c: Chunk, move bytes: Option<Vec<u8>>) {
+    match move bytes {
+        .Some(some) if some.len() > 0 && some.len() <= c.length - c.bytes.len() => {
+            if c.bytes.is_empty() { c.bytes = some } else { c.bytes.push_bytes(some) }
+        }
+        _ => c.failed = true,
+    }
+}
+
+priv fn Chunk.is_here(c: Chunk) -> bool { c.failed || c.bytes.len() == c.length }
+
+/// Answers every job that has all it needs, and drops the chunks that were read to their end.
+priv fn Depot.settle(mut d: Depot) {
+    let jobs = std.mem.take(mut d.jobs)
+    for job in jobs {
+        match job.wants {
+            .Size => {
+                let is_asked = d.measures.any({ one => one.node == job.request.node })
+                let is_known = (d.locate(job.request.node) is .Some((tree, at))) && d.trees[tree].nodes[at].size is .Some(_)
+                if is_known {
+                    d.look(job.request, job.request.node)
+                } else if is_asked {
+                    d.jobs.push(job.clone())
+                } else {
+                    d.answers.push(refuse(job.request.id, EIO))
+                }
+            }
+            .Bytes { offset, end } => match d.gather(job.request, offset, end) {
+                .Some(answer) => d.answers.push(answer),
+                .None => d.jobs.push(job.clone()),
+            },
+        }
+    }
+    let waiting: Vec<(u64, u64, u64)> = []
+    for job in d.jobs { if job.wants is .Bytes { offset, end } { waiting.push((job.request.node, offset, end)) } }
+    let readers = d.handles.clone()
+    d.chunks.retain({ chunk =>
+        let end = chunk.offset + chunk.length
+        let is_wanted = waiting.any({ w => w.0 == chunk.node && w.1 < end && w.2 > chunk.offset })
+        let is_read = readers.any({ h => h.node == chunk.node && h.next >= end })
+        is_wanted || !chunk.failed && !(is_read && chunk.is_here())
+    })
+}
+
+/// The answer to a read, if all of it is here.
+priv fn Depot.gather(d: Depot, request: Request, offset: u64, end: u64) -> Option<Vec<u8>> {
+    let out = begin(request.id)
+    let at = offset
+    while at < end {
+        let start = at / CHUNK * CHUNK
+        let .Some(i) = d.chunks.find_index({ chunk => chunk.node == request.node && chunk.offset == start }) else { return .Some(refuse(request.id, EIO)) }
+        let chunk = d.chunks[i]
+        if !chunk.is_here() { return .None }
+        if chunk.failed { return .Some(refuse(request.id, EIO)) }
+        let to = std.num.min(end - start, chunk.length)
+        out.push_bytes(chunk.bytes[at - start..to])
+        at = start + to
+    }
+    .Some(finish(out))
+}
+
+/// One name in a folder, if it has that many. The two names that every folder has come first.
+priv fn Depot.entry(d: Depot, folder: u64, index: u64) -> Option<(u64, bool, str)> {
+    if index == 0 { return .Some((folder, true, ".")) }
+    if index == 1 { return .Some((ROOT, true, "..")) }
+    let child = index - 2
+    if folder == ROOT {
+        if child >= d.trees.len() { return .None }
+        return .Some((node_of(d.trees[child].list, 0), true, d.trees[child].nodes[0].name.clone()))
+    }
+    let (tree, at) = d.locate(folder)?
+    let inside = d.trees[tree].nodes[at].inside
+    if child >= inside.len() { return .None }
+    let one = d.trees[tree].nodes[inside[child]]
+    .Some((node_of(d.trees[tree].list, inside[child]), one.is_folder, one.name.clone()))
+}
+
+priv fn Depot.list(mut d: Depot, request: Request, offset: u64, size: u64) {
+    let out = begin(request.id)
+    let next = offset
+    while d.entry(request.node, next) is .Some((node, is_folder, name)) && push_name(mut out, HEADER_OUT + size, node, next + 1, is_folder, name) { next += 1 }
+    d.answers.push(finish(out))
+}

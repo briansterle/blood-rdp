@@ -9,6 +9,9 @@ pub linear struct Client {
     priv pointers: Vec<Option<rdp.PointerShape>>
     priv pointer: Option<rdp.Pointer>
     priv clipboard: rdp.ClipboardChannel
+    /// For everything large that leaves.
+    priv courtesy: rdp.Courtesy
+    priv clock: std.time.Timer
     priv sound_channel: Option<rdp.ChannelId>
     priv sound_joiner: rdp.Joiner
     priv sound: rdp.Sound
@@ -118,6 +121,8 @@ pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, m
         pointers: []
         pointer: .None
         clipboard: rdp.ClipboardChannel.new(session.channels, .Client)
+        courtesy: rdp.Courtesy.new()
+        clock: std.time.Timer.start()
         sound_channel
         sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
         sound: rdp.Sound.new(.Client)
@@ -164,13 +169,13 @@ pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.
 pub fn Client.fd(c: Client) -> std.os.BorrowedFd { c.link.fd() }
 
 /// Waits for the server, then handles everything that has arrived. Fails `Closed` at the end.
-pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     c.link.fill()?
     c.process()?
 }
 
 /// Handles every whole PDU received, then sends the replies.
-priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let rx = std.mem.take(mut c.link.rx)
     let at: u64 = 0
     while true {
@@ -267,21 +272,38 @@ priv fn Client.on_sound_message(mut c: Client, message: [u8], via_dvc: bool) {
 }
 
 /// Tells the server what was copied on this side.
-pub fn Client.set_clipboard(mut c: Client, move clip: rdp.Clip) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+pub fn Client.set_clipboard(mut c: Client, move clip: rdp.Clip) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
     c.clipboard.set(clip)
     c.send_piece()?
 }
 
 /// Asks for the picture that the server offered.
-pub fn Client.fetch_clipboard(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+pub fn Client.fetch_clipboard(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
     c.clipboard.fetch()
+    c.send_piece()?
+}
+
+/// Asks for a part of one of the server's files.
+pub fn Client.ask_part(mut c: Client, wish: rdp.FileWish) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
+    c.clipboard.ask_part(wish)
+    c.send_piece()?
+}
+
+/// Tells the server which files were copied on this side, when it wants to know.
+pub fn Client.give_list(mut c: Client, list: u32, move files: Option<Vec<rdp.LocalFile>>) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
+    c.clipboard.give_list(list, files)
+    c.send_piece()?
+}
+
+pub fn Client.give_part(mut c: Client, stream: u32, bytes: Option<Vec<u8>>) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
+    c.clipboard.give_part(stream, bytes)
     c.send_piece()?
 }
 
 /// Sends the next piece of what waits for the clipboard, if the network can take it. Whatever more there
 /// is counts as an errand.
-priv fn Client.send_piece(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    if !c.link.is_full() { c.clipboard.push_piece(c.session.sender, mut c.link.tx) }
+priv fn Client.send_piece(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
+    if !c.link.is_full() { c.push_pieces() }
     c.link.flush()?
 }
 
@@ -344,7 +366,7 @@ priv fn Client.restart(mut c: Client, share: u32, peer: rdp.Capabilities) {
 }
 
 /// Like `pump`, but gives up after `limit`. Returns whether anything arrived.
-pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     if !c.link.take_buffered()? {
         if !c.link.wait(limit)? { return false }
         c.link.fill()?
@@ -354,13 +376,13 @@ pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { 
 }
 
 /// Handles what has arrived on a socket known to be readable, without waiting for more.
-pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let _ = c.link.receive()?
     c.drain()?
 }
 
 /// Handles what is already in memory, such as pictures that came with the end of the handshake.
-pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     // A batch may end with the server's goodbye: handle what came before it first.
     let ended = false
     while !ended && (c.link.take_buffered() catch {
@@ -379,7 +401,7 @@ pub fn Client.take_redirection(mut c: Client) -> Option<rdp.Redirection> { std.m
 
 /// Whether the server ended the session on purpose, asked once the connection has failed. What the
 /// server said last may still lie unread.
-pub fn Client.was_dismissed(mut c: Client) -> bool needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } {
+pub fn Client.was_dismissed(mut c: Client) -> bool needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } {
     let _rest: Option<()> = try c.pump_ready()
     c.dismissed || c.reason != 0
 }

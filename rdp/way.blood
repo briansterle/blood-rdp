@@ -8,3 +8,29 @@ pub struct Way {
     /// By how many milliseconds a packet now takes longer than at best.
     pub delay: u64
 }
+
+/// How much longer than at best a packet may take before large things give way, in milliseconds.
+const CROWDED_MS: u64 = 20
+
+/// Longest rest between two pieces.
+const LONGEST_REST_MS: u64 = 250
+
+/// Keeps files from filling the queues of the routers on the way, where input and pictures would wait behind them.
+/// As soon as packets take longer, files get half of what the network carries, until the queues are empty.
+@derive(Copy, Eq, Show)
+pub struct Courtesy { priv due: u64 }
+
+pub fn Courtesy.new() -> Courtesy { Courtesy { due: 0 } }
+
+/// Whether the next piece may leave. Times are in milliseconds.
+pub fn Courtesy.is_due(c: Courtesy, now: u64) -> bool { now >= c.due }
+
+/// How long to wait for that.
+pub fn Courtesy.rest(c: Courtesy, now: u64) -> u64 { c.due - std.num.min(c.due, now) }
+
+/// Notes that `bytes` of files have left. Without a `way`, nothing is known that they could hinder.
+pub fn Courtesy.sent(mut c: Courtesy, bytes: u64, way: Option<Way>, now: u64) {
+    let .Some(w) = way else { return }
+    if w.delay <= CROWDED_MS { return }
+    c.due = now + std.num.min(2 * bytes / std.num.max(w.rate, 1), LONGEST_REST_MS)
+}

@@ -1,0 +1,120 @@
+namespace rdp
+
+priv fn here(name: str, size: u64) -> LocalFile {
+    LocalFile { path: "/home/x/$name", shown: CopiedFile { name: name.replace("/", "\\"), size: .Some(size), written: .Some(133_000_000_000_000_000) } }
+}
+
+/// The news that matter here, which are never more than one at a time.
+priv fn pass(mut from: Vec<Vec<u8>>, mut to: Clipboard, mut back: Vec<Vec<u8>>) -> Option<ClipboardNews> fails { Error } {
+    let last: Option<ClipboardNews> = .None
+    for message in std.mem.take(mut from) { if to.receive(message, false, mut back)? is .Some(news) { last = .Some(news) } }
+    last
+}
+
+/// A client and a server whose handshake is over.
+priv fn pair(mut to_client: Vec<Vec<u8>>, mut to_server: Vec<Vec<u8>>) -> (Clipboard, Clipboard) fails { Error } {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    server.start(mut to_client)
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    let _ = pass(mut to_server, mut server, mut to_client)?
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    (client, server)
+}
+
+test "files go to the other side one part at a time, also after something else was copied" {
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    let (client, server) = pair(mut to_client, mut to_server)?
+
+    client.set_local(.Files(["/home/x/a", "/home/x/dir"]), mut to_server)
+    assert pass(mut to_server, mut server, mut to_client)? == .None
+    assert pass(mut to_client, mut client, mut to_server)? == .Some(.ListWanted { list: 1, paths: ["/home/x/a", "/home/x/dir"] })
+    let files: Vec<LocalFile> = [here("a", 5_000_000_000), here("dir/ü", 7)]
+    client.give_list(1, .Some(files.clone()), mut to_server)
+    assert pass(mut to_server, mut server, mut to_client)? == .Some(.Listed { list: 1, files: [files[0].shown.clone(), files[1].shown.clone()] })
+    assert to_client.is_empty()
+
+    for round in 0..2u32 {
+        let part: FilePart = .Bytes { offset: 4_999_999_990, length: 10 }
+        assert server.ask_part(FileWish { stream: 9, list: 1, file: 0, part }, mut to_client) == .None
+        assert server.ask_part(FileWish { stream: 10, list: 1, file: 1, part: .Size }, mut to_client) == .None
+        assert pass(mut to_client, mut client, mut to_server)? == .None
+        assert client.take_wish(mut to_server) == .Some(.PartWanted { stream: 9, path: "/home/x/a", part })
+        assert client.take_wish(mut to_server) == .Some(.PartWanted { stream: 10, path: "/home/x/dir/ü", part: .Size })
+        assert client.take_wish(mut to_server) == .None
+        to_server.push(encode_part(9, .Some([1, 2, 3])))
+        assert pass(mut to_server, mut server, mut to_client)? == .Some(.Part { stream: 9, bytes: .Some([1, 2, 3]) })
+        // The server has locked the list, so this takes nothing away from it.
+        if round == 0 {
+            client.set_local(.Text("else"), mut to_server)
+            let _ = pass(mut to_server, mut server, mut to_client)?
+            let _ = pass(mut to_client, mut client, mut to_server)?
+            let _ = pass(mut to_server, mut server, mut to_client)?
+        }
+    }
+}
+
+test "only what was copied can be read" {
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    let (client, server) = pair(mut to_client, mut to_server)?
+    client.set_local(.Files(["/home/x/a"]), mut to_server)
+    let _ = pass(mut to_server, mut server, mut to_client)?
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    client.give_list(1, .Some([here("a", 5)]), mut to_server)
+    let _ = pass(mut to_server, mut server, mut to_client)?
+    assert server.ask_part(FileWish { stream: 1, list: 1, file: 1, part: .Size }, mut to_client) == .None
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    assert client.take_wish(mut to_server) == .None
+    assert pass(mut to_server, mut server, mut to_client)? == .Some(.Part { stream: 1, bytes: .None })
+    // Of a list that was never given there is nothing.
+    assert server.ask_part(FileWish { stream: 2, list: 7, file: 0, part: .Size }, mut to_client) == .Some(.Part { stream: 2, bytes: .None })
+}
+
+test "a peer that cannot lock loses its files with the next copy" {
+    let client = Clipboard.new(.Client)
+    let out: Vec<Vec<u8>> = []
+    // Long names and files, but neither locks nor large files, as xrdp has it.
+    let _ = client.receive(b"\x07\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01\x00\x0c\x00\x02\x00\x00\x00\x0e\x00\x00\x00", false, mut out)?
+    let _ = client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", false, mut out)?
+    let list: Vec<u8> = [2, 0, 0, 0, 46, 0, 0, 0, 0, 0xC0, 0, 0]
+    push_utf16(mut list, "FileGroupDescriptorW")
+    list.push_u16_le(0)
+    let _ = client.receive(list, false, mut out)?
+    let answer: Vec<u8> = [5, 0, 1, 0]
+    let body = encode_list([here("a", 5)])
+    answer.push_u32_le(body.len().to_u32())
+    answer.push_bytes(body)
+    assert client.receive(answer, false, mut out)? == .Some(.Listed { list: 1, files: [here("a", 5).shown] })
+    out.clear()
+    assert client.ask_part(FileWish { stream: 1, list: 1, file: 0, part: .Size }, mut out) == .None
+    assert out[0].len() == 8 + 24
+    assert client.ask_part(FileWish { stream: 2, list: 1, file: 0, part: .Bytes { offset: 0x1_0000_0000, length: 1 } }, mut out) == .Some(.Part { stream: 2, bytes: .None })
+    let _ = client.receive(b"\x02\x00\x00\x00\x06\x00\x00\x00\x0d\x00\x00\x00\x00\x00", false, mut out)?
+    assert client.ask_part(FileWish { stream: 3, list: 1, file: 0, part: .Size }, mut out) == .Some(.Part { stream: 3, bytes: .None })
+}
+
+test "a list that cannot be made fails for the peer too" {
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    let (client, server) = pair(mut to_client, mut to_server)?
+    client.set_local(.Files(["/gone"]), mut to_server)
+    let _ = pass(mut to_server, mut server, mut to_client)?
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    client.give_list(1, .None, mut to_server)
+    assert pass(mut to_server, mut server, mut to_client)? == .None
+    // The next thing is not taken for the answer to this.
+    client.set_local(.Text("text"), mut to_server)
+    let _ = pass(mut to_server, mut server, mut to_client)?
+    let _ = pass(mut to_client, mut client, mut to_server)?
+    assert pass(mut to_server, mut server, mut to_client)? == .Some(.Arrived(.Text("text")))
+}
+
+test "names with spaces and signs survive as URIs" {
+    let paths: Vec<str> = ["/home/x/a b", "/tmp/100% + ü?#.txt", "/"]
+    assert paths_of_uris(uris_of_paths(paths)) == paths
+    assert uris_of_paths(["/a b"]) == "file:///a%20b\r\n"
+    assert copied_uris(["/a", "/b"]) == "copy\nfile:///a\nfile:///b"
+    assert paths_of_uris("# comment\r\nhttps://example.org/x\r\nfile://host/a\r\nfile:/b\nfile:///c%00\nfile://\n") == ["/a", "/b"]
+}

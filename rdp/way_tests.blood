@@ -1,0 +1,15 @@
+namespace rdp
+
+test "files rest only while the network is crowded" {
+    let c = Courtesy.new()
+    c.sent(16_000, .Some(Way { rate: 1000, delay: 3 }), 100)
+    assert c.is_due(100)
+    c.sent(16_000, .Some(Way { rate: 1000, delay: 60 }), 100)
+    assert !c.is_due(131) && c.rest(131) == 1
+    assert c.is_due(132) && c.rest(140) == 0
+    c.sent(16_000, .None, 200)
+    assert c.is_due(200)
+    // A way that seems to carry nothing at all is tried again soon.
+    c.sent(16_000, .Some(Way { rate: 0, delay: 900 }), 200)
+    assert c.rest(200) == LONGEST_REST_MS
+}

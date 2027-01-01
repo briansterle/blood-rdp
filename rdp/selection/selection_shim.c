@@ -8,6 +8,8 @@
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
 
+enum { TEXT, PICTURE, FILES, KINDS };
+
 /* Somebody who wants what we have on the clipboard. */
 typedef struct rx_asker {
     xcb_window_t window;
@@ -17,15 +19,18 @@ typedef struct rx_asker {
 
 enum { MOST_ASKERS = 8 };
 
+typedef struct rx_bytes { uint8_t *data; size_t len; } rx_bytes;
+
 typedef struct rx_selection {
     xcb_connection_t *x;
     xcb_window_t win;
     uint8_t fixes_event;
-    size_t text_limit, picture_limit;
+    size_t limits[KINDS];
 
     xcb_atom_t clipboard;
-    xcb_atom_t utf8_string;
-    xcb_atom_t png;
+    xcb_atom_t types[KINDS];
+    /* Some file managers want to read in the list itself whether the files are copied or moved. */
+    xcb_atom_t gnome_files, mate_files;
     xcb_atom_t targets;
     xcb_atom_t incr;
     /* Where the current transfer arrives. The next one uses another, in case two overlap. */
@@ -33,19 +38,20 @@ typedef struct rx_selection {
     xcb_atom_t prop;
     unsigned turn;
 
-    /* What we serve to X11 clients when we own CLIPBOARD: text, or a picture, which may have been
-     * promised only. Then the askers wait for it, and `wanted` is set until the caller knows. */
+    /* What we serve to X11 clients when we own CLIPBOARD. A picture may have been promised only. Then the
+     * askers wait for it, and `wanted` is set until the caller knows. */
     int owning;
-    int out_picture;
+    int out_kind;
     int promised;
     int wanted;
     rx_asker askers[MOST_ASKERS];
     unsigned asking;
-    uint8_t *out_buf;
-    size_t out_len;
+    rx_bytes out;
+    rx_bytes out_list; /* the files again, for the file managers above */
 
-    /* Whether we asked another X11 client for a picture and not for text. */
-    int in_picture;
+    /* What we asked another X11 client for, and what to ask for instead if it makes no sense, or none. */
+    int in_kind;
+    xcb_atom_t in_else;
 
     /* In-progress INCR transfer from it. */
     int in_incr;
@@ -56,14 +62,15 @@ typedef struct rx_selection {
 
     /* What arrived, waiting for Blood to collect it. */
     int has_ready;
-    int ready_picture;
+    int ready_kind;
     uint8_t *ready_buf;
     size_t ready_len;
 } rx_selection;
 
 void rx_close(rx_selection *s) {
     if (!s) return;
-    free(s->out_buf);
+    free(s->out.data);
+    free(s->out_list.data);
     free(s->in_buf);
     free(s->ready_buf);
     if (s->x) xcb_disconnect(s->x);
@@ -82,16 +89,18 @@ static xcb_intern_atom_cookie_t intern(xcb_connection_t *x, const char *name) {
     return xcb_intern_atom(x, 0, (uint16_t)strlen(name), name);
 }
 
-rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit) {
+rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit,
+                      uint64_t files_limit) {
     char text[256];
-    if (n >= sizeof text || text_limit == 0 || picture_limit == 0) return NULL;
+    if (n >= sizeof text || text_limit == 0 || picture_limit == 0 || files_limit == 0) return NULL;
     memcpy(text, name, n);
     text[n] = 0;
 
     rx_selection *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->text_limit = (size_t)text_limit;
-    s->picture_limit = (size_t)picture_limit;
+    s->limits[TEXT] = (size_t)text_limit;
+    s->limits[PICTURE] = (size_t)picture_limit;
+    s->limits[FILES] = (size_t)files_limit;
 
     int index = 0;
     char kind[] = "MIT-MAGIC-COOKIE-1";
@@ -111,6 +120,9 @@ rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size
     xcb_intern_atom_cookie_t c_clip = intern(s->x, "CLIPBOARD");
     xcb_intern_atom_cookie_t c_utf8 = intern(s->x, "UTF8_STRING");
     xcb_intern_atom_cookie_t c_png = intern(s->x, "image/png");
+    xcb_intern_atom_cookie_t c_uris = intern(s->x, "text/uri-list");
+    xcb_intern_atom_cookie_t c_gnome = intern(s->x, "x-special/gnome-copied-files");
+    xcb_intern_atom_cookie_t c_mate = intern(s->x, "x-special/mate-copied-files");
     xcb_intern_atom_cookie_t c_targets = intern(s->x, "TARGETS");
     xcb_intern_atom_cookie_t c_incr = intern(s->x, "INCR");
     xcb_intern_atom_cookie_t c_props[4];
@@ -119,13 +131,18 @@ rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size
 
     free(xcb_xfixes_query_version_reply(s->x, ver, NULL));
     s->clipboard = get_atom(s->x, c_clip);
-    s->utf8_string = get_atom(s->x, c_utf8);
-    s->png = get_atom(s->x, c_png);
+    s->types[TEXT] = get_atom(s->x, c_utf8);
+    s->types[PICTURE] = get_atom(s->x, c_png);
+    s->types[FILES] = get_atom(s->x, c_uris);
+    s->gnome_files = get_atom(s->x, c_gnome);
+    s->mate_files = get_atom(s->x, c_mate);
     s->targets = get_atom(s->x, c_targets);
     s->incr = get_atom(s->x, c_incr);
     for (int i = 0; i < 4; i++) s->props[i] = get_atom(s->x, c_props[i]);
     s->prop = s->props[0];
-    if (!s->clipboard || !s->utf8_string || !s->png || !s->targets || !s->incr || !s->prop) goto fail;
+    if (!s->clipboard || !s->types[TEXT] || !s->types[PICTURE] || !s->types[FILES] || !s->gnome_files || !s->mate_files ||
+        !s->targets || !s->incr || !s->prop)
+        goto fail;
 
     s->win = xcb_generate_id(s->x);
     uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
@@ -144,11 +161,12 @@ fail:
 
 int32_t rx_fd(rx_selection *s) { return xcb_get_file_descriptor(s->x); }
 
-static size_t limit_of(const rx_selection *s) { return s->in_picture ? s->picture_limit : s->text_limit; }
+static size_t limit_of(const rx_selection *s) { return s->limits[s->in_kind]; }
 
 /* Asks the clipboard's owner. What is still on its way from earlier goes to another property. */
 static void ask(rx_selection *s, xcb_atom_t target) {
-    s->in_picture = target == s->png;
+    s->in_kind = target == s->types[PICTURE] ? PICTURE : target == s->types[FILES] ? FILES : TEXT;
+    s->in_else = XCB_ATOM_NONE;
     s->in_incr = 0;
     s->in_len = 0;
     s->in_overflow = 0;
@@ -156,25 +174,34 @@ static void ask(rx_selection *s, xcb_atom_t target) {
     xcb_convert_selection(s->x, s->win, s->clipboard, target, s->prop, XCB_CURRENT_TIME);
 }
 
-/* Text comes before a picture of it, as from a spreadsheet. */
+/* Files come before their names, and text before a picture of it, as from a spreadsheet. */
 static void choose_target(rx_selection *s) {
     xcb_get_property_reply_t *r = xcb_get_property_reply(
         s->x, xcb_get_property(s->x, 1, s->win, s->prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 1024), NULL);
     if (!r) return;
-    int text = 0, picture = 0;
+    int has_kind[KINDS] = {0};
     if (r->format == 32) {
         const xcb_atom_t *has = xcb_get_property_value(r);
         for (int i = 0; i < xcb_get_property_value_length(r) / 4; i++) {
-            text |= has[i] == s->utf8_string;
-            picture |= has[i] == s->png;
+            for (int kind = 0; kind < KINDS; kind++) has_kind[kind] |= has[i] == s->types[kind];
         }
     }
     free(r);
-    if (text) ask(s, s->utf8_string);
-    else if (picture) ask(s, s->png);
+    xcb_atom_t other = has_kind[TEXT] ? s->types[TEXT] : has_kind[PICTURE] ? s->types[PICTURE] : XCB_ATOM_NONE;
+    if (has_kind[FILES]) {
+        ask(s, s->types[FILES]);
+        s->in_else = other;
+    } else if (other) {
+        ask(s, other);
+    }
 }
 
 static void deliver(rx_selection *s, const uint8_t *data, size_t len) {
+    /* Browsers put the addresses of pages into the same kind of list. */
+    if (s->in_kind == FILES && !memmem(data, len, "file:", 5)) {
+        if (s->in_else) ask(s, s->in_else);
+        return;
+    }
     uint8_t *copy = NULL;
     if (len > 0) {
         copy = malloc(len);
@@ -184,7 +211,7 @@ static void deliver(rx_selection *s, const uint8_t *data, size_t len) {
     free(s->ready_buf);
     s->ready_buf = copy;
     s->ready_len = len;
-    s->ready_picture = s->in_picture;
+    s->ready_kind = s->in_kind;
     s->has_ready = 1;
 }
 
@@ -229,14 +256,16 @@ static void read_property(rx_selection *s, int from_incr) {
             s->in_incr = 1;
             s->in_overflow = 0;
             s->in_len = 0;
-        } else if (r->type == (s->in_picture ? s->png : s->utf8_string) && r->bytes_after == 0 && len <= limit_of(s)) {
+        } else if (r->type == s->types[s->in_kind] && r->bytes_after == 0 && len <= limit_of(s)) {
             deliver(s, val, len);
         }
     } else if (len == 0) {
+        size_t whole = s->in_len;
+        int fits = !s->in_overflow;
         s->in_incr = 0;
-        if (!s->in_overflow) deliver(s, s->in_buf, s->in_len);
         s->in_len = 0;
         s->in_overflow = 0;
+        if (fits) deliver(s, s->in_buf, whole);
     } else if (r->bytes_after > 0) {
         s->in_overflow = 1;
     } else {
@@ -260,12 +289,13 @@ static void notify(rx_selection *s, const rx_asker *who, xcb_atom_t property) {
 
 static void give(rx_selection *s, const rx_asker *who) {
     size_t max_bytes = (size_t)xcb_get_maximum_request_length(s->x) * 4;
-    if (s->out_len + 64 > max_bytes) {
+    const rx_bytes *out = who->target == s->types[s->out_kind] ? &s->out : &s->out_list;
+    if (out->len + 64 > max_bytes) {
         notify(s, who, XCB_ATOM_NONE);
         return;
     }
-    const uint8_t *data = s->out_buf ? s->out_buf : (const uint8_t *)"";
-    xcb_change_property(s->x, XCB_PROP_MODE_REPLACE, who->window, who->property, who->target, 8, (uint32_t)s->out_len, data);
+    const uint8_t *data = out->data ? out->data : (const uint8_t *)"";
+    xcb_change_property(s->x, XCB_PROP_MODE_REPLACE, who->window, who->property, who->target, 8, (uint32_t)out->len, data);
     notify(s, who, who->property);
 }
 
@@ -281,14 +311,14 @@ static void answer_all(rx_selection *s, int have) {
 static void handle_request(rx_selection *s, const xcb_selection_request_event_t *req) {
     rx_asker who = {.window = req->requestor, .target = req->target, .time = req->time,
                     .property = req->property == XCB_ATOM_NONE ? req->target : req->property};
-    int picture = s->out_picture || s->promised;
+    int is_list = s->out_kind == FILES && (req->target == s->gnome_files || req->target == s->mate_files);
     if (req->selection != s->clipboard || !s->owning) {
         notify(s, &who, XCB_ATOM_NONE);
     } else if (req->target == s->targets) {
-        xcb_atom_t supported[2] = { s->targets, picture ? s->png : s->utf8_string };
-        xcb_change_property(s->x, XCB_PROP_MODE_REPLACE, who.window, who.property, XCB_ATOM_ATOM, 32, 2, supported);
+        xcb_atom_t supported[4] = { s->targets, s->types[s->out_kind], s->gnome_files, s->mate_files };
+        xcb_change_property(s->x, XCB_PROP_MODE_REPLACE, who.window, who.property, XCB_ATOM_ATOM, 32, s->out_kind == FILES ? 4 : 2, supported);
         notify(s, &who, who.property);
-    } else if (req->target != (picture ? s->png : s->utf8_string)) {
+    } else if (req->target != s->types[s->out_kind] && !is_list) {
         notify(s, &who, XCB_ATOM_NONE);
     } else if (!s->promised) {
         give(s, &who);
@@ -322,7 +352,7 @@ int64_t rx_poll(rx_selection *s) {
                 /* not for us */
             } else if (ev->target == s->targets) {
                 if (ev->property == s->prop) choose_target(s);
-                else if (ev->property == XCB_ATOM_NONE) ask(s, s->utf8_string); /* an owner that cannot tell */
+                else if (ev->property == XCB_ATOM_NONE) ask(s, s->types[TEXT]); /* an owner that cannot tell */
             } else if (ev->property == s->prop) {
                 read_property(s, 0);
             }
@@ -358,39 +388,40 @@ uint64_t rx_copy(rx_selection *s, uint8_t *out, size_t cap) {
     return (uint64_t)n;
 }
 
-int32_t rx_has_picture(rx_selection *s) { return s->has_ready && s->ready_picture; }
+uint32_t rx_kind(rx_selection *s) { return s->has_ready ? (uint32_t)s->ready_kind : TEXT; }
 
 static void claim(rx_selection *s) {
     s->owning = 1;
     xcb_set_selection_owner(s->x, s->win, s->clipboard, XCB_CURRENT_TIME);
 }
 
-void rx_set(rx_selection *s, const uint8_t *data, size_t n, int32_t picture) {
-    if (n > (picture ? s->picture_limit : s->text_limit)) return;
-    uint8_t *copy = NULL;
-    if (n > 0) {
-        copy = malloc(n);
-        if (!copy) return;
-        memcpy(copy, data, n);
-    }
-    free(s->out_buf);
-    s->out_buf = copy;
-    s->out_len = n;
-    s->out_picture = picture;
+static void keep(rx_bytes *to, const uint8_t *data, size_t n) {
+    free(to->data);
+    *to = (rx_bytes){.data = n > 0 ? malloc(n) : NULL};
+    if (!to->data) return;
+    memcpy(to->data, data, n);
+    to->len = n;
+}
+
+/* `more` is for the file managers that want another list of the files. */
+void rx_set(rx_selection *s, uint32_t kind, const uint8_t *data, size_t n, const uint8_t *more, size_t m) {
+    if (kind >= KINDS || n > s->limits[kind] || m > s->limits[kind]) return;
+    keep(&s->out, data, n);
+    keep(&s->out_list, more, m);
+    s->out_kind = (int)kind;
     /* What was promised is not news to those who watch the clipboard. */
-    if (!(s->owning && s->promised && picture)) claim(s);
+    if (!(s->owning && s->promised && kind == PICTURE)) claim(s);
     s->promised = 0;
-    answer_all(s, picture);
+    answer_all(s, kind == PICTURE);
     xcb_flush(s->x);
 }
 
 /* Claims the clipboard for a picture that is to follow when somebody wants it. */
 void rx_promise(rx_selection *s) {
     answer_all(s, 0);
-    free(s->out_buf);
-    s->out_buf = NULL;
-    s->out_len = 0;
-    s->out_picture = 0;
+    keep(&s->out, NULL, 0);
+    keep(&s->out_list, NULL, 0);
+    s->out_kind = PICTURE;
     s->promised = 1;
     claim(s);
     xcb_flush(s->x);

@@ -2,7 +2,7 @@
 namespace rdp
 
 /// Most messages that wait to leave. A peer that causes more does not read them.
-const MAX_CLIPBOARD_WAITING: u64 = 64
+const MAX_CLIPBOARD_WAITING: u64 = 1024
 
 /// How much may wait while the peer can still ask for more.
 const CLIPBOARD_BUSY: u64 = 64 * 1024
@@ -13,7 +13,9 @@ pub struct ClipboardChannel {
     priv joiner: Joiner
     priv clipboard: Clipboard
     priv outbox: Outbox
-    priv news: Option<ClipboardNews>
+    /// Parts of files. They can be many, and everything else may overtake them.
+    priv parts: Outbox
+    priv news: std.VecDeque<ClipboardNews>
 }
 
 /// Uses the clipboard's channel if it is among the `channels` of the session.
@@ -21,7 +23,7 @@ pub fn ClipboardChannel.new(channels: [Channel], role: ClipboardRole) -> Clipboa
     let id: Option<ChannelId> = .None
     for channel in channels { if channel.name == CLIPBOARD_CHANNEL { id = .Some(channel.id) } }
     let clipboard = Clipboard.new(role)
-    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), news: .None }
+    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), parts: Outbox.new(), news: std.VecDeque.new() }
     let hello: Vec<Vec<u8>> = []
     c.clipboard.start(mut hello)
     c.send(hello)
@@ -36,13 +38,21 @@ pub fn ClipboardChannel.receive(mut c: ClipboardChannel, chunk: [u8]) {
     if (try c.joiner.take(chunk)) is .Ok(.Some(message)) {
         let replies: Vec<Vec<u8>> = []
         let busy = c.outbox.bytes() > CLIPBOARD_BUSY
-        if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) { c.news = .Some(news) }
+        if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) { c.news.push_back(news) }
         c.send(replies)
     }
 }
 
-/// What happened to the peer's clipboard since the last call. Only the newest counts.
-pub fn ClipboardChannel.take_news(mut c: ClipboardChannel) -> Option<ClipboardNews> { std.mem.take(mut c.news) }
+/// What happened since the last call. Take all there is. The peer's wishes for parts of files come only as
+/// fast as it reads them.
+pub fn ClipboardChannel.take_news(mut c: ClipboardChannel) -> Option<ClipboardNews> {
+    if c.news.pop_front() is .Some(news) { return .Some(news) }
+    if c.parts.bytes() > CLIPBOARD_BUSY { return .None }
+    let refusals: Vec<Vec<u8>> = []
+    let wish = c.clipboard.take_wish(mut refusals)
+    for message in refusals { c.parts.push(message.clone()) }
+    wish
+}
 
 /// Tells the peer what was copied here.
 pub fn ClipboardChannel.set(mut c: ClipboardChannel, move clip: Clip) {
@@ -54,16 +64,55 @@ pub fn ClipboardChannel.set(mut c: ClipboardChannel, move clip: Clip) {
 /// Asks for the picture that the peer offered. It arrives as news.
 pub fn ClipboardChannel.fetch(mut c: ClipboardChannel) {
     let messages: Vec<Vec<u8>> = []
-    if c.clipboard.fetch(mut messages) is .Some(news) { c.news = .Some(news) }
+    if c.clipboard.fetch(mut messages) is .Some(news) { c.news.push_back(news) }
     c.send(messages)
 }
 
-/// Whether something has to leave.
-pub fn ClipboardChannel.is_sending(c: ClipboardChannel) -> bool { !c.outbox.is_empty() }
+/// Asks for a part of one of the peer's files. It arrives as news.
+pub fn ClipboardChannel.ask_part(mut c: ClipboardChannel, wish: FileWish) {
+    let messages: Vec<Vec<u8>> = []
+    if c.clipboard.ask_part(wish, mut messages) is .Some(news) { c.news.push_back(news) }
+    c.send(messages)
+}
 
-/// Appends the next piece of what has to leave.
-pub fn ClipboardChannel.push_piece(mut c: ClipboardChannel, from: Sender, mut tx: Vec<u8>) {
-    if c.id is .Some(channel) { c.outbox.push_piece(from, channel, mut tx) }
+/// Answers the news `ListWanted`.
+pub fn ClipboardChannel.give_list(mut c: ClipboardChannel, list: u32, move files: Option<Vec<LocalFile>>) {
+    let messages: Vec<Vec<u8>> = []
+    c.clipboard.give_list(list, files, mut messages)
+    c.send(messages)
+}
+
+/// Answers the news `PartWanted`.
+pub fn ClipboardChannel.give_part(mut c: ClipboardChannel, stream: u32, bytes: Option<Vec<u8>>) {
+    if c.id is .Some(_) { c.parts.push(encode_part(stream, bytes)) }
+}
+
+/// Whether something has to leave.
+pub fn ClipboardChannel.is_sending(c: ClipboardChannel) -> bool { !c.outbox.is_empty() || !c.parts.is_empty() }
+
+/// Whether that is more than parts of files, which may wait for a better moment.
+pub fn ClipboardChannel.is_urgent(c: ClipboardChannel) -> bool { !c.outbox.is_empty() }
+
+/// Whether `take_news` has any.
+pub fn ClipboardChannel.has_news(c: ClipboardChannel) -> bool { !c.news.is_empty() || c.parts.bytes() <= CLIPBOARD_BUSY && c.clipboard.has_wishes() }
+
+/// Appends the next piece of what has to leave, `with_files` or without. Returns how much of it is of files.
+pub fn ClipboardChannel.push_piece(mut c: ClipboardChannel, from: Sender, with_files: bool, mut tx: Vec<u8>) -> u64 {
+    let .Some(channel) = c.id else { return 0 }
+    let end = tx.len() + PIECE_BYTES
+    let files: u64 = 0
+    while tx.len() < end {
+        if !c.outbox.is_empty() && !c.parts.is_midway() {
+            c.outbox.push_some(from, channel, mut tx, end)
+        } else if !c.parts.is_empty() && (with_files || !c.outbox.is_empty()) {
+            let before = tx.len()
+            c.parts.push_some(from, channel, mut tx, end)
+            files += tx.len() - before
+        } else {
+            break
+        }
+    }
+    files
 }
 
 priv fn ClipboardChannel.send(mut c: ClipboardChannel, messages: [Vec<u8>]) {
@@ -72,5 +121,7 @@ priv fn ClipboardChannel.send(mut c: ClipboardChannel, messages: [Vec<u8>]) {
     if c.outbox.len() > MAX_CLIPBOARD_WAITING {
         c.id = .None
         c.outbox = Outbox.new()
+        c.parts = Outbox.new()
+        c.clipboard = Clipboard.new(c.clipboard.role)
     }
 }

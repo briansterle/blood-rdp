@@ -11,6 +11,8 @@ Package {
         Dep { name: "rdp.screen", allow_ffi: true, caps: [.Env] },
         Dep { name: "rdp.desktop", allow_ffi: true, caps: [.Env, .Fs, .Process, .Random, .Clock, .Stdio, .Net] },
         Dep { name: "rdp.selection", allow_ffi: true, caps: [.Env] },
+        Dep { name: "rdp.drive", allow_ffi: true },
+        Dep { name: "rdp.mount", allow_ffi: true },
         Dep { name: "rdp.sound", allow_ffi: true, caps: [.Env] },
         Dep { name: "rdp.link", allow_ffi: true, caps: [.Net, .Random] },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },

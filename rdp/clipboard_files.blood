@@ -1,0 +1,227 @@
+/// Files on the clipboard ([MS-RDPECLIP] 2.2.5.2.3 and 2.2.5.3). A side first gives the list of what it has, and
+/// then parts of single files as the other side asks for them.
+namespace rdp
+
+/// Most files and folders in one list.
+pub const MAX_COPIED_FILES: u64 = 16384
+
+/// Most bytes of a file in one answer.
+pub const MAX_FILE_PART: u64 = 16 * 1024 * 1024
+
+/// How many lists stay valid after newer ones, so that pasting goes on when something else is copied.
+pub const KEPT_LISTS: u64 = 4
+
+/// Most parts that the peer may wait for at a time, and most locks on one list.
+const MAX_PART_WISHES: u64 = 512
+const MAX_LOCKS: u64 = 16
+
+const ENTRY_BYTES: u64 = 592
+const NAME_BYTES: u64 = 520
+const MAX_LIST_WIRE: u64 = 4 + MAX_COPIED_FILES * ENTRY_BYTES
+
+const CB_FILECONTENTS_REQUEST: u16 = 0x0008
+const CB_FILECONTENTS_RESPONSE: u16 = 0x0009
+const CB_LOCK_CLIPDATA: u16 = 0x000A
+const CB_UNLOCK_CLIPDATA: u16 = 0x000B
+
+const FILECONTENTS_SIZE: u32 = 1
+const FILECONTENTS_RANGE: u32 = 2
+
+const FD_ATTRIBUTES: u32 = 0x0004
+const FD_WRITESTIME: u32 = 0x0020
+const FD_FILESIZE: u32 = 0x0040
+const FD_PROGRESSUI: u32 = 0x4000
+
+/// A file or folder among those that were copied.
+@derive(Eq, Show)
+pub struct CopiedFile {
+    /// With the copied folders that it is in, and `\` between them.
+    pub name: str
+    pub is_folder: bool = false
+    pub read_only: bool = false
+    /// `.None` if the peer did not say.
+    pub size: Option<u64> = .Some(0)
+    /// In Windows' ticks.
+    pub written: Option<u64> = .None
+}
+
+/// A file or folder of this computer, and what the peer hears about it.
+@derive(Eq)
+pub struct LocalFile { pub path: str, pub shown: CopiedFile }
+
+/// What to get of a file. Its size comes as 8 bytes.
+@derive(Copy, Eq, Show)
+pub enum FilePart { Size, Bytes { offset: u64, length: u32 } }
+
+/// A question about file number `file` of one of the peer's lists. The answer has the same `stream`.
+@derive(Copy, Eq, Show)
+pub struct FileWish { pub stream: u32, pub list: u32, pub file: u32, pub part: FilePart }
+
+/// Whether the peer could get a file of that name.
+pub fn is_copyable_name(name: str) -> bool {
+    let wire: Vec<u8> = []
+    push_utf16(mut wire, name)
+    wire.len() < NAME_BYTES && !name.contains("\0")
+}
+
+fn encode_list(files: [LocalFile]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + files.len() * ENTRY_BYTES)
+    out.push_u32_le(files.len().to_u32())
+    for file in files {
+        let shown = file.shown
+        let size = shown.size ?? 0
+        let written = shown.written ?? 0
+        let kind = if shown.is_folder { ATTRIBUTE_DIRECTORY } else if shown.read_only { ATTRIBUTE_READ_ONLY } else { ATTRIBUTE_ARCHIVE }
+        out.push_u32_le(FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI | (if shown.written is .Some(_) { FD_WRITESTIME } else { 0 }))
+        out.resize_u8(out.len() + 32, 0)
+        out.push_u32_le(kind)
+        out.resize_u8(out.len() + 16, 0)
+        out.push_u64_le(written)
+        out.push_u32_le((size >> 32).to_u32())
+        out.push_u32_le((size & 0xFFFF_FFFF).to_u32())
+        push_utf16_field(mut out, shown.name, NAME_BYTES)
+    }
+    out
+}
+
+/// Whether `body` has the form of a list, which hardly anything else does.
+fn is_list(body: [u8]) -> bool {
+    let r = Reader.new(body)
+    let .Ok(count) = try r.u32_le() else { return false }
+    count > 0 && count.to_u64() <= MAX_COPIED_FILES && r.remaining() == count.to_u64() * ENTRY_BYTES
+}
+
+fn decode_list(body: [u8]) -> Vec<CopiedFile> fails { Error } {
+    let r = Reader.new(body)
+    let count = r.u32_le()?.to_u64()
+    if count > MAX_COPIED_FILES { fail Error.Malformed { part: .Channel } }
+    let files: Vec<CopiedFile> = []
+    for _ in 0..count {
+        let known = r.u32_le()?
+        r.skip(32)?
+        let kind = r.u32_le()?
+        r.skip(16)?
+        let written = r.u64_le()?
+        let high = r.u32_le()?.to_u64()
+        let low = r.u32_le()?.to_u64()
+        files.push(CopiedFile {
+            name: utf16_to_str(r.take(NAME_BYTES)?)
+            is_folder: kind & ATTRIBUTE_DIRECTORY != 0
+            read_only: kind & ATTRIBUTE_READ_ONLY != 0
+            size: if known & FD_FILESIZE != 0 { .Some(high << 32 | low) } else { .None }
+            written: if known & FD_WRITESTIME != 0 && written != 0 { .Some(written) } else { .None }
+        })
+    }
+    files
+}
+
+fn encode_wish(wish: FileWish, locked: bool) -> Vec<u8> {
+    let (kind, offset, length) = match wish.part {
+        .Size => (FILECONTENTS_SIZE, 0u64, 8u32),
+        .Bytes { offset, length } => (FILECONTENTS_RANGE, offset, length),
+    }
+    let body: Vec<u8> = []
+    body.push_u32_le(wish.stream)
+    body.push_u32_le(wish.file)
+    body.push_u32_le(kind)
+    body.push_u32_le((offset & 0xFFFF_FFFF).to_u32())
+    body.push_u32_le((offset >> 32).to_u32())
+    body.push_u32_le(length)
+    if locked { body.push_u32_le(wish.list) }
+    body
+}
+
+/// What the peer wants of our files. `lock` names an older list.
+@derive(Copy, Eq, Show)
+struct PartWish { stream: u32, lock: Option<u32>, file: u32, part: Option<FilePart> }
+
+fn decode_wish(body: [u8]) -> PartWish fails { Error } {
+    let r = Reader.new(body)
+    let stream = r.u32_le()?
+    let file = r.u32_le()?
+    let kind = r.u32_le()?
+    let low = r.u32_le()?.to_u64()
+    let high = r.u32_le()?.to_u64()
+    let length = std.num.min(r.u32_le()?.to_u64(), MAX_FILE_PART).to_u32()
+    let lock: Option<u32> = if r.remaining() >= 4 { .Some(r.u32_le()?) } else { .None }
+    let part: Option<FilePart> = match kind {
+        FILECONTENTS_SIZE => .Some(.Size),
+        FILECONTENTS_RANGE => .Some(.Bytes { offset: high << 32 | low, length }),
+        _ => .None,
+    }
+    PartWish { stream, lock, file, part }
+}
+
+/// What was copied here at one time. The list is made when the peer asks, as most of what people copy
+/// is never pasted on the other side, and a folder can be large.
+struct Offering { number: u32, paths: Vec<str>, files: Vec<LocalFile>, locks: Vec<u32> }
+
+/// The files of this side, for as long as the peer may ask for them.
+struct Shelf {
+    offerings: Vec<Offering>
+    /// Whether the last of them is what the clipboard holds now.
+    current: bool
+    last: u32
+    wishes: std.VecDeque<PartWish>
+}
+
+fn Shelf.new() -> Shelf { Shelf { offerings: [], current: false, last: 0, wishes: std.VecDeque.new() } }
+
+/// Something else was copied. Only what the peer has locked stays.
+fn Shelf.clear(mut s: Shelf) {
+    s.current = false
+    s.offerings.retain({ one => one.locks.len() > 0 })
+}
+
+fn Shelf.put(mut s: Shelf, paths: Vec<str>) {
+    s.clear()
+    if s.offerings.len() == KEPT_LISTS { let _ = s.offerings.try_remove(0) }
+    s.last = s.last.wrapping_add(1)
+    s.current = true
+    s.offerings.push(Offering { number: s.last, paths: paths.clone(), files: [], locks: [] })
+}
+
+/// What the clipboard holds now, if that is files.
+fn Shelf.now(s: Shelf) -> Option<(u32, Vec<str>)> {
+    if !s.current { return .None }
+    .Some((s.last, s.offerings[s.offerings.len() - 1].paths.clone()))
+}
+
+/// Fills in the list. Returns false if something else has been copied meanwhile.
+fn Shelf.fill(mut s: Shelf, number: u32, move files: Vec<LocalFile>) -> bool {
+    if !s.current || s.last != number { return false }
+    s.offerings[s.offerings.len() - 1].files = files
+    true
+}
+
+fn Shelf.lock(mut s: Shelf, lock: u32) {
+    if !s.current { return }
+    let at = s.offerings.len() - 1
+    if s.offerings[at].locks.len() < MAX_LOCKS { s.offerings[at].locks.push(lock) }
+}
+
+fn Shelf.unlock(mut s: Shelf, lock: u32) {
+    for i in 0..s.offerings.len() { s.offerings[i].locks.retain({ one => one != lock }) }
+    let (last, current) = (s.last, s.current)
+    s.offerings.retain({ one => one.locks.len() > 0 || current && one.number == last })
+}
+
+/// Notes what the peer wants. Returns false if it wants too much at a time.
+fn Shelf.wish(mut s: Shelf, wish: PartWish) -> bool {
+    if s.wishes.len() >= MAX_PART_WISHES { return false }
+    s.wishes.push_back(wish)
+    true
+}
+
+/// The file that a wish is about.
+fn Shelf.find(s: Shelf, wish: PartWish) -> Option<str> {
+    let locked: Option<u64> = if wish.lock is .Some(lock) { s.offerings.find_index({ one => one.locks.contains(lock) }) } else { .None }
+    let at = match locked {
+        .Some(found) => found,
+        .None if s.current => s.offerings.len() - 1,
+        .None => return .None,
+    }
+    let file = wish.file.to_u64()
+    if file >= s.offerings[at].files.len() || s.offerings[at].files[file].shown.is_folder { return .None }
+    .Some(s.offerings[at].files[file].path.clone())
+}

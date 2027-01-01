@@ -1,0 +1,92 @@
+namespace rdp.mount
+
+@derive(Copy)
+@repr(transparent)
+priv struct Raw { priv raw: u64 }
+
+/// Each task owns its own `Raw`, and the shim keeps no global state.
+pub shareable extern service Sys {
+    priv fn open() -> Option<Raw> = "rm_open"
+    priv fn close(m: Raw) = "rm_close"
+    priv fn fd(m: Raw) -> i32 = "rm_fd"
+    priv fn folder(m: Raw, mut out: [u8]) -> u64 = "rm_folder"
+    priv fn read(m: Raw, mut out: [u8]) -> u64 = "rm_read"
+    priv fn write(m: Raw, data: [u8]) = "rm_write"
+}
+
+/// Questions are short, but the kernel wants room for the longest there could be.
+const QUESTION_BYTES: u64 = 64 * 1024
+
+/// How many questions to answer before the caller sees to other things.
+const TURN: u64 = 64
+
+/// How much at the end of a folder's path differs between the folders of one process.
+const SUFFIX: u64 = 6
+
+/// The folder is mounted when there is something to show.
+pub linear struct Mount {
+    priv handle: Option<Raw>
+    priv folder: str
+    priv depot: Depot
+    priv question: Vec<u8>
+}
+
+pub fn Mount.new() -> Mount { Mount { handle: .None, folder: "", depot: Depot.new(), question: [] } }
+
+/// Unmounts the folder. Programs that still read get an error.
+pub fn Mount.close(move m: Mount) needs { Sys } {
+    let Mount { handle, .. } = move m
+    if handle is .Some(raw) { Sys.close(raw) }
+}
+
+/// Becomes readable when a program wants something. -1 if the folder is not mounted.
+pub fn Mount.fd(m: Mount) -> i32 needs { Sys } { if m.handle is .Some(raw) { Sys.fd(raw) } else { -1 } }
+
+/// Whether `path` is in a folder of this process. Nobody should wait for files that only they can give.
+pub fn Mount.owns(m: Mount, path: str) -> bool { m.folder.len() > SUFFIX && path.starts_with(m.folder[..m.folder.len() - SUFFIX]) }
+
+/// Shows the files of a new list, and returns the full paths of what is at its top. Returns `.None` where there
+/// is no FUSE.
+pub fn Mount.add(mut m: Mount, list: u32, files: [rdp.CopiedFile]) -> Option<Vec<str>> needs { Sys } {
+    if m.handle is .None { m.mount() }
+    if m.handle is .None { return .None }
+    let paths: Vec<str> = []
+    for top in m.depot.add(list, files) { paths.push("${m.folder}/$top") }
+    m.answer()
+    .Some(paths)
+}
+
+/// Mounts an empty folder in the user's runtime directory.
+priv fn Mount.mount(mut m: Mount) needs { Sys } {
+    let .Some(raw) = Sys.open() else { return }
+    let name: Vec<u8> = Vec.filled(256, 0)
+    name.truncate(Sys.folder(raw, mut name))
+    m.folder = std.text.from_utf8_lossy(name)
+    m.question = Vec.filled(QUESTION_BYTES, 0)
+    m.handle = .Some(raw)
+}
+
+/// Answers what programs want, as far as it is here.
+pub fn Mount.serve(mut m: Mount) needs { Sys } {
+    let .Some(raw) = m.handle else { return }
+    for _ in 0..TURN {
+        let length = Sys.read(raw, mut m.question)
+        if length == 0 { break }
+        m.depot.ask(m.question[..length])
+        m.answer()
+    }
+}
+
+/// Takes what the peer sent for a wish.
+pub fn Mount.take(mut m: Mount, stream: u32, move bytes: Option<Vec<u8>>) needs { Sys } {
+    m.depot.take(stream, bytes)
+    m.answer()
+}
+
+/// What the peer has to be asked for, after any of the above.
+pub fn Mount.take_wishes(mut m: Mount) -> Vec<rdp.FileWish> { m.depot.take_wishes() }
+
+priv fn Mount.answer(mut m: Mount) needs { Sys } {
+    let .Some(raw) = m.handle else { return }
+    for answer in m.depot.take_answers() { Sys.write(raw, answer) }
+}

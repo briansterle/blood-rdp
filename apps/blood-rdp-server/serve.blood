@@ -9,6 +9,7 @@ const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
 const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
 const CLIPBOARD: std.sys.Token = std.sys.Token { raw: 2 }
 const SOUND: std.sys.Token = std.sys.Token { raw: 3 }
+const FILES: std.sys.Token = std.sys.Token { raw: 4 }
 
 /// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
 const SOUND_CHUNK_BYTES: u64 = 3528
@@ -26,16 +27,38 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
 }
 
 /// Carries what was copied from either side to the other. The client's picture follows when a program
-/// here wants to paste it.
-priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection) needs { rdp.selection.Sys } {
-    match peer.take_clipboard() {
-        .Some(.Arrived(clip)) => selection.set(clip),
-        .Some(.Offered) => selection.promise(),
-        .Some(.Missing) => selection.refuse(),
-        .None => {}
+/// here wants to paste it, and what is in its files when one reads them from the folder that `mount` shows.
+priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection, mut mount: rdp.mount.Mount) needs { std.sys.Stdio, rdp.selection.Sys, rdp.mount.Sys, std.os.Libc } {
+    while peer.take_clipboard() is .Some(news) {
+        match news {
+            .Arrived(clip) => selection.set(clip),
+            .Offered => selection.promise(),
+            .Missing => selection.refuse(),
+            .Listed { list, files } => match mount.add(list, files) {
+                .Some(paths) => selection.set(.Files(paths)),
+                .None => std.sys.Stdio.eprintln("the client's files cannot be pasted here, as that needs fusermount3 from the package fuse3"),
+            },
+            .Part { stream, bytes } => mount.take(stream, bytes),
+            .ListWanted { list, paths } => {
+                let files: Option<Vec<rdp.LocalFile>> = match try rdp.drive.list_copied(paths) {
+                    .Ok(found) => .Some(found),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("the client cannot get the files that were copied here: $e")
+                        .None
+                    }
+                }
+                peer.give_list(list, files)
+            }
+            .PartWanted { stream, path, part } => peer.give_part(stream, rdp.drive.read_copied(path, part)),
+        }
     }
-    if selection.take() is .Some(clip) { peer.set_clipboard(clip) }
+    if selection.take() is .Some(clip) {
+        let is_ours = (clip is .Files(paths)) && paths.any({ path => mount.owns(path) })
+        if !is_ours { peer.set_clipboard(clip) }
+    }
     if selection.is_wanted() { peer.fetch_clipboard() }
+    mount.serve()
+    for wish in mount.take_wishes() { peer.ask_part(wish) }
 }
 
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -50,7 +73,7 @@ priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it. A screen of our `own` takes the size the client asks for.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.mount.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -66,6 +89,9 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
     if sound_listener is .Some(sl) {
         std.sys.Poll.register(mut poller, sl.fd(), SOUND, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     }
+    let mount = rdp.mount.Mount.new()
+    defer mount.close()
+    let watches_mount = false
     let wakeups: Vec<std.sys.PollEvent> = []
     let waited_for_room = false
     let later: Vec<rdp.codec.Rect> = []
@@ -88,7 +114,11 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
                 if got < SOUND_CHUNK_BYTES { break }
             }
         }
-        if selection is .Some(sel) { exchange(mut peer, sel) }
+        if selection is .Some(sel) { exchange(mut peer, sel, mut mount) }
+        if !watches_mount && mount.fd() >= 0 {
+            watches_mount = true
+            std.sys.Poll.register(mut poller, mount.fd(), FILES, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        }
         if peer.take_wanted() is .Some(size) { sizes.want(size) }
         // While the network is busy with the last size, a newer one would only add to that.
         if own is .Some(place) && !peer.is_full() && sizes.take_due(clock.elapsed_ms()) is .Some(size) && size != screen.size() {

@@ -6,17 +6,22 @@ priv struct Handle { priv raw: u64 }
 
 /// Each task owns its own `Handle`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open(name: [u8], cookie: [u8], text_limit: u64, picture_limit: u64) -> Option<Handle> = "rx_open"
+    priv fn open(name: [u8], cookie: [u8], text_limit: u64, picture_limit: u64, files_limit: u64) -> Option<Handle> = "rx_open"
     priv fn close(s: Handle) = "rx_close"
     priv fn fd(s: Handle) -> i32 = "rx_fd"
     priv fn poll(s: Handle) -> i64 = "rx_poll"
     priv fn copy(s: Handle, mut out: [u8]) -> u64 = "rx_copy"
-    priv fn has_picture(s: Handle) -> i32 = "rx_has_picture"
-    priv fn set(s: Handle, data: [u8], picture: i32) = "rx_set"
+    priv fn kind(s: Handle) -> u32 = "rx_kind"
+    priv fn set(s: Handle, kind: u32, data: [u8], more: [u8]) = "rx_set"
     priv fn promise(s: Handle) = "rx_promise"
     priv fn is_wanted(s: Handle) -> i32 = "rx_is_wanted"
     priv fn refuse(s: Handle) = "rx_refuse"
 }
+
+/// What the shim calls the kinds of content.
+const TEXT: u32 = 0
+const PICTURE: u32 = 1
+const FILES: u32 = 2
 
 pub linear struct Selection { priv handle: Handle }
 
@@ -24,7 +29,7 @@ pub linear struct Selection { priv handle: Handle }
 /// one in the user's Xauthority file.
 /// Returns `.None` when there is no X11 display or XFIXES is missing.
 pub fn Selection.open(name: str, cookie: [u8]) -> Option<Selection> needs { Sys } {
-    let handle = Sys.open(std.bytes.of_str(name), cookie, rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE)?
+    let handle = Sys.open(std.bytes.of_str(name), cookie, rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE, rdp.MAX_URI_LIST)?
     .Some(Selection { handle })
 }
 
@@ -38,22 +43,27 @@ pub fn Selection.close(move s: Selection) needs { Sys } {
 pub fn Selection.fd(s: Selection) -> i32 needs { Sys } { Sys.fd(s.handle) }
 
 /// Processes pending X11 selection events without blocking.
-/// Returns what another X11 client put on CLIPBOARD: UTF-8 text, or a PNG file if there is no text.
+/// Returns what another X11 client put on CLIPBOARD: files, else UTF-8 text, else a PNG file.
 pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
     let size = Sys.poll(s.handle)
     if size < 0 { return .None }
-    let is_picture = Sys.has_picture(s.handle) != 0
+    let kind = Sys.kind(s.handle)
     let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
     let got = Sys.copy(s.handle, mut buf)
     buf.truncate(got)
-    .Some(if is_picture { .Picture(buf) } else { .Text(std.text.from_utf8_lossy(buf)) })
+    .Some(match kind {
+        PICTURE => .Picture(buf),
+        FILES => .Files(rdp.paths_of_uris(std.text.from_utf8_lossy(buf))),
+        _ => .Text(std.text.from_utf8_lossy(buf)),
+    })
 }
 
 /// Claims ownership of CLIPBOARD and serves `clip`, also to those who waited for a promised picture.
 pub fn Selection.set(s: Selection, clip: rdp.Clip) needs { Sys } {
     match clip {
-        .Text(text) => Sys.set(s.handle, std.bytes.of_str(text), 0),
-        .Picture(png) => Sys.set(s.handle, png, 1),
+        .Text(text) => Sys.set(s.handle, TEXT, std.bytes.of_str(text), []),
+        .Picture(png) => Sys.set(s.handle, PICTURE, png, []),
+        .Files(paths) => Sys.set(s.handle, FILES, std.bytes.of_str(rdp.uris_of_paths(paths)), std.bytes.of_str(rdp.copied_uris(paths))),
     }
 }
 

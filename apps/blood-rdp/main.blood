@@ -197,7 +197,7 @@ priv fn remember(folder: str, server: str, known: Option<str>, fingerprint: str)
 /// Nobody types into a screenshot.
 const US_KEYBOARD: u32 = 0x409
 
-priv fn screenshot(args: Plan, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
+priv fn screenshot(args: Plan, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
     let client = connect(args, surroundings(args, US_KEYBOARD)?, args.size, args.limit_ms, .None)?
     defer client.close()
     let drawing = std.time.Timer.start()
@@ -220,7 +220,7 @@ priv fn open_folders(args: Plan, mut folders: rdp.drive.Folders) -> Vec<str> nee
 }
 
 /// Does one thing that the server wants of the shared folders.
-priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     match client.next_errand() {
         .Some(.Forget) => folders.forget(),
         .Some(.Ask { message }) => {
@@ -261,7 +261,7 @@ priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Aud
 
 /// Runs sessions in one window until the user closes it or the server ends the session. If only the
 /// network fails, another session takes the place of the lost one.
-priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.mount.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
@@ -379,7 +379,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
             }
             .Resized { size, scale } => wanted = rdp.MonitorLayout.primary(size, scale),
             .Exposed => if (try window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
-            .Input(_) | .Readable | .Clipboard => {}
+            .Input(_) | .Readable | .Watched | .Clipboard => {}
         }
     }
     true
@@ -389,7 +389,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) -> Option<Gap> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.mount.Sys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
     let begun = std.time.Timer.start()
@@ -411,7 +411,7 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
 }
 
 /// Carries everything between the window and the server until the user closes the window.
-priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.mount.Sys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
     client.stop_waiting()?
     if !args.sound { client.refuse_sound() }
@@ -423,6 +423,8 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
     let waiting = std.time.Timer.start()
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
+    let mount = rdp.mount.Mount.new()
+    defer mount.close()
     if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
     let offered = false
     client.drain()?
@@ -440,11 +442,7 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
             }
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
-        match client.take_clipboard() {
-            .Some(.Arrived(clip)) => window.set_clipboard(clip),
-            .Some(news) => offered = news == .Offered,
-            .None => {}
-        }
+        handle_clipboard(mut client, window, mut mount, mut offered)?
         // To paste the server's picture elsewhere, people leave the window first.
         if offered && !window.has_focus() {
             offered = false
@@ -455,32 +453,66 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
         events.clear()
         input.clear()
-        window.wait(mut events, if client.has_errand() { .Some(0) } else { .None })
+        window.wait(mut events, match client.pause() { .Some(ms) => .Some(ms.to_u32()), .None => .None })
         for event in events {
             match event {
                 .Quit => return,
                 .Input(one) => input.push(one),
                 .Resized { size: pixels, scale } => wanted = rdp.MonitorLayout.primary(pixels, scale),
-                .Readable | .Exposed | .Clipboard => {} // handled below and on the next turn
+                .Readable | .Watched | .Exposed | .Clipboard => {} // handled below and on the next turn
             }
         }
         // Input leaves before pictures are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
         if events.contains(.Clipboard) {
-            if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
+            if window.clipboard() is .Some(clip) && !is_from(mount, clip) { client.set_clipboard(clip)? }
         }
+        if events.contains(.Watched) { mount.serve() }
         if events.contains(.Readable) {
             client.pump_ready()?
             handle_sound(mut client, audio)?
         }
         // Files come last, in short turns.
-        if client.has_errand() { run_errand(mut client, mut folders)? }
+        if client.pause() == .Some(0) { run_errand(mut client, mut folders)? }
         if events.contains(.Readable) || client.is_full() != waits_for_room {
             waits_for_room = client.is_full()
             window.listen(waits_for_room)
         }
     }
 }
+
+/// Carries what was copied from either side to the other. Of files only the names come here at once. What is in them
+/// follows when a program reads them from the folder that `mount` shows.
+priv fn handle_clipboard(mut client: rdp.client.Client, window: rdp.window.Window, mut mount: rdp.mount.Mount, mut offered: bool) needs { std.sys.Net, std.sys.Stdio, rdp.tls.Sys, rdp.window.Sys, rdp.mount.Sys, std.os.Libc, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
+    while client.take_clipboard() is .Some(news) {
+        match news {
+            .Arrived(clip) => window.set_clipboard(clip),
+            .Offered => offered = true,
+            .Missing => offered = false,
+            .Listed { list, files } => match mount.add(list, files) {
+                .Some(paths) => window.set_clipboard(.Files(paths)),
+                .None => std.sys.Stdio.eprintln("blood-rdp: the server's files cannot be pasted here, as that needs fusermount3 from the package fuse3"),
+            },
+            .Part { stream, bytes } => mount.take(stream, bytes),
+            .ListWanted { list, paths } => {
+                let files: Option<Vec<rdp.LocalFile>> = match try rdp.drive.list_copied(paths) {
+                    .Ok(found) => .Some(found),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("blood-rdp: the server cannot get the files that were copied here: $e")
+                        .None
+                    }
+                }
+                client.give_list(list, files)?
+            }
+            .PartWanted { stream, path, part } => client.give_part(stream, rdp.drive.read_copied(path, part))?,
+        }
+    }
+    for wish in mount.take_wishes() { client.ask_part(wish)? }
+    window.watch(mount.fd())
+}
+
+/// Whether these are files that the server has given us.
+priv fn is_from(mount: rdp.mount.Mount, clip: rdp.Clip) -> bool { (clip is .Files(paths)) && paths.any({ path => mount.owns(path) }) }
 
 /// Tells the program that manages this one. It may be gone, which is no reason to stop.
 priv fn tell(event: rdp.report.Event) needs { std.sys.Stdio } { std.sys.Stdio.write_out_no_sigpipe("${event.line()}\n") ?? () }
@@ -529,7 +561,7 @@ priv fn make_plan(wishes: Cli) -> Plan needs { std.sys.Fs } fails { Stop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.mount.Sys, std.os.Libc } {
         let wishes: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         let args = make_plan(wishes) catch {
             Stop { message, .. } => return give_up(wishes.managed, .Failed { why: .Other, text: message.clone() }, message),

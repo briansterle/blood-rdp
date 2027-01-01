@@ -1,0 +1,46 @@
+namespace rdp.drive
+
+priv fn names_of(files: [rdp.LocalFile]) -> Vec<str> {
+    let names: Vec<str> = []
+    for file in files { names.push(file.shown.name.clone()) }
+    names.sort()
+    names
+}
+
+test "a copied folder is listed with all that is in it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        std.sys.Fs.symlink(root.join("outside/secret")?, root.join("share/dir/other")?)?
+        std.sys.Fs.symlink(root.join("share")?, root.join("share/dir/round")?)?
+        std.sys.Fs.symlink(root.join("nowhere")?, root.join("share/dir/broken")?)?
+        let path = root.join("share")?
+        let files = list_copied(["$path/", root.join("outside/secret")?])?
+        // A link stands for its file, as with other ways to copy. The one to a folder leads in circles here.
+        assert names_of(files) == ["secret", "share", "share\\a.txt", "share\\dir", "share\\dir\\b.txt", "share\\dir\\other", "share\\inner", "share\\link"]
+        assert files[0].shown.is_folder
+        let .Some(at) = files.find_index({ file => file.shown.name == "share\\dir\\b.txt" }) else { fail CopyError.Unreadable }
+        assert files[at].path == "$path/dir/b.txt"
+        assert files[at].shown.size == .Some(4)
+
+        assert read_copied(files[at].path, .Bytes { offset: 1, length: 2 }) == .Some(b"ee".to_vec())
+        assert read_copied(files[at].path, .Bytes { offset: 2, length: 100 }) == .Some(b"ep".to_vec())
+        assert read_copied(files[at].path, .Size) == .Some([4, 0, 0, 0, 0, 0, 0, 0])
+        assert read_copied(path, .Size) == .None
+        assert read_copied("$path/gone", .Size) == .None
+        assert (try list_copied(["$path/gone"])) is .Err(.Unreadable)
+    }
+}
+
+test "a name that the protocol cannot carry is not left out in silence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        std.sys.Fs.write(root.join("a\\b")?, b"x".to_vec())?
+        assert (try list_copied([root.join("a\\b")?])) is .Err(.BadName)
+        let deep = "x".repeat(200)
+        std.sys.Fs.make_dir_all(root.join("$deep/$deep")?)?
+        assert (try list_copied([root.join(deep)?])) is .Err(.BadName)
+    }
+}

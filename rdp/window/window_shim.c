@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED };
+enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED, EV_WATCHED };
 
 typedef struct rw_event {
     uint32_t kind;
@@ -31,12 +31,13 @@ typedef struct rw_window {
     /* Lines scaled to the width of `place`, and for each pixel there what it is made of. */
     uint32_t *lines;
     struct source *columns;
-    uint32_t socket_event, raise_event;
+    uint32_t socket_event, raise_event, watched_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
     int wake[2];         /* a pipe that tells it of a change */
     SDL_AtomicInt fd;    /* the session's socket */
+    SDL_AtomicInt other; /* something else to wake for, once, or -1 */
     int orders;          /* where each line asks for the window to come to the front, or -1 */
     char *clip;
     size_t clip_len;
@@ -88,12 +89,14 @@ static int SDLCALL watch(void *data) {
     for (;;) {
         int wants = SDL_GetAtomicInt(&w->wants);
         if (wants & WANT_END) return 0;
-        struct pollfd p[3] = {{.fd = w->wake[0], .events = POLLIN},
+        int other = SDL_GetAtomicInt(&w->other);
+        struct pollfd p[4] = {{.fd = w->wake[0], .events = POLLIN},
                               {.fd = wants ? SDL_GetAtomicInt(&w->fd) : -1},
-                              {.fd = w->orders, .events = POLLIN}};
+                              {.fd = w->orders, .events = POLLIN},
+                              {.fd = other, .events = POLLIN}};
         if (wants & WANT_DATA) p[1].events |= POLLIN;
         if (wants & WANT_ROOM) p[1].events |= POLLOUT;
-        if (poll(p, 3, -1) < 0) continue;
+        if (poll(p, 4, -1) < 0) continue;
         if (p[0].revents) {
             char old[64];
             while (read(w->wake[0], old, sizeof old) > 0) {}
@@ -105,6 +108,7 @@ static int SDLCALL watch(void *data) {
             if (n <= 0) w->orders = -1; /* whoever gave them is gone */
             else if (memchr(text, '\n', (size_t)n)) push(w->raise_event);
         }
+        if (p[3].revents && SDL_CompareAndSwapAtomicInt(&w->other, other, -1)) push(w->watched_event);
         if (!p[1].revents) continue;
         /* Quiet until the caller has looked at the socket. */
         if (!SDL_CompareAndSwapAtomicInt(&w->wants, wants, 0)) continue;
@@ -120,10 +124,20 @@ static void copy_title(char name[MAX_TITLE], const uint8_t *title, size_t n) {
     name[len] = 0;
 }
 
+/* Has the watcher look again at what it should wait for. */
+static void rouse(rw_window *w) {
+    /* A full pipe has woken it already. */
+    if (write(w->wake[1], "", 1) < 0) return;
+}
+
 static void want(rw_window *w, int wants) {
     SDL_SetAtomicInt(&w->wants, wants);
-    /* A full pipe has woken the watcher already. */
-    if (write(w->wake[1], "", 1) < 0) return;
+    rouse(w);
+}
+
+/* Reports once that `fd` can be read. */
+void rw_watch(rw_window *w, int32_t fd) {
+    if (SDL_SetAtomicInt(&w->other, fd) != fd) rouse(w);
 }
 
 void rw_close(rw_window *w) {
@@ -245,13 +259,15 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
     SDL_SetAtomicInt(&w->fd, fd);
+    SDL_SetAtomicInt(&w->other, -1);
     w->orders = orders;
     w->wake[0] = w->wake[1] = -1;
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
     if (full_screen) rw_toggle_full_screen(w);
-    w->socket_event = SDL_RegisterEvents(2);
+    w->socket_event = SDL_RegisterEvents(3);
     w->raise_event = w->socket_event + 1;
+    w->watched_event = w->socket_event + 2;
     if (pipe(w->wake) != 0) { rw_close(w); return NULL; }
     for (int i = 0; i < 2; i++) {
         fcntl(w->wake[i], F_SETFL, O_NONBLOCK);
@@ -419,6 +435,7 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     if (!(timeout_ms < 0 ? SDL_WaitEvent(&e) : timeout_ms == 0 ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, timeout_ms)))
         return 0;
     if (e.type == w->socket_event) { out->kind = EV_SOCKET; return 1; }
+    if (e.type == w->watched_event) { out->kind = EV_WATCHED; return 1; }
     if (e.type == w->raise_event) {
         if (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(w->window);
         SDL_RaiseWindow(w->window);
@@ -473,24 +490,28 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     return 1;
 }
 
-/* Programs here offer pictures in other formats too, but all know this one. */
-static const char *const PICTURE = "image/png";
+enum { TEXT, PICTURE, FILES };
 
-/* Fetches the clipboard's text, or its picture, if it exists and fits in `limit`. Call `rw_clipboard_copy`
+/* Programs here offer pictures in other formats too, but all know this one. Lists of files come in a second
+ * form for the file managers that want it. */
+static const char *const TYPES[][3] = {[PICTURE] = {"image/png"},
+                                       [FILES] = {"text/uri-list", "x-special/gnome-copied-files", "x-special/mate-copied-files"}};
+
+/* Fetches the clipboard's content of one kind, if it exists and fits in `limit`. Call `rw_clipboard_copy`
  * after. */
-int64_t rw_clipboard_len(rw_window *w, int32_t picture, uint64_t limit) {
+int64_t rw_clipboard_len(rw_window *w, uint32_t kind, uint64_t limit) {
     SDL_free(w->clip);
     w->clip = NULL;
     w->clip_len = 0;
     size_t len = 0;
     char *data = NULL;
-    if (picture) {
-        if (SDL_HasClipboardData(PICTURE)) data = SDL_GetClipboardData(PICTURE, &len);
+    if (kind != TEXT) {
+        if (SDL_HasClipboardData(TYPES[kind][0])) data = SDL_GetClipboardData(TYPES[kind][0], &len);
     } else if (SDL_HasClipboardText()) {
         data = SDL_GetClipboardText();
         if (data) len = strlen(data);
     }
-    if (!data || len > (size_t)limit || (picture && len == 0)) {
+    if (!data || len > (size_t)limit || (kind != TEXT && len == 0)) {
         SDL_free(data);
         return -1;
     }
@@ -509,26 +530,30 @@ uint64_t rw_clipboard_copy(rw_window *w, uint8_t *out, size_t cap) {
     return (uint64_t)n;
 }
 
-typedef struct rw_picture { size_t len; uint8_t bytes[]; } rw_picture;
+/* What we offer: `bytes` has `len` for the kind's first type, and then `more` for the others. */
+typedef struct rw_offer { uint32_t kind; size_t len, more; uint8_t bytes[]; } rw_offer;
 
-static const void *give_picture(void *own, const char *type, size_t *len) {
-    rw_picture *p = own;
-    if (!p || !type || strcmp(type, PICTURE) != 0) { *len = 0; return NULL; }
-    *len = p->len;
-    return p->bytes;
+static const void *give(void *own, const char *type, size_t *len) {
+    rw_offer *o = own;
+    *len = 0;
+    if (!o || !type) return NULL;
+    bool first = !strcmp(type, TYPES[o->kind][0]);
+    *len = first ? o->len : o->more;
+    return first ? o->bytes : o->bytes + o->len;
 }
 
-static void drop_picture(void *own) { free(own); }
+static void drop(void *own) { free(own); }
 
-void rw_set_clipboard(rw_window *w, const uint8_t *data, size_t n, int32_t picture) {
+void rw_set_clipboard(rw_window *w, uint32_t kind, const uint8_t *data, size_t n, const uint8_t *more, size_t m) {
     (void)w;
-    if (picture) {
-        rw_picture *p = malloc(sizeof *p + n);
-        if (!p) return;
-        p->len = n;
-        memcpy(p->bytes, data, n);
-        const char *types[] = {PICTURE};
-        SDL_SetClipboardData(give_picture, drop_picture, p, types, 1); /* SDL drops it when something else is copied */
+    if (kind != TEXT) {
+        rw_offer *o = malloc(sizeof *o + n + m);
+        if (!o) return;
+        *o = (rw_offer){.kind = kind, .len = n, .more = m};
+        memcpy(o->bytes, data, n);
+        if (m > 0) memcpy(o->bytes + n, more, m);
+        /* SDL drops it when something else is copied. */
+        SDL_SetClipboardData(give, drop, o, (const char **)(uintptr_t)TYPES[kind], kind == FILES ? 3 : 1);
         return;
     }
     char *copy = malloc(n + 1);

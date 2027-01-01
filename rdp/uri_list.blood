@@ -1,0 +1,38 @@
+/// Lists of files as programs here pass them on over the clipboard (`text/uri-list`, RFC 2483).
+namespace rdp
+
+const SCHEME: str = "file:"
+
+/// Longest list accepted from a program here, in bytes.
+pub const MAX_URI_LIST: u64 = 4 * 1024 * 1024
+
+/// The full paths of the files in a list. What is no file is left out.
+pub fn paths_of_uris(list: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for line in list.split("\n") {
+        let uri = line.trim()
+        if !uri.starts_with(SCHEME) { continue }
+        let rest = uri[SCHEME.len()..]
+        // A computer's name may stand before the path, after two slashes. Programs only ever mean this one.
+        let host = if rest.starts_with("//") { rest[2..] } else { rest }
+        let .Ok(slash) = try host.find("/") else { continue }
+        let .Ok(bytes) = try std.enc.percent_decode_bytes(std.bytes.of_str(host[slash..])) else { continue }
+        let .Ok(path) = try std.text.from_utf8(bytes) else { continue }
+        if !path.contains("\0") { paths.push(path) }
+    }
+    paths
+}
+
+pub fn uris_of_paths(paths: [str]) -> str {
+    let list = ""
+    for path in paths {
+        list.push("file://")
+        std.enc.push_percent(mut list, path, .Path)
+        list.push("\r\n")
+    }
+    list
+}
+
+/// The same for file managers of GNOME and its relatives, which also want to hear that the files are copied
+/// and not moved.
+pub fn copied_uris(paths: [str]) -> str { "copy\n${uris_of_paths(paths).replace("\r", "").trim()}" }

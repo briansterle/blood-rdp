@@ -1,0 +1,268 @@
+namespace rdp.mount
+
+const KILO: u64 = 1024
+
+priv fn file(name: str, size: u64) -> rdp.CopiedFile { rdp.CopiedFile { name: name.clone(), size: .Some(size) } }
+priv fn folder(name: str) -> rdp.CopiedFile { rdp.CopiedFile { name: name.clone(), is_folder: true } }
+
+/// A question as the kernel puts it.
+priv fn question(id: u64, code: u32, node: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le((HEADER_IN + body.len()).to_u32())
+    out.push_u32_le(code)
+    out.push_u64_le(id)
+    out.push_u64_le(node)
+    out.push_u32_le(1000)
+    out.push_u32_le(1000)
+    out.resize_u8(HEADER_IN, 0)
+    out.push_bytes(body)
+    out
+}
+
+/// The body of the one answer, or the error in it.
+priv fn answer(mut d: Depot) -> Result<Vec<u8>, u32> {
+    let all = d.take_answers()
+    assert all.len() == 1
+    let r = rdp.Reader.new(all[0])
+    let .Ok(length) = try r.u32_le() else { return .Err(0) }
+    assert length.to_u64() == all[0].len()
+    let .Ok(error) = try r.u32_le() else { return .Err(0) }
+    if error != 0 { return .Err(0u32.wrapping_sub(error)) }
+    .Ok(all[0][HEADER_OUT..].to_vec())
+}
+
+priv fn number_at(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8u64 { value = value | bytes[at + i].to_u64() << (8 * i) }
+    value
+}
+
+/// Finds a file by its path, and returns its node and size.
+priv fn walk(mut d: Depot, path: str) -> (u64, u64) fails { rdp.Error } {
+    let node = ROOT
+    let size: u64 = 0
+    for name in path.split("/") {
+        d.ask(question(7, 1, node, std.bytes.of_str("$name\0")))
+        let .Ok(entry) = answer(mut d) else { fail rdp.Error.Truncated { at: 0 } }
+        node = number_at(entry, 0)
+        size = number_at(entry, 48)
+    }
+    (node, size)
+}
+
+priv fn open_node(mut d: Depot, node: u64) -> u64 {
+    d.ask(question(8, 14, node, [0, 0, 0, 0, 0, 0, 0, 0]))
+    let .Ok(body) = answer(mut d) else { return 0 }
+    number_at(body, 0)
+}
+
+priv fn read_body(handle: u64, offset: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(handle)
+    out.push_u64_le(offset)
+    out.push_u32_le(size.to_u32())
+    out.resize_u8(40, 0)
+    out
+}
+
+/// What is at `offset` in every file of these tests.
+priv fn content(offset: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in offset..offset + length { out.push_byte((i * 7 % 251).to_u8()) }
+    out
+}
+
+/// Plays the peer: answers all wishes at once, and returns how many there were.
+priv fn grant(mut d: Depot) -> u64 {
+    let count: u64 = 0
+    while true {
+        let wishes = d.take_wishes()
+        if wishes.is_empty() { return count }
+        count += wishes.len()
+        for wish in wishes {
+            if wish.part is .Bytes { offset, length } { d.take(wish.stream, .Some(content(offset, length.to_u64()))) } else { d.take(wish.stream, .None) }
+        }
+    }
+    count
+}
+
+test "a file is found in its folder and read" {
+    let d = Depot.new()
+    assert d.add(3, [folder("photos"), folder("photos\\2026"), file("photos\\2026\\a.jpg", 300 * KILO), file("b.txt", 5)]) == ["3/photos", "3/b.txt"]
+    let (node, size) = walk(mut d, "3/photos/2026/a.jpg")?
+    assert size == 300 * KILO
+    let handle = open_node(mut d, node)
+    d.ask(question(9, 15, node, read_body(handle, 200 * KILO, 128 * KILO)))
+    assert d.take_answers().len() == 0
+    assert grant(mut d) == 2
+    let .Ok(body) = answer(mut d) else { fail rdp.Error.Truncated { at: 1 } }
+    assert body == content(200 * KILO, 100 * KILO)
+    // Reading past the end gives nothing.
+    d.ask(question(9, 15, node, read_body(handle, 300 * KILO, 4096)))
+    assert answer(mut d) == .Ok([])
+}
+
+test "reading a file from front to back asks for more and more of it" {
+    let d = Depot.new()
+    let _ = d.add(1, [file("film", 100 * 1024 * KILO)])
+    let (node, _) = walk(mut d, "1/film")?
+    let handle = open_node(mut d, node)
+    let most: u64 = 0
+    let asked: u64 = 0
+    for i in 0..800u64 {
+        d.ask(question(9, 15, node, read_body(handle, i * 128 * KILO, 128 * KILO)))
+        let wishes = d.take_wishes()
+        most = std.num.max(most, wishes.len())
+        for wish in wishes {
+            asked += 1
+            if wish.part is .Bytes { offset, length } { d.take(wish.stream, .Some(content(offset, length.to_u64()))) }
+        }
+        assert answer(mut d) == .Ok(content(i * 128 * KILO, 128 * KILO))
+        let (held, far) = (d.chunks.len() * CHUNK, MAX_AHEAD + 2 * CHUNK)
+        assert held <= far
+    }
+    assert asked == 400 // every chunk once
+    assert d.chunks.is_empty()
+}
+
+test "a leap does not fetch what lies between" {
+    let d = Depot.new()
+    let _ = d.add(1, [file("film", 100 * 1024 * KILO)])
+    let (node, _) = walk(mut d, "1/film")?
+    let handle = open_node(mut d, node)
+    d.ask(question(9, 15, node, read_body(handle, 90 * 1024 * KILO, 4096)))
+    assert d.take_wishes().len() == 1
+}
+
+test "files that are opened one after the other are fetched before they are opened" {
+    let d = Depot.new()
+    let files: Vec<rdp.CopiedFile> = [folder("all")]
+    for i in 0..200u64 { files.push(file("all\\$i", 3000)) }
+    let _ = d.add(1, files)
+    let waits: u64 = 0
+    for i in 0..200u64 {
+        let (node, _) = walk(mut d, "1/all/$i")?
+        let handle = open_node(mut d, node)
+        let _ = grant(mut d)
+        d.ask(question(9, 15, node, read_body(handle, 0, 4096)))
+        if grant(mut d) > 0 { waits += 1 }
+        assert answer(mut d) == .Ok(content(0, 3000))
+        d.ask(question(10, 18, node, read_body(handle, 0, 0)))
+        assert answer(mut d) == .Ok([])
+    }
+    assert waits == 2
+    assert d.chunks.is_empty()
+}
+
+test "an answer that is cut short is completed, and one that is missing is an error" {
+    let d = Depot.new()
+    let _ = d.add(1, [file("a", 1000)])
+    let (node, _) = walk(mut d, "1/a")?
+    let handle = open_node(mut d, node)
+    d.ask(question(9, 15, node, read_body(handle, 0, 4096)))
+    let first = d.take_wishes()
+    d.take(first[0].stream, .Some(content(0, 400)))
+    let second = d.take_wishes()
+    assert second.len() == 1
+    assert second[0].part == .Bytes { offset: 400, length: 600 }
+    d.take(second[0].stream, .Some(content(400, 600)))
+    assert answer(mut d) == .Ok(content(0, 1000))
+
+    d.ask(question(9, 15, node, read_body(handle, 0, 4096)))
+    for wish in d.take_wishes() { d.take(wish.stream, .None) }
+    assert answer(mut d) == .Err(EIO)
+    // What failed once is asked for again.
+    d.ask(question(9, 15, node, read_body(handle, 0, 4096)))
+    assert grant(mut d) == 1
+    assert answer(mut d) == .Ok(content(0, 1000))
+}
+
+test "a size that the list leaves out is asked for" {
+    let d = Depot.new()
+    let _ = d.add(1, [rdp.CopiedFile { name: "mail.msg", size: .None }])
+    d.ask(question(7, 1, 1 << 32, b"mail.msg\0"))
+    let wishes = d.take_wishes()
+    assert wishes.len() == 1
+    assert wishes[0].part == .Size
+    d.take(wishes[0].stream, .Some([0, 2, 0, 0, 0, 0, 0, 0]))
+    let .Ok(entry) = answer(mut d) else { fail rdp.Error.Truncated { at: 0 } }
+    assert number_at(entry, 48) == 512
+}
+
+test "whoever gives up waiting hears so" {
+    let d = Depot.new()
+    let _ = d.add(1, [file("a", 1000)])
+    let (node, _) = walk(mut d, "1/a")?
+    let handle = open_node(mut d, node)
+    d.ask(question(9, 15, node, read_body(handle, 0, 4096)))
+    d.ask(question(10, 36, 0, [9, 0, 0, 0, 0, 0, 0, 0]))
+    assert answer(mut d) == .Err(EINTR)
+    let _ = grant(mut d)
+    assert d.take_answers().len() == 0
+}
+
+test "older lists stay until there are too many" {
+    let d = Depot.new()
+    for list in 1..6u32 { let _ = d.add(list, [file("a", 10)]) }
+    d.ask(question(7, 1, ROOT, b"1\0"))
+    assert answer(mut d) == .Err(ENOENT)
+    let (node, _) = walk(mut d, "2/a")?
+    assert node == 2 << 32 | 1
+    d.ask(question(7, 3, 1 << 32 | 1, []))
+    assert answer(mut d) == .Err(ESTALE)
+}
+
+test "names that lead elsewhere are left out" {
+    let t = Tree.new(1, [file("..\\..\\etc\\passwd", 1), file("a/b", 1), file("", 1), file("x\\", 1), file(".", 1), file("ok\\fine", 1), file("ok", 1)])
+    assert t.nodes.len() == 3
+    assert t.find(0, "ok") == .Some(1)
+    assert t.find(1, "fine") == .Some(2)
+}
+
+test "a folder's list goes on where it was left" {
+    let d = Depot.new()
+    let files: Vec<rdp.CopiedFile> = []
+    for i in 0..100u64 { files.push(file("file number $i", 1)) }
+    let _ = d.add(1, files)
+    let names: Vec<str> = []
+    let offset: u64 = 0
+    while true {
+        d.ask(question(7, 28, 1 << 32, read_body(0, offset, 500)))
+        let .Ok(body) = answer(mut d) else { break }
+        if body.is_empty() { break }
+        assert body.len() <= 500
+        let r = rdp.Reader.new(body)
+        while r.remaining() > 0 {
+            r.skip(8)?
+            offset = r.u64_le()?
+            let length = r.u32_le()?.to_u64()
+            r.skip(4)?
+            names.push(std.text.from_utf8_lossy(r.take(length)?))
+            r.skip((8 - length % 8) % 8)?
+        }
+    }
+    assert names.len() == 102
+    assert names[0] == "."
+    assert names[101] == "file number 99"
+}
+
+test "no question and no answer makes the depot trap" (seed: u64, mut tape: std.Tape) {
+    let d = Depot.new()
+    for round in 0..60u64 {
+        match tape.pick(5) {
+            0 => {
+                let files: Vec<rdp.CopiedFile> = []
+                for i in 0..tape.pick(4) { files.push(rdp.CopiedFile { name: "${tape.pick(3)}\\$i", size: if tape.pick(2) == 0 { .None } else { .Some(tape.pick(1 << 40)) } }) }
+                let _ = d.add(round.to_u32(), files)
+            }
+            1 => d.take(tape.pick(40).to_u32(), if tape.pick(3) == 0 { .None } else { .Some(Vec.filled(tape.pick(600), 1)) }),
+            _ => {
+                let body: Vec<u8> = []
+                for _ in 0..tape.pick(6) { body.push_u64_le(if tape.pick(3) == 0 { tape.pick(0xFFFF_FFFF_FFFF_FFFF) } else { tape.pick(5) }) }
+                d.ask(question(round, tape.pick(48).to_u32(), tape.pick(60) << 32 | tape.pick(4), body))
+            }
+        }
+        let _ = d.take_answers()
+        let _ = d.take_wishes()
+    }
+}

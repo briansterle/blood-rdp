@@ -20,9 +20,10 @@ pub extern service Sys {
     priv fn hide_pointer(w: Handle) = "rw_hide_pointer"
     priv fn listen(w: Handle, room: i32) = "rw_listen"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
-    priv fn clipboard_len(w: Handle, picture: i32, limit: u64) -> i64 = "rw_clipboard_len"
+    priv fn clipboard_len(w: Handle, kind: u32, limit: u64) -> i64 = "rw_clipboard_len"
     priv fn clipboard_copy(w: Handle, mut out: [u8]) -> u64 = "rw_clipboard_copy"
-    priv fn set_clipboard(w: Handle, data: [u8], picture: i32) = "rw_set_clipboard"
+    priv fn set_clipboard(w: Handle, kind: u32, data: [u8], more: [u8]) = "rw_set_clipboard"
+    priv fn watch(w: Handle, fd: i32) = "rw_watch"
     priv fn has_focus(w: Handle) -> i32 = "rw_has_focus"
     priv fn follow(w: Handle, fd: i32) = "rw_follow"
     priv fn rename(w: Handle, title: [u8]) = "rw_rename"
@@ -39,6 +40,8 @@ pub enum Event {
     Quit,
     /// The session's socket can be read, or has room again. Call `listen` once it has been seen to.
     Readable,
+    /// What `watch` was given can be read.
+    Watched,
     Input(rdp.Input),
     /// The window must be drawn again.
     Exposed,
@@ -124,14 +127,26 @@ pub fn Window.hide(w: Window) needs { Sys } { Sys.hide(w.handle) }
 /// Whether what is typed goes to this window.
 pub fn Window.has_focus(w: Window) -> bool needs { Sys } { Sys.has_focus(w.handle) != 0 }
 
-/// Returns what the local clipboard holds: text, or a picture if there is no text.
+/// Wakes once when `fd` can be read, besides the session's socket.
+pub fn Window.watch(w: Window, fd: i32) needs { Sys } { Sys.watch(w.handle, fd) }
+
+/// What the shim calls the kinds of content.
+const TEXT: u32 = 0
+const PICTURE: u32 = 1
+const FILES: u32 = 2
+
+/// Returns what the local clipboard holds: files, else text, else a picture.
 pub fn Window.clipboard(w: Window) -> Option<rdp.Clip> needs { Sys } {
-    if w.read_clipboard(0, rdp.MAX_CLIPBOARD_TEXT) is .Some(text) { return .Some(.Text(std.text.from_utf8_lossy(text))) }
-    .Some(.Picture(w.read_clipboard(1, rdp.MAX_CLIPBOARD_PICTURE)?))
+    if w.read_clipboard(FILES, rdp.MAX_URI_LIST) is .Some(list) {
+        let paths = rdp.paths_of_uris(std.text.from_utf8_lossy(list))
+        if paths.len() > 0 { return .Some(.Files(paths)) }
+    }
+    if w.read_clipboard(TEXT, rdp.MAX_CLIPBOARD_TEXT) is .Some(text) { return .Some(.Text(std.text.from_utf8_lossy(text))) }
+    .Some(.Picture(w.read_clipboard(PICTURE, rdp.MAX_CLIPBOARD_PICTURE)?))
 }
 
-priv fn Window.read_clipboard(w: Window, picture: i32, limit: u64) -> Option<Vec<u8>> needs { Sys } {
-    let size = Sys.clipboard_len(w.handle, picture, limit)
+priv fn Window.read_clipboard(w: Window, kind: u32, limit: u64) -> Option<Vec<u8>> needs { Sys } {
+    let size = Sys.clipboard_len(w.handle, kind, limit)
     if size < 0 { return .None }
     let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
     let got = Sys.clipboard_copy(w.handle, mut buf)
@@ -142,8 +157,9 @@ priv fn Window.read_clipboard(w: Window, picture: i32, limit: u64) -> Option<Vec
 /// Replaces what the local clipboard holds.
 pub fn Window.set_clipboard(w: Window, clip: rdp.Clip) needs { Sys } {
     match clip {
-        .Text(text) => Sys.set_clipboard(w.handle, std.bytes.of_str(text), 0),
-        .Picture(png) => Sys.set_clipboard(w.handle, png, 1),
+        .Text(text) => Sys.set_clipboard(w.handle, TEXT, std.bytes.of_str(text), []),
+        .Picture(png) => Sys.set_clipboard(w.handle, PICTURE, png, []),
+        .Files(paths) => Sys.set_clipboard(w.handle, FILES, std.bytes.of_str(rdp.uris_of_paths(paths)), std.bytes.of_str(rdp.copied_uris(paths))),
     }
 }
 
@@ -203,6 +219,7 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
         }
         8 => events.push(.Exposed),
         9 => events.push(.Clipboard),
+        11 => events.push(.Watched),
         10 => {
             if !events.contains(.Exposed) { events.push(.Exposed) }
             if raw.x > 0 && raw.y > 0 && raw.x <= 65535 && raw.y <= 65535 {

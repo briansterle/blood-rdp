@@ -1,0 +1,81 @@
+/// The files of one of the peer's lists as folders and what is in them.
+namespace rdp.mount
+
+/// A folder that the peer's list leaves out has no number there.
+const UNLISTED: u32 = 0xFFFF_FFFF
+
+const LONGEST_NAME: u64 = 255
+
+struct Node {
+    /// Its number in the peer's list.
+    file: u32
+    /// From the top of the list, with `/` between the names.
+    path: str
+    name: str
+    is_folder: bool
+    read_only: bool
+    size: Option<u64>
+    written: u64
+    inside: Vec<u64>
+}
+
+struct Tree {
+    list: u32
+    /// In the peer's order. The first one is the folder that holds all others.
+    nodes: Vec<Node>
+    places: Map<str, u64>
+}
+
+fn Tree.new(list: u32, files: [rdp.CopiedFile]) -> Tree {
+    let t = Tree { list, nodes: [], places: Map.new() }
+    t.nodes.push(Node { file: UNLISTED, path: "", name: "$list", is_folder: true, read_only: false, size: .Some(0), written: 0, inside: [] })
+    for i in 0..files.len() { t.add(files[i], i.to_u32()) }
+    t
+}
+
+/// Adds a file. One with a name that cannot be here, or that is here already, is left out.
+priv fn Tree.add(mut t: Tree, file: rdp.CopiedFile, number: u32) {
+    let parts = file.name.split("\\")
+    if parts.any({ part => !is_fine(part) }) { return }
+    let parent: u64 = 0
+    let path = ""
+    for i in 0..parts.len() {
+        path = if path.is_empty() { parts[i].clone() } else { "$path/${parts[i]}" }
+        let is_last = i + 1 == parts.len()
+        if t.places.get_cloned(path) is .Some(at) {
+            if is_last || !t.nodes[at].is_folder { return }
+            parent = at
+            continue
+        }
+        let at = t.nodes.len()
+        t.nodes.push(Node {
+            file: if is_last { number } else { UNLISTED }
+            path: path.clone()
+            name: parts[i].clone()
+            is_folder: !is_last || file.is_folder
+            read_only: is_last && file.read_only
+            size: if !is_last || file.is_folder { .Some(0) } else { file.size }
+            written: if is_last { file.written ?? 0 } else { 0 }
+            inside: []
+        })
+        t.places.insert(path.clone(), at)
+        t.nodes[parent].inside.push(at)
+        parent = at
+    }
+}
+
+priv fn is_fine(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && name.len() <= LONGEST_NAME && !name.contains("/") && !name.contains("\0")
+}
+
+/// What is called `name` in the folder `parent`.
+fn Tree.find(t: Tree, parent: u64, name: str) -> Option<u64> {
+    let folder = t.nodes[parent].path
+    t.places.get_cloned(if folder.is_empty() { name } else { "$folder/$name" })
+}
+
+/// The next file after `at` in the peer's order.
+fn Tree.next_file(t: Tree, at: u64) -> Option<u64> {
+    for i in at + 1..t.nodes.len() { if !t.nodes[i].is_folder { return .Some(i) } }
+    .None
+}

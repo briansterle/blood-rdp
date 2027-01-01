@@ -48,3 +48,22 @@ test "only a message that is half sent survives a cut" {
     box.cut()
     assert box.is_empty() && box.bytes() == 0
 }
+
+test "parts of files let everything else on the clipboard pass" {
+    let c = ClipboardChannel.new([Channel { name: CLIPBOARD_CHANNEL, id: CHANNEL }], .Client)
+    c.give_part(1, .Some(Vec.filled(40_000, 1)))
+    c.give_part(2, .Some(Vec.filled(40_000, 2)))
+    let wire: Vec<u8> = []
+    assert c.push_piece(sender(), false, mut wire) == 0
+    assert c.push_piece(sender(), true, mut wire) >= PIECE_BYTES
+    assert !c.is_urgent()
+    c.give_list(0, .None)
+    assert c.is_urgent()
+    while c.is_urgent() { let _ = c.push_piece(sender(), false, mut wire) }
+    while c.is_sending() { let _ = c.push_piece(sender(), true, mut wire) }
+    let messages = joined(wire)?
+    assert messages.len() == 3
+    assert messages[0][8] == 1
+    assert messages[1].len() == 8 // the list, once the part before it was through
+    assert messages[2][8] == 2
+}

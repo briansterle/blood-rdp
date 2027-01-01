@@ -1,0 +1,83 @@
+/// Files that were copied here, for the clipboard of the other side.
+namespace rdp.drive
+
+/// How deep folders may be in each other. The names would be too long for the protocol long before.
+const MAX_NESTING: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum CopyError {
+    /// More than `rdp.MAX_COPIED_FILES`.
+    TooMany,
+    /// A name that the protocol cannot carry.
+    BadName,
+    Unreadable,
+}
+
+/// All there is at `paths`, a folder before what is in it. Links to files count as files. Links to folders
+/// inside a folder are left out, as they could go round in circles.
+pub fn list_copied(paths: [str]) -> Vec<rdp.LocalFile> needs { std.os.Libc } fails { CopyError } {
+    let found: Vec<rdp.LocalFile> = []
+    for path in paths {
+        let plain = without_slash(path)
+        let .Ok(slash) = try plain.rfind("/") else { continue }
+        let above = plain[..slash + 1].clone()
+        let name = plain[slash + 1..].clone()
+        if name.is_empty() { fail .BadName }
+        let parent = std.os.DirFd.open_dir(above) catch { _ => fail .Unreadable }
+        defer parent.close_quiet()
+        let stat = parent.fstatat_bytes(name, 0) catch { _ => fail .Unreadable }
+        collect(parent, name, plain, name, stat, 0, mut found)?
+    }
+    found
+}
+
+priv fn collect(parent: std.os.DirFd, name: str, path: str, shown: str, stat: std.sys.CStat, depth: u64, mut found: Vec<rdp.LocalFile>) needs { std.os.Libc } fails { CopyError } {
+    if !is_file(stat) && !is_folder(stat) { return } // devices and pipes have no content to copy
+    if found.len() >= rdp.MAX_COPIED_FILES { fail .TooMany }
+    if name.contains("\\") || !rdp.is_copyable_name(shown) { fail .BadName }
+    let facts = facts_of(stat)
+    found.push(rdp.LocalFile {
+        path: path.clone()
+        shown: rdp.CopiedFile { name: shown.clone(), is_folder: facts.directory, read_only: facts.read_only, size: .Some(facts.size), written: .Some(facts.written) }
+    })
+    if !facts.directory { return }
+    if depth == MAX_NESTING { fail .BadName }
+    let folder = parent.open_dir_at(name) catch { _ => fail .Unreadable }
+    defer folder.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let entry = cursor.next(folder, mut buffer, LIST_CHUNK) catch { _ => fail .Unreadable }
+        let .Some(raw) = entry else { return }
+        let .Ok(child) = try std.text.from_utf8_slice(buffer.view_range(raw.name_off, raw.name_off + raw.name_len)) else { fail .BadName }
+        let .Ok(own) = try folder.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW) else { continue() } // gone already
+        let .Ok(target) = try folder.fstatat_bytes(child, 0) else { continue() } // a link to nowhere
+        if is_folder(target) && !is_folder(own) { continue() }
+        collect(folder, child, "$path/$child", "$shown\\$child", target, depth + 1, mut found)?
+        continue()
+    }
+}
+
+/// Reads a part of a file, as the protocol carries it. Returns `.None` if that fails.
+pub fn read_copied(path: str, part: rdp.FilePart) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let bytes: Option<Vec<u8>> = try read_part(path, part)
+    bytes
+}
+
+priv fn read_part(path: str, part: rdp.FilePart) -> Vec<u8> needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    // Nothing may make us wait, such as a pipe that has taken the name.
+    let file = std.os.open_bytes(std.bytes.of_str(path), std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move file)
+    let stat = file.fstat()?
+    if !is_file(stat) { fail .Denied }
+    match part {
+        .Size => {
+            let size: Vec<u8> = []
+            size.push_u64_le(std.sys.stat_size(stat).to_u64())
+            size
+        }
+        .Bytes { offset, length } => read_at(file, offset, length.to_u64())?,
+    }
+}
+
+priv fn without_slash(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
