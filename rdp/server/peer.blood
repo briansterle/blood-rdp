@@ -12,6 +12,9 @@ const PATIENCE_MS: u64 = 1000
 /// How coarse video is, from 0 to 51: as fine as makes sense, and as coarse as is bearable on a slow
 /// link. What stops moving is sent again without loss.
 const QUANTIZER: u8 = 18
+
+/// The same where the network is fast. Nobody sees where such video ends and lossless tiles begin.
+const FINE: u8 = 12
 const COARSEST: u8 = 44
 
 /// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.
@@ -156,7 +159,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         motion: rdp.graphics.Motion.new(width, height)
         planes: rdp.h264.Planes.new(width, height)
         video: .None
-        quantizer: QUANTIZER
+        quantizer: FINE
         density: 1024
         misses: 0
         moving: []
@@ -539,6 +542,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
             changes.push(changed)
             pixels += changed.width * changed.height
         }
+        p.motion.relax(p.pipeline.pace.budget() is .None)
         let scarce = pixels * p.density / 1024 > p.most_lossless()
         for changed in changes { p.draw_change(image, changed, scarce, now) }
         p.changes = changes
@@ -568,7 +572,8 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
     // Video meant for this tile would be drawn last, over what is newer. Then all of it goes now.
     let area = if p.moving_mask[tile_idx] { tile } else { changed }
     let color = image.plain(area)
-    if color is .None && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
+    // A large picture goes as video in all its parts, so that none of them stands out.
+    if (scarce || color is .None) && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
         p.planes.draw(image, tile)
         // It may be there from before the network was full. Clients refuse areas that overlap.
         if !p.moving_mask[tile_idx] {
@@ -623,7 +628,7 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { rdp.h264.S
 
 /// How coarse the next picture should be after one of `size` bytes.
 priv fn next_quantizer(last: u8, size: u64, budget: Option<u64>) -> u8 {
-    let .Some(most) = budget else { return QUANTIZER }
+    let .Some(most) = budget else { return FINE }
     if size > most { std.num.min(if size > most * 3 { last + 6 } else { last + 3 }, COARSEST) }
     else if size * 3 < most { std.num.max(last - 1, QUANTIZER) }
     else { last }
