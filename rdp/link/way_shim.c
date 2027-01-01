@@ -9,6 +9,7 @@ int32_t rl_way(int32_t fd, uint64_t *way, size_t count) {
     (void)fd, (void)way, (void)count;
     return -1;
 }
+uint64_t rl_origin(int32_t fd) { (void)fd; return 0; }
 #else
 #include <netinet/in.h>
 #include <string.h>
@@ -35,6 +36,22 @@ void rl_expect_answers(int32_t fd, int32_t seconds) {
     set(fd, IPPROTO_TCP, TCP_KEEPINTVL, pause);
     set(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
     set(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
+}
+
+/* The address of the other end: all of an IPv4 address with a mark above it, or the network of an IPv6 address, where
+ * everybody has as many as they like. 0 if there is none. */
+uint64_t rl_origin(int32_t fd) {
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    memset(&peer, 0, sizeof peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &size) != 0) return 0;
+    const uint64_t mark = 0xFFFF00000000u;
+    if (peer.ss_family == AF_INET) return mark | ntohl(((const struct sockaddr_in *)&peer)->sin_addr.s_addr);
+    if (peer.ss_family != AF_INET6) return 0;
+    const uint8_t *bytes = ((const struct sockaddr_in6 *)&peer)->sin6_addr.s6_addr;
+    uint64_t halves[2] = {0, 0};
+    for (int i = 0; i < 16; i++) halves[i / 8] = halves[i / 8] << 8 | bytes[i];
+    return halves[0] == 0 && halves[1] >> 32 == 0xFFFF ? halves[1] : halves[0];
 }
 
 #if defined(__linux__)

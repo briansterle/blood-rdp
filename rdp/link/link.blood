@@ -148,6 +148,14 @@ priv fn tune_socket(fd: std.os.Fd) needs { std.sys.Net, std.os.Libc, Sys } fails
 pub shareable extern service Sys {
     priv fn way(fd: i32, mut out: [u64]) -> i32 = "rl_way"
     priv fn expect_answers(fd: i32, seconds: i32) = "rl_expect_answers"
+    priv fn origin(fd: i32) -> u64 = "rl_origin"
+}
+
+/// A number for the address at the other end of `fd`, or for its network with IPv6. All that the system does not
+/// tell apart have 0.
+pub fn origin(fd: std.os.Fd) -> u64 needs { Sys, std.os.Libc } {
+    if !(std.os.target() is .Windows) { return Sys.origin(fd.borrow().raw_fd()) }
+    if (try std.os.peer_addr(fd)) is .Ok(address) { address.to_u64() } else { 0 }
 }
 
 /// What the system knows about the way to the other end, if it tells.

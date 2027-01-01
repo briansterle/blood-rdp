@@ -30,12 +30,9 @@ On a Mac with Apple Silicon, `brew install sdl3 openh264` and `make` build all t
 programs. `share/package-macos.sh` wraps the manager and the client in `out/blood-rdp.app`,
 which has not been tried yet, and neither has the manager by itself.
 
-Client, manager and server also compile for Windows 10 and 11 on x86-64, but have not
-been linked or tried there yet. Linking needs Visual Studio's C++ tools, SDL3 and
-OpenH264. The server shares the main monitor of whoever is signed in, with text,
-pictures and sound. It cannot show the lock screen or the questions for an
-administrator, and has neither the microphone nor the client's folders.
-`share/blood-rdp.wxs` is a per-user WiX v4 installer for all three programs and `SDL3.dll`.
+On Windows 10 and 11, `ci/windows.ps1` fetches Blood, SDL3, OpenH264's headers and WiX,
+builds all three programs and packs them into `out/blood-rdp.msi`, which installs them for
+one user and needs no administrator. It wants Visual Studio's C++ tools.
 
 To install from packages on Fedora, Debian or Ubuntu, build them with `make rpm`
 or `make deb` (which use BLOOD_CPU=generic) and install the packages you want:
@@ -43,9 +40,9 @@ or `make deb` (which use BLOOD_CPU=generic) and install the packages you want:
 manager brings wgpu-native along. On Fedora, `sudo dnf install ./out/blood-rdp*.rpm`;
 on Debian or Ubuntu, `sudo apt install ./out/blood-rdp*.deb`.
 
-OpenH264 is loaded when it is first needed. Without it the server sends everything
-without loss, and the client does not offer H.264. The manager needs wgpu-native 29
-in /usr/local, and to build it also
+OpenH264 is loaded when it is first needed. Without it Windows uses its own codec.
+Elsewhere the server then sends everything without loss, and the client does not offer
+H.264. The manager needs wgpu-native 29 in /usr/local, and to build it also
 
     sudo dnf install wayland-devel harfbuzz-devel freetype-devel fontconfig-devel dbus-devel
 
@@ -132,7 +129,7 @@ to 32 clients at a time. They all see and control the same screen. Only NAME may
 connect, with the password that the server asks for when it starts or finds in
 BLOOD_RDP_PASSWORD. Without -u there is no login, and anyone who can reach the port
 sees the screen and can use it. The server listens on 127.0.0.1 unless --bind says
-otherwise.
+otherwise. An address that sent five wrong passwords has to wait for a minute.
 
 On Wayland it shares the primary monitor of GNOME without a question. Other desktops
 ask at the first login what to share. Allow keyboard and mouse there too, or the
@@ -145,6 +142,12 @@ computer. Allow both in System Settings under Privacy & Security, and start the 
 again. Without the second, clients only watch. They send Ctrl, Alt and the Windows key,
 which are Control, Option and Command here. Microphones are not shared, and --start does
 not work.
+
+On Windows it shares the main monitor of whoever is signed in, with its clipboard and sound.
+Windows' own Remote Desktop has port 3389 if it is turned on, so choose another with --port,
+and let the server through the firewall when Windows asks. It cannot show the lock screen or
+the questions for an administrator, and has neither the microphone, the client's folders nor
+--start.
 
 With --start the server shares a desktop of its own instead, which runs COMMAND,
 such as startxfce4 or openbox-session. It needs Xvfb, which is in the package

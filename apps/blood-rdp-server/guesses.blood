@@ -1,0 +1,44 @@
+namespace blood_rdp_server
+
+/// So many wrong passwords from one address are forgotten after the pause. Any more only come after it.
+const MAX_WRONG: u64 = 5
+const PAUSE_MS: u64 = 60_000
+/// Addresses to remember. The oldest goes first.
+const MAX_GUESSERS: u64 = 1024
+
+priv struct Guesser { origin: u64, wrong: u64, last_ms: u64 }
+
+/// Turns away whoever tries many passwords.
+struct Guesses { priv known: Shared<Mutex<Vec<Guesser>>>, priv begun: std.time.Timer }
+
+fn Guesses.new() -> Guesses needs { std.sys.Clock } { Guesses { known: Shared.new_mutex(Vec.new<Guesser>()), begun: std.time.Timer.start() } }
+
+/// The time for the functions below.
+fn Guesses.now_ms(g: Guesses) -> u64 needs { std.sys.Clock } { g.begun.elapsed_ms() }
+
+fn Guesses.close(move g: Guesses) {
+    let Guesses { known, .. } = move g
+    known.release_mutex()
+}
+
+/// Whether `origin` has to wait, as it is `now_ms`.
+fn Guesses.is_barred(g: Guesses, origin: u64, now_ms: u64) -> bool {
+    g.known.with_mutex { mut known =>
+        known.retain { one => now_ms < one.last_ms + PAUSE_MS }
+        known.view_of().any { one => one.origin == origin && one.wrong >= MAX_WRONG }
+    }
+}
+
+fn Guesses.note_wrong(g: Guesses, origin: u64, now_ms: u64) {
+    g.known.with_mutex { mut known =>
+        let before: u64 = 0
+        for one in known { if one.origin == origin { before = one.wrong } }
+        known.retain { one => one.origin != origin }
+        if known.len() >= MAX_GUESSERS { let _ = known.try_remove(0) }
+        known.push(Guesser { origin, wrong: before + 1, last_ms: now_ms })
+    }
+}
+
+fn Guesses.forgive(g: Guesses, origin: u64) {
+    g.known.with_mutex { mut known => known.retain { one => one.origin != origin } }
+}

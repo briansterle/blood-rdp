@@ -1,0 +1,33 @@
+namespace blood_rdp_server
+
+test "an address waits after five wrong passwords, and no other does" {
+    provide { std.sys.Clock.Live } {
+        let guesses = Guesses.new()
+        defer guesses.close()
+        for time in 0..4u64 { guesses.note_wrong(7, time * 1000) }
+        assert !guesses.is_barred(7, 4000)
+        guesses.note_wrong(7, 4000)
+        assert guesses.is_barred(7, 4001) && !guesses.is_barred(8, 4001)
+        assert guesses.is_barred(7, 63_999) && !guesses.is_barred(7, 64_000)
+    }
+}
+
+test "the right password clears an address" {
+    provide { std.sys.Clock.Live } {
+        let guesses = Guesses.new()
+        defer guesses.close()
+        for _ in 0..4u64 { guesses.note_wrong(7, 0) }
+        guesses.forgive(7)
+        guesses.note_wrong(7, 1)
+        assert !guesses.is_barred(7, 2)
+    }
+}
+
+test "many addresses do not fill the memory" {
+    provide { std.sys.Clock.Live } {
+        let guesses = Guesses.new()
+        defer guesses.close()
+        for origin in 0..3000u64 { guesses.note_wrong(origin, 0) }
+        assert guesses.known.with_mutex { mut known => known.len() } == MAX_GUESSERS
+    }
+}
