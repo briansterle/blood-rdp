@@ -1,0 +1,41 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 40
+    steps:
+      - run: dnf install -y -q git
+      - uses: actions/checkout@v4
+      - run: bash ci/linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: linux-x86_64, path: out/}
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/mac.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: mac-arm64, path: out/}
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: ./ci/windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: windows-x86_64, path: out/}
