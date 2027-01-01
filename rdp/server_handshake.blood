@@ -38,7 +38,8 @@ pub enum ServerProgress {
 
 /// The share id servers conventionally use.
 const SHARE: u32 = 0x0001_03EA
-const USER: UserId = UserId(1007)
+/// After all channels that a client may ask for, as mstsc joins without end if one has the user's number.
+const USER: UserId = UserId(1035)
 
 pub fn ServerHandshake.new(options: ServerOptions) -> ServerHandshake {
     ServerHandshake { options, offer: Offer {}, phase: .Negotiating }

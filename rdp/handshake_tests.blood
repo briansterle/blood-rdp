@@ -182,3 +182,10 @@ test "a handshake never traps when the peer sends garbage at any point" (seed: u
     }
     assert true
 }
+
+test "no channel of a server has the number of its user" {
+    for i in 0..MAX_CHANNELS { assert IO_CHANNEL.raw + 1 + i.to_u16() != USER }
+    let told: Vec<u8> = []
+    Mcs.AttachConfirm { user: USER }.encode(mut told)
+    assert Mcs.decode(data_payload(told)?)? == .AttachConfirm { user: USER }
+}

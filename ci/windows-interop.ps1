@@ -4,7 +4,8 @@ $ErrorActionPreference = 'Continue'
 if (-not $env:GITHUB_ACTIONS) { Write-Host 'only for build machines'; exit 1 }
 $out = (Resolve-Path out).Path
 $shared = (New-Item -ItemType Directory -Force "$out/interop").FullName
-$password = (-join (1..20 | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })) + 'A1!'
+# `net user` asks about passwords of more than 14 characters.
+$password = (-join (1..11 | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })) + 'A1!'
 function Tell($ok, $what) { Write-Host "$(if ($ok) { 'ok  ' } else { 'FAIL' }) $what" }
 function Wait-For([int]$seconds, [scriptblock]$what) {
   $end = (Get-Date).AddSeconds($seconds)
@@ -17,6 +18,7 @@ function Look($name) { & "$out/blood-rdp.exe" 127.0.0.1 --port 33890 -u x --sett
 
 Write-Host '== Windows and our client'
 net user rdptry $password /add | Out-Null
+Tell ($LASTEXITCODE -eq 0) 'there is a user to sign in as'
 net localgroup 'Remote Desktop Users' rdptry /add | Out-Null
 Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
 $oobe = New-Item -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
