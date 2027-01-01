@@ -63,22 +63,15 @@ pub fn Pace.shown(mut p: Pace, frame: u32, now: u64, way: Option<rdp.Way>) {
         if sent.frame != frame { continue }
         let took = now - sent.at
         p.quickest = std.num.min(p.quickest, took)
-        let lag = took - p.quickest
-        if way is .Some(w) {
-            let needed = w.takes(sent.load)
-            if needed < TARGET_MS { p.most = std.num.max(p.most, std.num.min(w.rate * TARGET_MS, PLENTY)) }
-            p.learn(sent, std.num.min(lag, needed))
-        } else { p.learn(sent, lag) }
+        if way is .Some(w) && w.is_fast() { p.most = PLENTY } else { p.learn(sent, took - p.quickest) }
         for k in 0..i + 1 { p.flying -= p.waiting[k].bytes }
         p.waiting = [p.waiting[k] for k in i + 1..p.waiting.len()]
         return
     }
 }
 
-/// How many milliseconds at most the network needs for this many `bytes`.
-priv fn rdp.Way.takes(w: rdp.Way, bytes: u64) -> u64 {
-    std.num.max(bytes / std.num.max(w.rate, 1), w.delay.saturating_sub(HELD_BACK_MS))
-}
+/// Whether any picture passes in no time, and nothing piles up. Then only the client can be slow.
+priv fn rdp.Way.is_fast(w: rdp.Way) -> bool { w.rate * TARGET_MS >= PLENTY && w.delay <= HELD_BACK_MS }
 
 /// Corrects the budget by a frame that was shown `lag` later than the quickest one.
 priv fn Pace.learn(mut p: Pace, sent: Sent, lag: u64) {
