@@ -298,7 +298,9 @@ pub fn encode_part(stream: u32, bytes: Option<Vec<u8>>) -> Vec<u8> {
 pub fn Clipboard.ask_part(mut c: Clipboard, wish: FileWish, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> {
     // Older peers ignore the upper half of an offset and would send another part of the file.
     let too_far = !c.peer.huge_files && wish.part is .Bytes { offset, .. } && offset > 0xFFFF_FFFF
-    if too_far || !c.lists.contains(wish.list) || c.asked_parts.len() >= MAX_PART_WISHES { return .Some(.Part { stream: wish.stream, bytes: .None }) }
+    if too_far || !c.lists.contains(wish.list) { return .Some(.Part { stream: wish.stream, bytes: .None }) }
+    // A peer may never answer some of them, and those should not keep new ones out.
+    if c.asked_parts.len() >= MAX_PART_WISHES { let _ = c.asked_parts.try_remove(0) }
     c.asked_parts.push(wish.stream)
     out.push(encode_header(CB_FILECONTENTS_REQUEST, 0, encode_wish(wish, c.peer.locks)))
     .None
