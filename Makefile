@@ -55,4 +55,10 @@ uninstall:
 	$(call refresh)
 	rm -f $(UNITDIR)/blood-rdp-server.service
 
-.PHONY: all client server manager test install uninstall
+rpm:
+	BLOOD_CPU=$${BLOOD_CPU:-generic} sh share/package.sh rpm
+
+deb:
+	BLOOD_CPU=$${BLOOD_CPU:-generic} sh share/package.sh deb
+
+.PHONY: all client server manager test install uninstall rpm deb
