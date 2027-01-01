@@ -18,6 +18,7 @@ pub struct ClipboardChannel {
     /// Parts of files. They can be many, and everything else may overtake them.
     priv parts: Outbox
     priv news: std.VecDeque<ClipboardNews>
+    priv pending_lists: Vec<u32>
 }
 
 /// Uses the clipboard's channel if it is among the `channels` of the session.
@@ -25,7 +26,7 @@ pub fn ClipboardChannel.new(channels: [Channel], role: ClipboardRole) -> Clipboa
     let id: Option<ChannelId> = .None
     for channel in channels { if channel.name == CLIPBOARD_CHANNEL { id = .Some(channel.id) } }
     let clipboard = Clipboard.new(role)
-    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), parts: Outbox.new(), news: std.VecDeque.new() }
+    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), parts: Outbox.new(), news: std.VecDeque.new(), pending_lists: [] }
     let hello: Vec<Vec<u8>> = []
     c.clipboard.start(mut hello)
     c.send(hello)
@@ -41,8 +42,16 @@ pub fn ClipboardChannel.receive(mut c: ClipboardChannel, chunk: [u8]) {
         let replies: Vec<Vec<u8>> = []
         let busy = c.outbox.bytes() > CLIPBOARD_BUSY
         if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) {
-            let duplicate = news is .ListWanted { list, .. } && c.news.any({ one => one is .ListWanted { list: same, .. } && same == list })
-            if !duplicate && c.news.len() < MAX_CLIPBOARD_NEWS { c.news.push_back(news) }
+            if c.news.len() < MAX_CLIPBOARD_NEWS {
+                if news is .ListWanted { list, .. } {
+                    if !c.pending_lists.contains(list) {
+                        c.pending_lists.push(list)
+                        c.news.push_back(news)
+                    }
+                } else {
+                    c.news.push_back(news)
+                }
+            }
         }
         c.send(replies)
     }
@@ -51,7 +60,10 @@ pub fn ClipboardChannel.receive(mut c: ClipboardChannel, chunk: [u8]) {
 /// What happened since the last call. Take all there is. The peer's wishes for parts of files come only as
 /// fast as it reads them.
 pub fn ClipboardChannel.take_news(mut c: ClipboardChannel) -> Option<ClipboardNews> {
-    if c.news.pop_front() is .Some(news) { return .Some(news) }
+    if c.news.pop_front() is .Some(news) {
+        if news is .ListWanted { list, .. } { c.pending_lists.retain({ one => one != list }) }
+        return .Some(news)
+    }
     if c.parts.bytes() > CLIPBOARD_BUSY { return .None }
     let refusals: Vec<Vec<u8>> = []
     let wish = c.clipboard.take_wish(mut refusals)
