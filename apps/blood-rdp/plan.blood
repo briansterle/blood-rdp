@@ -70,7 +70,8 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
     let from_file = is_file(cli.host)
     let (host, port) = parse_place(if from_file { file.address } else { cli.host }, file.port ?? RDP_PORT)?
     let (user, domain) = if cli.user.is_empty() { parse_user(file.user, file.domain) } else { parse_user(cli.user, "") }
-    if has_controls(user) { fail Stop { message: "the user name has characters that no name has" } }
+    let domain = if cli.domain.is_empty() { domain } else { cli.domain.clone() }
+    if has_controls(user) || has_controls(domain) { fail Stop { message: "the user name has characters that no name has" } }
     let size = match cli.size {
         .Some(text) => parse_size(text)?,
         .None => file.size ?? rdp.Desktop { width: 1280, height: 720 },
@@ -88,7 +89,7 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
         host
         port: cli.port ?? port
         user
-        domain: if cli.domain.is_empty() { domain } else { cli.domain.clone() }
+        domain
         gateway: between
         routing: file.routing.clone()
         size

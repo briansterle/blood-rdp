@@ -54,6 +54,7 @@ test "no name can write over the question for the password" {
     for name in ["desk\r", "desk\x1b[2K", "a b", "a\u{9b}2K", "\x7f"] { assert (try parse_place(name, 443)) is .Err(_) }
     let cli: Cli = cli.parse_versioned<Cli>("blood-rdp", "", ["work.rdp"].to_vec()) catch { _ => fail Stop { message: "usage" } }
     assert (try Plan.of(cli, rdp.profile.Profile.parse(b"full address:s:desk\nusername:s:ann\x1b[2K"))) is .Err(_)
+    assert (try Plan.of(cli, rdp.profile.Profile.parse(b"full address:s:desk\ndomain:s:CORP\x1b[2K"))) is .Err(_)
     assert Plan.of(cli, rdp.profile.Profile.parse(b"full address:s:desk\nusername:s:Ann Lee"))?.user == "Ann Lee"
     for name in ["desk", "büro.local", "[fe80::1]:3390"] { assert (try parse_place(name, 443)) is .Ok(_) }
 }
