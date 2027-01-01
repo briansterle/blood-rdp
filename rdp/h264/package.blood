@@ -1,0 +1,17 @@
+/// `rdp.h264`: encodes moving pictures with OpenH264, if the system has it.
+///
+/// `h264_shim.c` and the library run as trusted native code.
+Package {
+    name: "rdp.h264"
+    caps: []
+    deps: [
+        Dep { name: "rdp.codec" },
+    ]
+    ffi: Ffi {
+        symbols: ["rh_*"]
+        common: Link {
+            c_sources: ["h264_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

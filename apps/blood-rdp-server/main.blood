@@ -26,7 +26,7 @@ priv fn account(args: Cli) -> Option<Account> needs { std.sys.Env, std.sys.Stdio
 }
 
 /// Serves one client until it leaves.
-priv fn serve(move fd: std.os.Fd, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error } {
+priv fn serve(move fd: std.os.Fd, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error } {
     if args.demo {
         let peer = accept(move fd, identity, account, .None)?
         defer peer.close()
@@ -61,7 +61,7 @@ priv fn accept(move fd: std.os.Fd, identity: rdp.tls.Identity, account: Option<A
 /// Says why a client was dropped. The server itself goes on.
 priv fn gave_up(reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("client failed: $reason") }
 
-priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc, rdp.tls.Sys, rdp.screen.Sys } fails { Stop } {
+priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { Stop } {
     let account = account(args)?
     let identity = rdp.tls.Identity.selfsigned("blood-rdp") catch { e => fail Stop { message: "cannot make a certificate: $e" } }
     let ip = std.sys.IpAddr.parse(args.bind) catch { _ => fail Stop { message: "--bind must be an IP address" } }
@@ -94,7 +94,7 @@ priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.screen.Sys, std.os.Libc } {
+    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, std.os.Libc } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp-server", "")? } catch { u => return cli.report(u) }
         try {
             run(args)?

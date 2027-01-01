@@ -1,0 +1,208 @@
+/// The messages of the graphics pipeline ([MS-RDPEGFX] 2.2.2).
+namespace rdp.graphics
+
+/// The dynamic channel these messages travel on.
+pub const CHANNEL: str = "Microsoft::Windows::RDS::Graphics"
+
+/// What one version of the pipeline lets a client do.
+@derive(Copy, Eq, Show)
+pub struct Version { pub number: u32, pub flags: u32 }
+
+const WITH_AVC420: u32 = 0x10
+const WITHOUT_AVC: u32 = 0x20
+
+/// The versions this server speaks, best first.
+const KNOWN: [u32; 10] = [0x000A_0701, 0x000A_0600, 0x000A_0502, 0x000A_0400, 0x000A_0301, 0x000A_0200, 0x000A_0100, 0x000A_0002, 0x0008_0105, 0x0008_0004]
+
+/// Whether pictures may be H.264 with subsampled color.
+pub fn Version.has_h264(v: Version) -> bool {
+    if v.number >= 0x000A_0002 { v.flags & WITHOUT_AVC == 0 } else { v.number == 0x0008_0105 && v.flags & WITH_AVC420 != 0 }
+}
+
+/// The best version that both sides know.
+pub fn choose_version(offered: [Version]) -> Option<Version> {
+    for number in KNOWN {
+        for v in offered { if v.number == number { return .Some(v) } }
+    }
+    .None
+}
+
+/// How the pixels of a `Draw` are coded.
+@derive(Copy, Eq, Show)
+pub enum Codec { Planar, H264 }
+
+priv fn Codec.code(c: Codec) -> u16 {
+    match c {
+        .Planar => 0x000A,
+        .H264 => 0x000B,
+    }
+}
+
+/// From server to client. Areas are in surface pixels.
+@derive(Copy, Eq)
+pub enum Command {
+    Confirm(Version),
+    /// Sets the size of the whole output, and forgets every surface.
+    Reset { width: u32, height: u32 },
+    CreateSurface { surface: u16, width: u16, height: u16 },
+    /// Shows a surface at the output's top left corner.
+    ShowSurface { surface: u16 },
+    /// What follows appears all at once, at `End`.
+    Start { frame: u32 },
+    End { frame: u32 },
+    Draw { surface: u16, codec: Codec, area: rdp.codec.Rect, data: [u8] },
+    /// Answers a client's offer of pictures from an earlier session: none is wanted.
+    DeclineCache,
+}
+
+priv fn Command.code(c: Command) -> u16 {
+    match c {
+        .Draw { .. } => 0x01,
+        .CreateSurface { .. } => 0x09,
+        .Start { .. } => 0x0B,
+        .End { .. } => 0x0C,
+        .Reset { .. } => 0x0E,
+        .ShowSurface { .. } => 0x0F,
+        .DeclineCache => 0x11,
+        .Confirm(_) => 0x13,
+    }
+}
+
+const XRGB: u8 = 0x20
+/// Every `Reset` has this size, however many monitors it lists.
+const RESET_SIZE: u64 = 340
+
+pub fn push_rect(mut out: Vec<u8>, r: rdp.codec.Rect) {
+    out.push_u16_le(r.x.to_u16())
+    out.push_u16_le(r.y.to_u16())
+    out.push_u16_le((r.x + r.width).to_u16())
+    out.push_u16_le((r.y + r.height).to_u16())
+}
+
+pub fn Command.encode(c: Command, mut out: Vec<u8>) {
+    let at = out.len()
+    out.push_u16_le(c.code())
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    match c {
+        .Confirm(v) => {
+            out.push_u32_le(v.number)
+            out.push_u32_le(4)
+            out.push_u32_le(v.flags)
+        }
+        .Reset { width, height } => {
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_u32_le(1)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+            out.push_u32_le(width - 1)
+            out.push_u32_le(height - 1)
+            out.push_u32_le(1) // the primary monitor
+            out.resize_u8(at + RESET_SIZE, 0)
+        }
+        .CreateSurface { surface, width, height } => {
+            out.push_u16_le(surface)
+            out.push_u16_le(width)
+            out.push_u16_le(height)
+            out.push_byte(XRGB)
+        }
+        .ShowSurface { surface } => {
+            out.push_u16_le(surface)
+            out.push_u16_le(0)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+        }
+        .Start { frame } => {
+            out.push_u32_le(0) // no time stamp
+            out.push_u32_le(frame)
+        }
+        .End { frame } => out.push_u32_le(frame),
+        .Draw { surface, codec, area, data } => {
+            out.push_u16_le(surface)
+            out.push_u16_le(codec.code())
+            out.push_byte(XRGB)
+            push_rect(mut out, area)
+            out.push_u32_le(data.len().to_u32())
+            out.push_bytes(data)
+        }
+        .DeclineCache => out.push_u16_le(0),
+    }
+    out.put_u32_le(at + 4, (out.len() - at).to_u32())
+}
+
+/// Appends what precedes the H.264 stream in a `Draw`: which parts of the decoded picture to show.
+pub fn push_h264_areas(mut out: Vec<u8>, areas: [rdp.codec.Rect], quantizer: u8) requires quantizer < 52 {
+    out.push_u32_le(areas.len().to_u32())
+    for area in areas { push_rect(mut out, area) }
+    for _ in areas {
+        out.push_byte(quantizer)
+        out.push_byte(100 - quantizer)
+    }
+}
+
+/// From client to server.
+@derive(Eq, Show)
+pub enum Report {
+    Versions(Vec<Version>),
+    /// The client has shown `frame`, or, if `silent`, will not say so from now on.
+    Shown { frame: u32, silent: bool },
+    /// Pictures the client kept from an earlier session.
+    CacheOffer,
+    /// Nothing a server has to act on.
+    Other,
+}
+
+/// Takes the next message off `r`.
+pub fn Report.decode(mut r: rdp.Reader) -> Report fails { rdp.Error } {
+    let code = r.u16_le()?
+    r.skip(2)?
+    let len = r.u32_le()?.to_u64()
+    if len < 8 { fail rdp.Error.Malformed { part: .Channel } }
+    let b = rdp.Reader.new(r.take(len - 8)?)
+    match code {
+        0x0D => {
+            let depth = b.u32_le()?
+            .Shown { frame: b.u32_le()?, silent: depth == 0xFFFF_FFFF }
+        }
+        0x10 => .CacheOffer,
+        0x12 => {
+            let count = b.u16_le()?
+            let versions: Vec<Version> = []
+            for _ in 0..count {
+                let number = b.u32_le()?
+                let size = b.u32_le()?.to_u64()
+                let data = rdp.Reader.new(b.take(size)?)
+                // One version has no flags, and says so by its size.
+                versions.push(Version { number, flags: if size >= 4 { data.u32_le()? } else { 0 } })
+            }
+            .Versions(versions)
+        }
+        _ => .Other,
+    }
+}
+
+/// Most bytes one segment can hold.
+const MAX_SEGMENT: u64 = 65_535
+
+/// Wraps messages for the channel, without compressing them: the pictures in them already are.
+pub fn push_segments(mut out: Vec<u8>, messages: [u8]) {
+    let plain: u8 = 0x04
+    if messages.len() <= MAX_SEGMENT {
+        out.push_byte(0xE0)
+        out.push_byte(plain)
+        out.push_bytes(messages)
+        return
+    }
+    out.push_byte(0xE1)
+    out.push_u16_le(((messages.len() + MAX_SEGMENT - 1) / MAX_SEGMENT).to_u16())
+    out.push_u32_le(messages.len().to_u32())
+    let from: u64 = 0
+    while from < messages.len() {
+        let size = std.num.min(messages.len() - from, MAX_SEGMENT)
+        out.push_u32_le((size + 1).to_u32())
+        out.push_byte(plain)
+        out.push_bytes(messages[from..from + size])
+        from += size
+    }
+}

@@ -1,0 +1,173 @@
+/// The graphics pipeline towards one client, from asking for it to showing frames.
+namespace rdp.server
+
+/// The one dynamic channel and the one surface in use.
+const GRAPHICS: u32 = 1
+const SURFACE: u16 = 1
+
+/// Most bytes a client may send as one message.
+const MAX_MESSAGE: u64 = 1 << 20
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// The client cannot have it, or does not want it.
+    Absent,
+    /// Waiting for the client to answer about dynamic channels, then about this one, then for its versions.
+    Asked,
+    Opening,
+    Choosing,
+    Ready,
+}
+
+struct Pipeline {
+    priv stage: Stage
+    priv from: rdp.Sender
+    priv via: rdp.ChannelId
+    priv size: rdp.Desktop
+    priv chunks: rdp.Joiner
+    /// A message that arrives in parts, and its full size.
+    priv parts: Vec<u8>
+    priv expected: u64
+    /// Commands not yet wrapped for the channel.
+    priv commands: Vec<u8>
+    priv wrapped: Vec<u8>
+    priv frame: u32
+    priv in_frame: bool
+    pace: rdp.graphics.Pace
+    h264: bool
+}
+
+/// Asks for the pipeline if the client knows it.
+fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, mut tx: Vec<u8>) -> Pipeline {
+    let via: Option<rdp.ChannelId> = .None
+    for channel in session.channels { if channel.name == rdp.DYNAMIC_CHANNEL { via = .Some(channel.id) } }
+    let known = client.early & rdp.SUPPORTS_GRAPHICS_PIPELINE != 0 && via is .Some(_)
+    let p = Pipeline {
+        stage: if known { .Asked } else { .Absent }
+        from: session.sender
+        via: via ?? rdp.IO_CHANNEL
+        size: session.desktop
+        chunks: rdp.Joiner.new(MAX_MESSAGE)
+        parts: []
+        expected: 0
+        commands: []
+        wrapped: []
+        frame: 0
+        in_frame: false
+        pace: rdp.graphics.Pace.new()
+        h264: false
+    }
+    if known {
+        let hello: Vec<u8> = []
+        rdp.push_dynamic_capabilities(mut hello)
+        rdp.push_message(mut tx, p.from, p.via, hello)
+    }
+    p
+}
+
+fn Pipeline.is_ready(p: Pipeline) -> bool { p.stage == .Ready }
+
+/// Whether the client has yet to say if it wants the pipeline.
+fn Pipeline.is_undecided(p: Pipeline) -> bool { p.stage != .Ready && p.stage != .Absent }
+
+fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.stage != .Absent && channel == p.via }
+
+/// Takes what the client sent on the static channel. Returns whether the client starts afresh, with
+/// an empty surface.
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+    let .Some(message) = p.chunks.take(chunk)? else { return false }
+    match rdp.DynamicReply.decode(message)? {
+        .Capabilities { .. } => if p.stage == .Asked {
+            let request: Vec<u8> = []
+            rdp.push_dynamic_open(mut request, GRAPHICS, rdp.graphics.CHANNEL)
+            rdp.push_message(mut tx, p.from, p.via, request)
+            p.stage = .Opening
+        },
+        .Opened { channel: GRAPHICS, status } => if p.stage == .Opening { p.stage = if status < 0 { .Absent } else { .Choosing } },
+        .Closed { channel: GRAPHICS } => p.stage = .Absent,
+        .First { channel: GRAPHICS, total, data } => {
+            if total > MAX_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
+            p.parts.clear()
+            p.parts.push_bytes(data)
+            p.expected = total
+            if p.parts.len() == total { return p.finish_parts(now, mut tx)? }
+        }
+        .Data { channel: GRAPHICS, data } => {
+            if p.expected == 0 { return p.reports(data, now, mut tx)? }
+            if p.parts.len() + data.len() > p.expected { fail rdp.Error.Malformed { part: .Channel } }
+            p.parts.push_bytes(data)
+            if p.parts.len() == p.expected { return p.finish_parts(now, mut tx)? }
+        }
+        _ => {} // a channel that was never asked for
+    }
+    false
+}
+
+priv fn Pipeline.finish_parts(mut p: Pipeline, now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+    let whole = std.mem.take(mut p.parts)
+    p.expected = 0
+    p.reports(whole, now, mut tx)?
+}
+
+priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+    let r = rdp.Reader.new(message)
+    let fresh = false
+    while r.remaining() > 0 {
+        match rdp.graphics.Report.decode(mut r)? {
+            .Versions(offered) => {
+                let .Some(version) = rdp.graphics.choose_version(offered) else {
+                    p.stage = .Absent
+                    return false
+                }
+                p.h264 = version.has_h264()
+                p.pace = rdp.graphics.Pace.new()
+                p.in_frame = false
+                p.stage = .Ready
+                p.push(.Confirm(version))
+                p.push(.Reset { width: p.size.width.to_u32(), height: p.size.height.to_u32() })
+                p.push(.CreateSurface { surface: SURFACE, width: p.size.width, height: p.size.height })
+                p.push(.ShowSurface { surface: SURFACE })
+                p.wrap(mut tx)
+                fresh = true
+            }
+            .Shown { frame, silent } => if silent { p.pace.stop() } else { p.pace.shown(frame, now) },
+            .CacheOffer => {
+                p.push(.DeclineCache)
+                p.wrap(mut tx)
+            }
+            .Other => {}
+        }
+    }
+    fresh
+}
+
+priv fn Pipeline.push(mut p: Pipeline, command: rdp.graphics.Command) { command.encode(mut p.commands) }
+
+/// Moves what has been pushed so far to `tx`.
+priv fn Pipeline.wrap(mut p: Pipeline, mut tx: Vec<u8>) {
+    if p.commands.len() == 0 { return }
+    p.wrapped.clear()
+    rdp.graphics.push_segments(mut p.wrapped, p.commands)
+    rdp.push_dynamic(mut tx, p.from, p.via, GRAPHICS, p.wrapped)
+    p.commands.clear()
+}
+
+/// Draws into the frame that is open, or into a new one.
+fn Pipeline.draw(mut p: Pipeline, codec: rdp.graphics.Codec, area: rdp.codec.Rect, data: [u8], mut tx: Vec<u8>) {
+    if !p.in_frame {
+        p.in_frame = true
+        p.frame = p.frame.wrapping_add(1)
+        p.push(.Start { frame: p.frame })
+    }
+    p.push(.Draw { surface: SURFACE, codec, area, data })
+    if p.commands.len() >= PIECE { p.wrap(mut tx) }
+}
+
+/// Shows what was drawn since the last frame.
+fn Pipeline.show(mut p: Pipeline, now: u64, mut tx: Vec<u8>) {
+    if !p.in_frame { return }
+    p.in_frame = false
+    p.push(.End { frame: p.frame })
+    p.wrap(mut tx)
+    p.pace.sent(p.frame, now)
+}

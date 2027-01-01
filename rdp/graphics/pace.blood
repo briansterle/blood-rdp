@@ -1,0 +1,44 @@
+/// Keeps a client from falling behind.
+namespace rdp.graphics
+
+/// How much later than the network alone explains a client may show a frame. This bounds what piles
+/// up on the way, in routers as well as in a client that decodes slowly.
+const MAX_LAG_MS: u64 = 40
+
+/// What is known about the frames a client has not shown yet. Times are in milliseconds.
+pub struct Pace {
+    priv waiting: Vec<(u32, u64)>
+    /// The shortest time from sending a frame to hearing that it was shown.
+    priv quickest: Option<u64>
+    priv silent: bool
+}
+
+pub fn Pace.new() -> Pace { Pace { waiting: [], quickest: .None, silent: false } }
+
+/// Notes that `frame` was sent at `now`.
+pub fn Pace.sent(mut p: Pace, frame: u32, now: u64) { if !p.silent { p.waiting.push((frame, now)) } }
+
+/// Notes that the client has shown `frame` and all before it.
+pub fn Pace.shown(mut p: Pace, frame: u32, now: u64) {
+    for i in 0..p.waiting.len() {
+        let (number, sent) = p.waiting[i]
+        if number != frame { continue }
+        p.quickest = .Some(std.num.min(p.quickest ?? now - sent, now - sent))
+        p.waiting = [p.waiting[k] for k in i + 1..p.waiting.len()]
+        return
+    }
+}
+
+/// Notes that the client will not report frames any more.
+pub fn Pace.stop(mut p: Pace) {
+    p.silent = true
+    p.waiting.clear()
+}
+
+/// Whether the client keeps up, so that it makes sense to send another frame.
+pub fn Pace.is_open(p: Pace, now: u64) -> bool {
+    if p.waiting.len() == 0 { return true }
+    // Until the first report nothing is known, so let a few frames go.
+    let .Some(quickest) = p.quickest else { return p.waiting.len() < 3 }
+    now - p.waiting[0].1 <= quickest + MAX_LAG_MS
+}

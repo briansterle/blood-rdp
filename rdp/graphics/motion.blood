@@ -1,0 +1,83 @@
+/// Tells moving pictures from everything else, tile by tile.
+///
+/// Lossless coding is best for what people read, and for anything small or rare. Where it would
+/// cost too much for too long, a video codec takes over, until the tile has been still for a moment.
+namespace rdp.graphics
+
+/// Lossless bytes per millisecond one tile may cost for good.
+const ALLOWANCE: u64 = 16
+
+/// What a tile may cost beyond that. Opening a window must not count as motion.
+const BURST: u64 = 24 * 1024
+
+/// How long a tile must be still before it is sent once more without loss.
+const SETTLE_MS: u64 = 150
+
+@derive(Copy, Eq)
+priv struct Cell {
+    /// Unpaid bytes, and when that was worked out.
+    debt: u64 = 0
+    at: u64 = 0
+    /// What the tile took when it was last coded without loss.
+    size: u64 = 0
+    /// The client has it from the video codec.
+    rough: bool = false
+    /// It is to be sent without loss, whatever it costs.
+    due: bool = false
+}
+
+/// Times are in milliseconds.
+pub struct Motion { priv cells: Vec<Cell>, priv columns: u64, priv rough: u64 }
+
+/// For a desktop of `width` by `height` pixels.
+pub fn Motion.new(width: u64, height: u64) -> Motion {
+    let columns = (width + rdp.codec.TILE - 1) / rdp.codec.TILE
+    Motion { cells: Vec.filled(columns * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), Cell {}), columns, rough: 0 }
+}
+
+priv fn Motion.index(m: Motion, tile: rdp.codec.Rect) -> u64 { tile.y / rdp.codec.TILE * m.columns + tile.x / rdp.codec.TILE }
+
+priv fn Cell.owe(c: Cell, bytes: u64, now: u64) -> Cell {
+    let paid = std.num.min(c.debt, (now - c.at) * ALLOWANCE)
+    Cell { debt: std.num.min(c.debt - paid + bytes, 2 * BURST), at: now, ..c }
+}
+
+/// Whether `tile`, which changed, should go to the video codec. If not, tell `sharp` its size.
+pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64) -> bool {
+    let i = m.index(tile)
+    let c = m.cells[i].owe(0, now)
+    if c.due || c.debt <= BURST {
+        m.cells[i] = c
+        return false
+    }
+    if !c.rough { m.rough += 1 }
+    m.cells[i] = Cell { rough: true, ..c.owe(c.size, now) }
+    true
+}
+
+/// Notes that `tile` was sent without loss in `size` bytes.
+pub fn Motion.sharp(mut m: Motion, tile: rdp.codec.Rect, size: u64, now: u64) {
+    let i = m.index(tile)
+    if m.cells[i].rough { m.rough -= 1 }
+    m.cells[i] = Cell { size, rough: false, due: false, ..m.cells[i].owe(size, now) }
+}
+
+/// Appends the tiles that have come to rest since they were sent as video. Send them again.
+pub fn Motion.settled(mut m: Motion, now: u64, mut tiles: Vec<rdp.codec.Rect>) {
+    if m.rough == 0 { return }
+    for i in 0..m.cells.len() {
+        let c = m.cells[i]
+        if c.rough && !c.due && now - c.at >= SETTLE_MS {
+            m.cells[i].due = true
+            tiles.push(rdp.codec.Rect { x: i % m.columns * rdp.codec.TILE, y: i / m.columns * rdp.codec.TILE, width: rdp.codec.TILE, height: rdp.codec.TILE })
+        }
+    }
+}
+
+/// When to ask `settled` next, if nothing else happens.
+pub fn Motion.next_settled(m: Motion) -> Option<u64> {
+    if m.rough == 0 { return .None }
+    let next: Option<u64> = .None
+    for c in m.cells { if c.rough && !c.due { next = .Some(std.num.min(next ?? c.at + SETTLE_MS, c.at + SETTLE_MS)) } }
+    next
+}

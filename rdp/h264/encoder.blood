@@ -1,0 +1,42 @@
+namespace rdp.h264
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+pub extern service Sys {
+    priv fn open(width: u32, height: u32, quantizer: u32, threads: u32) -> Option<Handle> = "rh_open"
+    priv fn close(e: Handle) = "rh_close"
+    priv fn encode(e: Handle, planes: [u8]) -> i64 = "rh_encode"
+    priv fn take(e: Handle, mut out: [u8]) -> i32 = "rh_take"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The system has no usable OpenH264.
+    Unavailable,
+    Failed,
+}
+
+/// Turns one picture after another into a stream that only makes sense as a whole.
+pub linear struct Encoder { priv handle: Handle, pub quantizer: u8 }
+
+/// `quantizer` goes from 0, the best picture, to 51, the smallest.
+pub fn Encoder.open(planes: Planes, quantizer: u8, threads: u32) -> Encoder needs { Sys } fails { Error } requires quantizer < 52 && threads > 0 {
+    let .Some(handle) = Sys.open(planes.width.to_u32(), planes.height.to_u32(), quantizer.to_u32(), threads) else { fail .Unavailable }
+    Encoder { handle, quantizer }
+}
+
+pub fn Encoder.close(move e: Encoder) needs { Sys } {
+    let Encoder { handle, .. } = move e
+    Sys.close(handle)
+}
+
+/// Appends the next picture to `out`. Parts that did not change cost almost nothing.
+pub fn Encoder.encode(mut e: Encoder, planes: Planes, mut out: Vec<u8>) needs { Sys } fails { Error } {
+    let size = Sys.encode(e.handle, planes.bytes)
+    if size < 0 { fail .Failed }
+    let at = out.len()
+    out.resize_u8(at + size.to_u64(), 0)
+    if Sys.take(e.handle, mut out.slice_mut(at, out.len())) != 0 { fail .Failed }
+}

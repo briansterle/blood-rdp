@@ -1,0 +1,97 @@
+namespace rdp.graphics
+
+test "the best version both sides know is chosen" {
+    let old = Version { number: 0x0008_0004, flags: 0 }
+    let new = Version { number: 0x000A_0701, flags: 0 }
+    let odd = Version { number: 0x7FFF_0000, flags: 0 }
+    assert choose_version([old, new, odd]) == .Some(new)
+    assert choose_version([odd, old]) == .Some(old)
+    assert choose_version([odd]) == .None
+}
+
+test "H.264 is used only where the version allows it" {
+    assert Version { number: 0x000A_0701, flags: 0 }.has_h264()
+    assert !Version { number: 0x000A_0701, flags: 0x20 }.has_h264()
+    assert Version { number: 0x0008_0105, flags: 0x10 }.has_h264()
+    assert !Version { number: 0x0008_0105, flags: 0 }.has_h264()
+    assert !Version { number: 0x0008_0004, flags: 0x10 }.has_h264()
+}
+
+test "commands state their own length" {
+    let out: Vec<u8> = []
+    let area = rdp.codec.Rect { x: 64, y: 128, width: 64, height: 16 }
+    Command.Draw { surface: 1, codec: .Planar, area, data: b"abc" }.encode(mut out)
+    assert out == b"\x01\0\0\0\x1C\0\0\0\x01\0\x0A\0\x20\x40\0\x80\0\x80\0\x90\0\x03\0\0\0abc".to_vec()
+    out.clear()
+    Command.Reset { width: 800, height: 600 }.encode(mut out)
+    assert out.len() == 340
+}
+
+test "a client's reports are understood" {
+    let wire = b"\x0D\0\0\0\x14\0\0\0\x00\0\0\0\x07\0\0\0\x09\0\0\0\x12\0\0\0\x16\0\0\0\x01\0\x05\x01\x08\0\x04\0\0\0\x10\0\0\0"
+    let r = rdp.Reader.new(wire)
+    assert Report.decode(mut r)? == .Shown { frame: 7, silent: false }
+    assert Report.decode(mut r)? == .Versions([Version { number: 0x0008_0105, flags: 0x10 }])
+    assert r.remaining() == 0
+}
+
+test "long messages are split into segments" {
+    let out: Vec<u8> = []
+    push_segments(mut out, b"abc")
+    assert out == b"\xE0\x04abc".to_vec()
+    out.clear()
+    let long: Vec<u8> = Vec.filled(65_536, 9)
+    push_segments(mut out, long)
+    assert out.len() == 7 + 5 + 65_535 + 5 + 1
+    assert out.view_of()[0..12] == b"\xE1\x02\0\0\0\x01\0\0\0\x01\0\x04"
+}
+
+test "a client that falls behind is given time" {
+    let p = Pace.new()
+    p.sent(1, 0)
+    assert p.is_open(1000)
+    p.shown(1, 100)
+    p.sent(2, 100)
+    p.sent(3, 116)
+    assert p.is_open(240) // 100 ms is what the way there and back takes
+    assert !p.is_open(241)
+    p.shown(2, 250)
+    assert p.is_open(250)
+    p.stop()
+    assert p.is_open(100_000)
+}
+
+const CORNER: rdp.codec.Rect = rdp.codec.Rect { x: 64, y: 0, width: 64, height: 64 }
+
+/// Changes one tile every `gap` milliseconds for two seconds, and returns how often it went to the video codec.
+priv fn video_share(size: u64, gap: u64) -> (u64, u64) {
+    let m = Motion.new(200, 100)
+    let (video, now) = (0u64, 0u64)
+    while now < 2000 {
+        if m.is_moving(CORNER, now) { video += 1 } else { m.sharp(CORNER, size, now) }
+        now += gap
+    }
+    (video, 2000 / gap)
+}
+
+test "text that is typed or scrolled slowly stays lossless, and film does not" {
+    assert video_share(600, 100).0 == 0
+    assert video_share(200, 16).0 == 0
+    assert video_share(9000, 1000).0 == 0
+    let (video, all) = video_share(9000, 16)
+    assert video + 4 >= all
+}
+
+test "a tile is sent without loss once it has come to rest" {
+    let m = Motion.new(200, 100)
+    for i in 0..5u64 { if !m.is_moving(CORNER, i * 16) { m.sharp(CORNER, 9000, i * 16) } }
+    let tiles: Vec<rdp.codec.Rect> = []
+    m.settled(200, mut tiles)
+    assert tiles.len() == 0
+    assert m.next_settled() == .Some(64 + 150)
+    m.settled(214, mut tiles)
+    assert tiles == [CORNER]
+    assert !m.is_moving(CORNER, 214)
+    m.sharp(CORNER, 9000, 214)
+    assert m.next_settled() == .None
+}

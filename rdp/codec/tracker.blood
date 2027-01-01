@@ -56,6 +56,16 @@ pub fn Tracker.mark(mut t: Tracker, area: Rect) {
     }
 }
 
+/// Forgets what the peer has of the tiles in `area`, so they are sent again even if nothing changed.
+pub fn Tracker.forget(mut t: Tracker, area: Rect) {
+    t.mark(area)
+    let r = t.shown.clip(area)
+    if r.is_empty() { return }
+    for row in r.y / TILE..(r.y + r.height - 1) / TILE + 1 {
+        for column in r.x / TILE..(r.x + r.width - 1) / TILE + 1 { t.states[row * t.columns + column] = .Missing }
+    }
+}
+
 /// Whether every change has been dealt with.
 pub fn Tracker.is_clean(t: Tracker) -> bool { t.open == 0 }
 

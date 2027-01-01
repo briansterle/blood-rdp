@@ -1,0 +1,98 @@
+/// Dynamic virtual channels: many named channels inside the static channel `drdynvc` ([MS-RDPEDYC]).
+namespace rdp
+
+/// The static channel that carries all dynamic ones.
+pub const DYNAMIC_CHANNEL: str = "drdynvc"
+
+/// What a client says about dynamic channels. Borrows the message it was decoded from.
+@derive(Copy, Eq)
+pub enum DynamicReply {
+    Capabilities { version: u16 },
+    /// Answers a request to open a channel. It is open if `status` is not negative.
+    Opened { channel: u32, status: i32 },
+    /// The first part of a message of `total` bytes.
+    First { channel: u32, total: u64, data: [u8] },
+    /// The next part of a message, or a whole one.
+    Data { channel: u32, data: [u8] },
+    Closed { channel: u32 },
+}
+
+/// Reads a number whose size is coded in two bits.
+priv fn Reader.sized(mut r: Reader, size: u8) -> u32 fails { Error } {
+    match size & 3 {
+        0 => r.u8()?.to_u32(),
+        1 => r.u16_le()?.to_u32(),
+        _ => r.u32_le()?,
+    }
+}
+
+priv fn size_code(v: u32) -> u8 { if v <= 0xFF { 0 } else if v <= 0xFFFF { 1 } else { 2 } }
+
+priv fn push_sized(mut out: Vec<u8>, v: u32) {
+    match size_code(v) {
+        0 => out.push_byte(v.to_u8()),
+        1 => out.push_u16_le(v.to_u16()),
+        _ => out.push_u32_le(v),
+    }
+}
+
+pub fn DynamicReply.decode(message: [u8]) -> DynamicReply fails { Error } {
+    let r = Reader.new(message)
+    let head = r.u8()?
+    match head >> 4 {
+        1 => .Opened { channel: r.sized(head)?, status: r.u32_le()?.to_i32() },
+        2 => {
+            let channel = r.sized(head)?
+            let total = r.sized(head >> 2)?.to_u64()
+            .First { channel, total, data: message[r.pos()..] }
+        }
+        3 => {
+            let channel = r.sized(head)?
+            .Data { channel, data: message[r.pos()..] }
+        }
+        4 => .Closed { channel: r.sized(head)? },
+        5 => {
+            r.skip(1)?
+            .Capabilities { version: r.u16_le()? }
+        }
+        _ => fail Error.Unsupported { part: .Channel },
+    }
+}
+
+/// Appends the server's opening message. Version 1 is enough: later ones add priorities and UDP.
+pub fn push_dynamic_capabilities(mut out: Vec<u8>) { out.push_bytes(b"\x50\x00\x01\x00") }
+
+/// Appends a request to open the channel `name`, to be known as `channel`.
+pub fn push_dynamic_open(mut out: Vec<u8>, channel: u32, name: str) {
+    out.push_byte(0x10 | size_code(channel))
+    push_sized(mut out, channel)
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_byte(0)
+}
+
+/// Appends whole PDUs that carry `message` on the dynamic `channel` inside the static channel `via`.
+pub fn push_dynamic(mut out: Vec<u8>, from: Sender, via: ChannelId, channel: u32, message: [u8]) {
+    let total = message.len()
+    let start: u64 = 0
+    while true {
+        let at = begin_send(mut out, from.side, from.user, via)
+        let head = out.len()
+        out.push_u32_le(0)
+        out.push_u32_le(FIRST_CHUNK | LAST_CHUNK)
+        let whole = total + 1 + 4 <= MAX_CHUNK
+        if start == 0 && !whole {
+            out.push_byte(0x20 | size_code(channel) | (size_code(total.to_u32()) << 2))
+            push_sized(mut out, channel)
+            push_sized(mut out, total.to_u32())
+        } else {
+            out.push_byte(0x30 | size_code(channel))
+            push_sized(mut out, channel)
+        }
+        let size = std.num.min(total - start, MAX_CHUNK - (out.len() - head - 8))
+        out.push_bytes(message[start..start + size])
+        out.put_u32_le(head, (out.len() - head - 8).to_u32())
+        end_send(mut out, at)
+        start += size
+        if start == total { return }
+    }
+}

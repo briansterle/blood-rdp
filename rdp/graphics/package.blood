@@ -1,0 +1,10 @@
+/// `rdp.graphics`: the graphics pipeline of RDP 8 and later as pure functions over bytes ([MS-RDPEGFX]).
+Package {
+    name: "rdp.graphics"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+    ]
+}

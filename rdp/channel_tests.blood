@@ -1,0 +1,70 @@
+namespace rdp
+
+const VIA: ChannelId = ChannelId { raw: 1005 }
+
+priv fn from_server() -> Sender { Sender { side: .Server, user: 1007 } }
+
+/// The channel payloads in `wire`, which holds only channel data.
+priv fn chunks(wire: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let got: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while Frame.peek(wire[from..])? is .Slow { len } {
+        if Mcs.decode(data_payload(wire[from..from + len])?)? is .Data { channel, payload } && channel == VIA { got.push(payload.to_vec()) }
+        from += len
+    }
+    got
+}
+
+priv fn numbered(size: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..size] }
+
+test "channel messages of any size survive chunking" {
+    for size in [0u64, 1, MAX_CHUNK, MAX_CHUNK + 1, 50_000] {
+        let wire: Vec<u8> = []
+        push_message(mut wire, from_server(), VIA, numbered(size))
+        let joiner = Joiner.new(1_000_000)
+        let got: Vec<Vec<u8>> = []
+        for chunk in chunks(wire)? { if joiner.take(chunk)? is .Some(whole) { got.push(whole) } }
+        assert got == [numbered(size)]
+    }
+}
+
+test "a channel message cannot outgrow its stated size or the limit" {
+    let joiner = Joiner.new(100)
+    assert (try joiner.take(b"\x02\0\0\0\x03\0\0\0abc")) is .Err(.Malformed { .. })
+    assert (try joiner.take(b"\x65\0\0\0\x01\0\0\0abc")) is .Err(.Malformed { .. })
+    assert (try joiner.take(b"\x04\0\0\0\x03\0\0\0abc")) is .Err(.Malformed { .. })
+}
+
+test "dynamic messages of any size survive, and no chunk is too long" {
+    for (channel, size) in [(7u32, 0u64), (7, 1595), (7, 1596), (300, 1600), (70_000, 100_000)] {
+        let wire: Vec<u8> = []
+        push_dynamic(mut wire, from_server(), VIA, channel, numbered(size))
+        let joiner = Joiner.new(MAX_CHUNK)
+        let got: Vec<u8> = []
+        let expected = size
+        for chunk in chunks(wire)? {
+            let .Some(message) = joiner.take(chunk)? else { fail Error.Malformed { part: .Channel } }
+            match DynamicReply.decode(message)? {
+                .First { channel: c, total, data } => {
+                    assert c == channel
+                    expected = total
+                    got.push_bytes(data)
+                }
+                .Data { channel: c, data } => {
+                    assert c == channel
+                    got.push_bytes(data)
+                }
+                _ => assert false,
+            }
+        }
+        assert expected == size
+        assert got == numbered(size)
+    }
+}
+
+test "a client's answers about channels are understood" {
+    assert DynamicReply.decode(b"\x50\x00\x03\x00")? == .Capabilities { version: 3 }
+    assert DynamicReply.decode(b"\x10\x07\0\0\0\0")? == .Opened { channel: 7, status: 0 }
+    assert DynamicReply.decode(b"\x10\x07\x01\0\0\xC0")? is .Opened { channel: 7, status } && status < 0
+    assert DynamicReply.decode(b"\x40\x07")? == .Closed { channel: 7 }
+}

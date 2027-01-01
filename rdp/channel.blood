@@ -1,0 +1,48 @@
+/// Static virtual channels, which carry messages in chunks ([MS-RDPBCGR] 2.2.6.1).
+namespace rdp
+
+/// Most message bytes in one chunk. Every peer takes this much without asking.
+pub const MAX_CHUNK: u64 = 1600
+
+const FIRST_CHUNK: u32 = 1
+const LAST_CHUNK: u32 = 2
+const COMPRESSED_CHUNK: u32 = 0x0020_0000
+
+/// Appends `message`, split over as many chunks as it needs.
+pub fn push_message(mut out: Vec<u8>, from: Sender, channel: ChannelId, message: [u8]) {
+    let total = message.len()
+    let start: u64 = 0
+    loop {
+        let size = std.num.min(total - start, MAX_CHUNK)
+        let last = start + size == total
+        let at = begin_send(mut out, from.side, from.user, channel)
+        out.push_u32_le(total.to_u32())
+        out.push_u32_le((if start == 0 { FIRST_CHUNK } else { 0 }) | (if last { LAST_CHUNK } else { 0 }))
+        out.push_bytes(message[start..start + size])
+        end_send(mut out, at)
+        start += size
+        if last { return }
+        continue()
+    }
+}
+
+/// Puts the chunks of one channel back together.
+pub struct Joiner { priv pending: Vec<u8>, priv limit: u64 }
+
+/// `limit` bounds a message, in bytes.
+pub fn Joiner.new(limit: u64) -> Joiner { Joiner { pending: [], limit } }
+
+/// Takes one chunk and returns the message it completes, if it does.
+pub fn Joiner.take(mut j: Joiner, chunk: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let r = Reader.new(chunk)
+    let total = r.u32_le()?.to_u64()
+    let flags = r.u32_le()?
+    let data = r.rest()
+    if flags & COMPRESSED_CHUNK != 0 { fail Error.Unsupported { part: .Channel } }
+    if flags & FIRST_CHUNK != 0 { j.pending.clear() }
+    if total > j.limit || j.pending.len() + data.len() > total { fail Error.Malformed { part: .Channel } }
+    j.pending.push_bytes(data)
+    if flags & LAST_CHUNK == 0 { return .None }
+    if j.pending.len() != total { fail Error.Malformed { part: .Channel } }
+    .Some(std.mem.take(mut j.pending))
+}
