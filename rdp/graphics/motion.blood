@@ -27,12 +27,18 @@ priv struct Cell {
 }
 
 /// Times are in milliseconds.
-pub struct Motion { priv cells: Vec<Cell>, priv columns: u64, priv rough: u64 }
+pub struct Motion {
+    priv cells: Vec<Cell>
+    priv columns: u64
+    /// How many cells are rough, and how many of those are due.
+    priv rough: u64
+    priv due: u64
+}
 
 /// For a desktop of `width` by `height` pixels.
 pub fn Motion.new(width: u64, height: u64) -> Motion {
     let columns = (width + rdp.codec.TILE - 1) / rdp.codec.TILE
-    Motion { cells: Vec.filled(columns * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), Cell {}), columns, rough: 0 }
+    Motion { cells: Vec.filled(columns * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), Cell {}), columns, rough: 0, due: 0 }
 }
 
 priv fn Motion.index(m: Motion, tile: rdp.codec.Rect) -> u64 { tile.y / rdp.codec.TILE * m.columns + tile.x / rdp.codec.TILE }
@@ -42,11 +48,12 @@ priv fn Cell.owe(c: Cell, bytes: u64, now: u64) -> Cell {
     Cell { debt: std.num.min(c.debt - paid + bytes, 2 * BURST), at: now, ..c }
 }
 
-/// Whether `tile`, which changed, should go to the video codec. If not, tell `sharp` its size.
-pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64) -> bool {
+/// Whether `tile`, which changed, should go to the video codec. If not, tell `sharp` its size. When
+/// bytes are `scarce`, only what is due goes without loss.
+pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64, scarce: bool) -> bool {
     let i = m.index(tile)
     let c = m.cells[i].owe(0, now)
-    if c.due || c.debt <= BURST {
+    if c.due || (c.debt <= BURST && !scarce) {
         m.cells[i] = c
         return false
     }
@@ -62,16 +69,20 @@ pub fn Motion.is_rough(m: Motion, area: rdp.codec.Rect) -> bool { m.cells[m.inde
 pub fn Motion.sharp(mut m: Motion, tile: rdp.codec.Rect, size: u64, now: u64) {
     let i = m.index(tile)
     if m.cells[i].rough { m.rough -= 1 }
+    if m.cells[i].due { m.due -= 1 }
     m.cells[i] = Cell { size, rough: false, due: false, ..m.cells[i].owe(size, now) }
 }
 
-/// Appends the tiles that have come to rest since they were sent as video. Send them again.
-pub fn Motion.settled(mut m: Motion, now: u64, mut tiles: Vec<rdp.codec.Rect>) {
-    if m.rough == 0 { return }
+/// Appends tiles that have come to rest since they were sent as video. Send them again. There are at
+/// most `limit` at a time, and no more until those are sent.
+pub fn Motion.settled(mut m: Motion, now: u64, limit: u64, mut tiles: Vec<rdp.codec.Rect>) {
+    if m.rough == 0 || m.due > 0 { return }
     for i in 0..m.cells.len() {
+        if m.due == limit { return }
         let c = m.cells[i]
         if c.rough && !c.due && now - c.at >= SETTLE_MS {
             m.cells[i].due = true
+            m.due += 1
             tiles.push(rdp.codec.Rect { x: i % m.columns * rdp.codec.TILE, y: i / m.columns * rdp.codec.TILE, width: rdp.codec.TILE, height: rdp.codec.TILE })
         }
     }
@@ -79,7 +90,7 @@ pub fn Motion.settled(mut m: Motion, now: u64, mut tiles: Vec<rdp.codec.Rect>) {
 
 /// When to ask `settled` next, if nothing else happens.
 pub fn Motion.next_settled(m: Motion) -> Option<u64> {
-    if m.rough == 0 { return .None }
+    if m.rough == 0 || m.due > 0 { return .None }
     let next: Option<u64> = .None
     for c in m.cells { if c.rough && !c.due { next = .Some(std.num.min(next ?? c.at + SETTLE_MS, c.at + SETTLE_MS)) } }
     next

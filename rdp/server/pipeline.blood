@@ -33,6 +33,10 @@ struct Pipeline {
     priv wrapped: Vec<u8>
     priv frame: u32
     priv in_frame: bool
+    /// The bytes of the frame so far.
+    priv size_of_frame: u64
+    /// When the client was asked to open the channel.
+    priv asked: u64
     /// Areas to fill with `color`, not yet among the commands.
     priv plain: Vec<rdp.codec.Rect>
     priv color: u32
@@ -57,9 +61,11 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, mut tx: Vec<u8>)
         wrapped: []
         frame: 0
         in_frame: false
+        size_of_frame: 0
+        asked: 0
         plain: []
         color: 0
-        pace: rdp.graphics.Pace.new()
+        pace: rdp.graphics.Pace.new(0)
         h264: false
     }
     if known {
@@ -87,6 +93,7 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, mut tx: Vec<u8>) -> 
             rdp.push_dynamic_open(mut request, GRAPHICS, rdp.graphics.CHANNEL)
             rdp.push_message(mut tx, p.from, p.via, request)
             p.stage = .Opening
+            p.asked = now
         },
         .Opened { channel: GRAPHICS, status } => if p.stage == .Opening { p.stage = if status < 0 { .Absent } else { .Choosing } },
         .Closed { channel: GRAPHICS } => p.stage = .Absent,
@@ -125,7 +132,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u
                     return false
                 }
                 p.h264 = version.has_h264()
-                p.pace = rdp.graphics.Pace.new()
+                p.pace = rdp.graphics.Pace.new(now - p.asked)
                 p.in_frame = false
                 p.stage = .Ready
                 p.push(.Confirm(version))
@@ -154,6 +161,7 @@ priv fn Pipeline.wrap(mut p: Pipeline, mut tx: Vec<u8>) {
     p.wrapped.clear()
     rdp.graphics.push_segments(mut p.wrapped, p.commands)
     rdp.push_dynamic(mut tx, p.from, p.via, GRAPHICS, p.wrapped)
+    p.size_of_frame += p.wrapped.len()
     p.commands.clear()
 }
 
@@ -165,6 +173,7 @@ priv fn Pipeline.enter(mut p: Pipeline) {
     if p.in_frame { return }
     p.in_frame = true
     p.frame = p.frame.wrapping_add(1)
+    p.size_of_frame = 0
     p.push(.Start { frame: p.frame })
 }
 
@@ -212,5 +221,5 @@ fn Pipeline.show(mut p: Pipeline, now: u64, mut tx: Vec<u8>) {
     p.in_frame = false
     p.push(.End { frame: p.frame })
     p.wrap(mut tx)
-    p.pace.sent(p.frame, now)
+    p.pace.sent(p.frame, p.size_of_frame, now)
 }

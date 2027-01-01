@@ -58,6 +58,14 @@ static int start(rh_encoder *e, int quantizer, int threads) {
     return (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_DATAFORMAT, &format) == 0 ? 0 : -1;
 }
 
+/* Changes the quality from the next picture on. That needs no new key frame. */
+int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
+    SEncParamExt p;
+    if ((*e->encoder)->GetOption(e->encoder, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &p) != 0) return -1;
+    p.sSpatialLayers[0].iDLayerQp = (int)quantizer;
+    return (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &p) == 0 ? 0 : -1;
+}
+
 static void *open_library(void) {
     static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so", "libopenh264.dylib"};
     void *library = NULL;

@@ -1,44 +1,92 @@
-/// Keeps a client from falling behind.
+/// Keeps a client from falling behind, and learns how much the way to it can take.
 namespace rdp.graphics
 
 /// How much later than the network alone explains a client may show a frame. This bounds what piles
 /// up on the way, in routers as well as in a client that decodes slowly.
 const MAX_LAG_MS: u64 = 40
 
+/// How long a picture should take to pass.
+const TARGET_MS: u64 = 30
+
+/// What a client may need to draw its first frame.
+const DRAWING_MS: u64 = 15
+
+/// The budget stays between these. At the upper end it counts as unlimited.
+const LEAST_BUDGET: u64 = 8 * 1024
+const PLENTY: u64 = 2 * 1024 * 1024
+
+@derive(Copy)
+priv struct Sent {
+    frame: u32
+    at: u64
+    bytes: u64
+    /// The bytes on their way when it left, its own among them.
+    load: u64
+}
+
 /// What is known about the frames a client has not shown yet. Times are in milliseconds.
 pub struct Pace {
-    priv waiting: Vec<(u32, u64)>
+    priv waiting: Vec<Sent>
+    /// The bytes of all those frames.
+    priv flying: u64
     /// The shortest time from sending a frame to hearing that it was shown.
-    priv quickest: Option<u64>
+    priv quickest: u64
+    /// What a picture may cost.
+    priv most: u64
     priv silent: bool
 }
 
-pub fn Pace.new() -> Pace { Pace { waiting: [], quickest: .None, silent: false } }
+/// For a client that takes `round_trip` milliseconds to answer.
+pub fn Pace.new(round_trip: u64) -> Pace { Pace { waiting: [], flying: 0, quickest: round_trip + DRAWING_MS, most: PLENTY, silent: false } }
 
-/// Notes that `frame` was sent at `now`.
-pub fn Pace.sent(mut p: Pace, frame: u32, now: u64) { if !p.silent { p.waiting.push((frame, now)) } }
+/// Notes that `frame`, which took this many `bytes`, was sent at `now`.
+pub fn Pace.sent(mut p: Pace, frame: u32, bytes: u64, now: u64) {
+    if p.silent { return }
+    p.flying += bytes
+    p.waiting.push(Sent { frame, at: now, bytes, load: p.flying })
+}
 
 /// Notes that the client has shown `frame` and all before it.
 pub fn Pace.shown(mut p: Pace, frame: u32, now: u64) {
     for i in 0..p.waiting.len() {
-        let (number, sent) = p.waiting[i]
-        if number != frame { continue }
-        p.quickest = .Some(std.num.min(p.quickest ?? now - sent, now - sent))
+        let sent = p.waiting[i]
+        if sent.frame != frame { continue }
+        let took = now - sent.at
+        p.quickest = std.num.min(p.quickest, took)
+        p.learn(sent, took - p.quickest)
+        for k in 0..i + 1 { p.flying -= p.waiting[k].bytes }
         p.waiting = [p.waiting[k] for k in i + 1..p.waiting.len()]
         return
     }
 }
 
+/// Corrects the budget by a frame that was shown `lag` later than the quickest one.
+priv fn Pace.learn(mut p: Pace, sent: Sent, lag: u64) {
+    if lag > TARGET_MS {
+        // One late frame may be bad luck, so it does not count in full.
+        let fits = std.num.max(sent.load * TARGET_MS / lag, sent.load / 4)
+        p.most = std.num.max(std.num.min(p.most, fits), LEAST_BUDGET)
+    } else if sent.bytes * 2 >= p.most {
+        // Only a frame that used the budget shows that there is room for more.
+        p.most = std.num.min(if lag * 2 < TARGET_MS { p.most * 2 } else { p.most + p.most / 4 }, PLENTY)
+    }
+}
+
+/// How many bytes the next picture may take, or `.None` if the way there never was the limit.
+pub fn Pace.budget(p: Pace) -> Option<u64> { if p.most == PLENTY { .None } else { .Some(p.most) } }
+
 /// Notes that the client will not report frames any more.
 pub fn Pace.stop(mut p: Pace) {
     p.silent = true
     p.waiting.clear()
+    p.flying = 0
+    p.most = PLENTY
 }
 
 /// Whether the client keeps up, so that it makes sense to send another frame.
 pub fn Pace.is_open(p: Pace, now: u64) -> bool {
     if p.waiting.len() == 0 { return true }
-    // Until the first report nothing is known, so let a few frames go.
-    let .Some(quickest) = p.quickest else { return p.waiting.len() < 3 }
-    now - p.waiting[0].1 <= quickest + MAX_LAG_MS
+    if now - p.waiting[0].at > p.quickest + MAX_LAG_MS { return false }
+    // What is on its way should fill the way, and not a queue along it.
+    p.most == PLENTY || p.flying * TARGET_MS <= p.most * p.quickest
 }

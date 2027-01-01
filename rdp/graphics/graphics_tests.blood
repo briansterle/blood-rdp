@@ -47,18 +47,54 @@ test "long messages are split into segments" {
 }
 
 test "a client that falls behind is given time" {
-    let p = Pace.new()
-    p.sent(1, 0)
-    assert p.is_open(1000)
+    let p = Pace.new(200)
+    p.sent(1, 1000, 0)
+    assert p.is_open(200)
     p.shown(1, 100)
-    p.sent(2, 100)
-    p.sent(3, 116)
+    p.sent(2, 1000, 100)
+    p.sent(3, 1000, 116)
     assert p.is_open(240) // 100 ms is what the way there and back takes
     assert !p.is_open(241)
     p.shown(2, 250)
     assert p.is_open(250)
     p.stop()
     assert p.is_open(100_000)
+}
+
+/// Sends pictures of `size` bytes, or less if the budget says so, over a link that takes `rate` bytes
+/// per millisecond, and returns what the last one took.
+priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
+    let p = Pace.new(way)
+    let (now, last) = (0u64, 0u64)
+    for frame in 0u32..60 {
+        last = std.num.min(size, p.budget() ?? size)
+        p.sent(frame, last, now)
+        now += way + last / rate
+        p.shown(frame, now)
+    }
+    last
+}
+
+test "a picture costs what the link can take in a moment" {
+    let slow = settle_on(400, 40, 300_000)
+    assert slow >= 8 * 1024 && slow < 400 * 50
+    let middle = settle_on(6000, 20, 300_000)
+    assert middle > 6000 * 15 && middle < 6000 * 50
+    assert settle_on(100_000, 1, 300_000) == 300_000
+}
+
+test "a link that recovers gets its budget back" {
+    let p = Pace.new(40)
+    for frame in 0u32..8 {
+        p.sent(frame, p.budget() ?? 100_000, frame.to_u64() * 1000)
+        p.shown(frame, frame.to_u64() * 1000 + 600)
+    }
+    assert (p.budget() ?? 1_000_000) < 20_000
+    for frame in 8u32..30 {
+        p.sent(frame, p.budget() ?? 100_000, frame.to_u64() * 1000)
+        p.shown(frame, frame.to_u64() * 1000 + 42)
+    }
+    assert p.budget() == .None
 }
 
 const CORNER: rdp.codec.Rect = rdp.codec.Rect { x: 64, y: 0, width: 64, height: 64 }
@@ -68,7 +104,7 @@ priv fn video_share(size: u64, gap: u64) -> (u64, u64) {
     let m = Motion.new(200, 100)
     let (video, now) = (0u64, 0u64)
     while now < 2000 {
-        if m.is_moving(CORNER, now) { video += 1 } else { m.sharp(CORNER, size, now) }
+        if m.is_moving(CORNER, now, false) { video += 1 } else { m.sharp(CORNER, size, now) }
         now += gap
     }
     (video, 2000 / gap)
@@ -84,14 +120,14 @@ test "text that is typed or scrolled slowly stays lossless, and film does not" {
 
 test "a tile is sent without loss once it has come to rest" {
     let m = Motion.new(200, 100)
-    for i in 0..5u64 { if !m.is_moving(CORNER, i * 16) { m.sharp(CORNER, 9000, i * 16) } }
+    for i in 0..5u64 { if !m.is_moving(CORNER, i * 16, false) { m.sharp(CORNER, 9000, i * 16) } }
     let tiles: Vec<rdp.codec.Rect> = []
-    m.settled(200, mut tiles)
+    m.settled(200, 10, mut tiles)
     assert tiles.len() == 0
     assert m.next_settled() == .Some(64 + 150)
-    m.settled(214, mut tiles)
+    m.settled(214, 10, mut tiles)
     assert tiles == [CORNER]
-    assert !m.is_moving(CORNER, 214)
+    assert !m.is_moving(CORNER, 214, true)
     m.sharp(CORNER, 9000, 214)
     assert m.next_settled() == .None
 }

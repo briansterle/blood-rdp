@@ -9,8 +9,16 @@ const EVERYTHING: u64 = 1 << 32
 /// How long to wait for a client to decide about the graphics pipeline before drawing without it.
 const PATIENCE_MS: u64 = 1000
 
-/// How coarse video is, from 0 to 51. What stops moving is sent again without loss.
+/// How coarse video is, from 0 to 51: as fine as makes sense, and as coarse as is bearable on a slow
+/// link. What stops moving is sent again without loss.
 const QUANTIZER: u8 = 26
+const COARSEST: u8 = 44
+
+/// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.
+const COARSE: u8 = 38
+
+/// How much of the budget there must be for each tile that is sharpened.
+const SHARPENING: u64 = 16 * 1024
 const VIDEO_THREADS: u32 = 4
 
 /// Fewest changed tiles among which to search for content that only moved.
@@ -33,8 +41,8 @@ pub linear struct Peer {
     priv left: u64
     /// Around those tiles.
     priv span: rdp.codec.Rect
-    /// The picture has yet to be searched for content that only moved.
-    priv unsearched: bool
+    /// Nothing of the picture has been drawn yet.
+    priv fresh: bool
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
     priv clock: std.time.Timer
@@ -43,6 +51,9 @@ pub linear struct Peer {
     priv planes: rdp.h264.Planes
     /// Opened when something moves for the first time.
     priv video: Option<rdp.h264.Encoder>
+    priv quantizer: u8
+    /// What 1024 pixels have been taking without loss.
+    priv density: u64
     /// Tiles of the picture being sent that go to the video codec.
     priv moving: Vec<rdp.codec.Rect>
     priv body: Vec<u8>
@@ -85,12 +96,14 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         motion: rdp.graphics.Motion.new(width, height)
         planes: rdp.h264.Planes.new(width, height)
         video: .None
+        quantizer: QUANTIZER
+        density: 1024
         moving: []
         reach: EVERYTHING
         taken: 0
         left: 0
         span: rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
-        unsearched: false
+        fresh: false
         planar: rdp.codec.Planar.new()
         coded: []
         body: []
@@ -208,7 +221,12 @@ pub fn Peer.rest(mut p: Peer) -> Option<u64> needs { std.sys.Clock } {
     let now = p.clock.elapsed_ms()
     if p.pipeline.is_undecided() && now < PATIENCE_MS { return .Some(PATIENCE_MS - now) }
     let still: Vec<rdp.codec.Rect> = []
-    p.motion.settled(now, mut still)
+    // Sharpening comes in small steps on a slow link, as it must not hold up what is new.
+    let steps = match p.pipeline.pace.budget() {
+        .Some(budget) => std.num.max(budget / SHARPENING, 1),
+        .None => EVERYTHING,
+    }
+    p.motion.settled(now, steps, mut still)
     for tile in still { p.tracker.forget(tile) }
     let .Some(next) = p.motion.next_settled() else { return .None }
     .Some(next - std.num.min(next, now))
@@ -223,7 +241,7 @@ pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
     p.tracker.wanted(p.taken, mut areas)
     p.span = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
     for area in areas { p.span = p.span.union(area) }
-    p.unsearched = p.taken >= MIN_SEARCHED
+    p.fresh = true
 }
 
 /// Sends what changed in `image`, until all of it is sent or the network has enough for now.
@@ -235,32 +253,31 @@ pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net
 priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
     let now = p.clock.elapsed_ms()
-    if p.unsearched && !p.pipeline.is_in_frame() {
-        for moved in find_moves(mut p.tracker, p.motion, image, p.span) { p.pipeline.copy_over(moved) }
+    if p.fresh {
+        p.fresh = false
+        if p.pipeline.is_in_frame() {
+            // The network was too slow for all of the last picture. Show what it got.
+            p.draw_moving(image)
+            p.pipeline.show(now, mut p.link.tx)
+        }
+        if p.taken >= MIN_SEARCHED {
+            for moved in find_moves(mut p.tracker, p.motion, image, p.span) { p.pipeline.copy_over(moved) }
+        }
     }
-    p.unsearched = false
+    if p.pipeline.h264 && p.pipeline.pace.budget() is .Some(budget) {
+        // On a slow link the picture goes out in one piece, without loss only if all of it can.
+        let changes: Vec<rdp.codec.Rect> = []
+        let pixels: u64 = 0
+        while p.tracker.next(image, mut p.left) is .Some(changed) {
+            changes.push(changed)
+            pixels += changed.width * changed.height
+        }
+        let scarce = pixels * p.density / 1024 > budget
+        for changed in changes { p.draw_change(image, changed, scarce, now) }
+        p.left = 0
+    }
     while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(changed) {
-        let tile = p.tracker.tile_of(changed)
-        // A tile that is rough in part is rough as a whole.
-        let area = if p.motion.is_rough(tile) { tile } else { changed }
-        let color = image.plain(area)
-        if color is .None && p.pipeline.h264 && p.motion.is_moving(tile, now) {
-            p.planes.draw(image, tile)
-            // It may be there from before the network was full. Clients refuse areas that overlap.
-            if !p.moving.contains(tile) { p.moving.push(tile) }
-            continue
-        }
-        // Video meant for this tile would be drawn last, over what is newer.
-        if p.moving.contains(tile) { p.moving = [other for other in p.moving if other != tile] }
-        if color is .Some(one) {
-            p.motion.sharp(tile, PLAIN_SIZE, now)
-            p.pipeline.fill(area, one)
-            continue
-        }
-        p.coded.clear()
-        p.planar.encode(image, area, .TopDown, mut p.coded)
-        p.motion.sharp(tile, p.coded.len(), now)
-        p.pipeline.draw(.Planar, area, p.coded, mut p.link.tx)
+        p.draw_change(image, changed, false, now)
         if p.link.tx.len() >= PIECE {
             sent += p.link.tx.len()
             p.link.flush()?
@@ -276,6 +293,32 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
     sent
 }
 
+/// Puts one change into the frame, or its tile among those for the video codec.
+priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec.Rect, scarce: bool, now: u64) {
+    let tile = p.tracker.tile_of(changed)
+    // A tile that is rough in part is rough as a whole.
+    let area = if p.motion.is_rough(tile) { tile } else { changed }
+    let color = image.plain(area)
+    if color is .None && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
+        p.planes.draw(image, tile)
+        // It may be there from before the network was full. Clients refuse areas that overlap.
+        if !p.moving.contains(tile) { p.moving.push(tile) }
+        return
+    }
+    // Video meant for this tile would be drawn last, over what is newer.
+    if p.moving.contains(tile) { p.moving = [other for other in p.moving if other != tile] }
+    if color is .Some(one) {
+        p.motion.sharp(tile, PLAIN_SIZE, now)
+        p.pipeline.fill(area, one)
+        return
+    }
+    p.coded.clear()
+    p.planar.encode(image, area, .TopDown, mut p.coded)
+    p.motion.sharp(tile, p.coded.len(), now)
+    p.density = (p.density * 15 + p.coded.len() * 1024 / (area.width * area.height)) / 16
+    p.pipeline.draw(.Planar, area, p.coded, mut p.link.tx)
+}
+
 priv fn find_moves(mut tracker: rdp.codec.Tracker, motion: rdp.graphics.Motion, image: rdp.codec.Image, span: rdp.codec.Rect) -> Vec<rdp.codec.Move> {
     tracker.scroll(image, span) { area => motion.is_rough(area) }
 }
@@ -285,10 +328,15 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { rdp.h264.S
     if p.moving.len() == 0 { return }
     let tiles = std.mem.take(mut p.moving)
     p.coded.clear()
-    rdp.graphics.push_h264_areas(mut p.coded, tiles, QUANTIZER)
+    let budget = p.pipeline.pace.budget()
+    if p.video is .None && budget is .Some(_) { p.quantizer = COARSE }
+    rdp.graphics.push_h264_areas(mut p.coded, tiles, p.quantizer)
     let whole = rdp.codec.Rect { x: 0, y: 0, width: image.width, height: image.height }
     match p.encode_planes() {
-        true => p.pipeline.draw(.H264, whole, p.coded, mut p.link.tx),
+        true => {
+            p.pipeline.draw(.H264, whole, p.coded, mut p.link.tx)
+            p.quantizer = next_quantizer(p.quantizer, p.coded.len(), budget)
+        }
         false => {
             // Without an encoder everything goes lossless, starting with what was meant for it.
             p.pipeline.h264 = false
@@ -297,12 +345,23 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { rdp.h264.S
     }
 }
 
+/// How coarse the next picture should be after one of `size` bytes.
+priv fn next_quantizer(last: u8, size: u64, budget: Option<u64>) -> u8 {
+    let .Some(most) = budget else { return QUANTIZER }
+    if size > most { std.num.min(if size > most * 3 { last + 6 } else { last + 3 }, COARSEST) }
+    else if size * 3 < most { std.num.max(last - 1, QUANTIZER) }
+    else { last }
+}
+
 priv fn Peer.encode_planes(mut p: Peer) -> bool needs { rdp.h264.Sys } {
     let encoder = match std.mem.take(mut p.video) {
         .Some(open) => open,
-        .None => rdp.h264.Encoder.open(p.planes, QUANTIZER, VIDEO_THREADS) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
+        .None => rdp.h264.Encoder.open(p.planes, p.quantizer, VIDEO_THREADS) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
     }
-    let coded = try encoder.encode(p.planes, mut p.coded)
+    let coded = try {
+        encoder.set_quantizer(p.quantizer)?
+        encoder.encode(p.planes, mut p.coded)?
+    }
     if std.mem.replace(mut p.video, .Some(encoder)) is .Some(stale) { stale.close() }
     coded is .Ok(_)
 }

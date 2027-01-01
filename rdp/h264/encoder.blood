@@ -8,6 +8,7 @@ pub shareable extern service Sys {
     priv fn open(width: u32, height: u32, quantizer: u32, threads: u32) -> Option<Handle> = "rh_open"
     priv fn close(e: Handle) = "rh_close"
     priv fn encode(e: Handle, planes: [u8]) -> i64 = "rh_encode"
+    priv fn set_quantizer(e: Handle, quantizer: u32) -> i32 = "rh_set_quantizer"
     priv fn take(e: Handle, mut out: [u8]) -> i32 = "rh_take"
     priv fn open_decoders() -> Option<Handle> = "rh_decoders_open"
     priv fn close_decoders(d: Handle) = "rh_decoders_close"
@@ -34,6 +35,13 @@ pub fn Encoder.open(planes: Planes, quantizer: u8, threads: u32) -> Encoder need
 pub fn Encoder.close(move e: Encoder) needs { Sys } {
     let Encoder { handle, .. } = move e
     Sys.close(handle)
+}
+
+/// Changes the quality from the next picture on.
+pub fn Encoder.set_quantizer(mut e: Encoder, quantizer: u8) needs { Sys } fails { Error } requires quantizer < 52 {
+    if quantizer == e.quantizer { return }
+    if Sys.set_quantizer(e.handle, quantizer.to_u32()) != 0 { fail .Failed }
+    e.quantizer = quantizer
 }
 
 /// Appends the next picture to `out`. Parts that did not change cost almost nothing.
