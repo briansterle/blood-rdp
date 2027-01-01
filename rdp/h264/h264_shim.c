@@ -50,7 +50,8 @@ static int start(rh_encoder *e, int quantizer, int threads) {
     (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_TRACE_LEVEL, &quiet);
     SEncParamExt p;
     if ((*e->encoder)->GetDefaultParams(e->encoder, &p) != 0) return -1;
-    p.iUsageType = SCREEN_CONTENT_REAL_TIME;
+    /* The mode for screens takes nine times as long, however little changed. */
+    p.iUsageType = CAMERA_VIDEO_REAL_TIME;
     p.iPicWidth = e->width;
     p.iPicHeight = e->height;
     p.fMaxFrameRate = 60;
@@ -60,6 +61,8 @@ static int start(rh_encoder *e, int quantizer, int threads) {
     p.iComplexityMode = LOW_COMPLEXITY;
     p.uiIntraPeriod = 0; /* the link loses nothing, so one key frame is enough */
     p.bEnableSceneChangeDetect = false;
+    p.bEnableBackgroundDetection = false;
+    p.bEnableAdaptiveQuant = false;
     p.iSpatialLayerNum = 1;
     p.iMultipleThreadIdc = (unsigned short)threads;
     SSpatialLayerConfig *layer = &p.sSpatialLayers[0];
