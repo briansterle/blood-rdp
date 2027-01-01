@@ -1,0 +1,146 @@
+.TH BLOOD-RDP-SERVER 1 "2027-01-01" "blood-rdp" "User Commands"
+.SH NAME
+blood-rdp-server \- Remote Desktop Protocol (RDP) server for X11
+.SH SYNOPSIS
+.B blood-rdp-server
+.RI [ OPTION ].\|.\|.
+.SH DESCRIPTION
+.B blood-rdp-server
+shares an X11 display over RDP with up to 32 simultaneous clients, who all see
+and control the same screen.
+It listens on
+.B 127.0.0.1:3389
+by default.
+.PP
+With
+.BR \-\-user ,
+only that user may connect, using Network Level Authentication (NLA).
+Without it, no login is required and anyone who can reach the port can see and
+control the screen.
+.PP
+With
+.BR \-\-start ,
+the server creates a private Xvfb desktop that runs
+.IR COMMAND ,
+sized to the window of the client that last requested a size.
+The desktop starts on the first login, adopts the keyboard layout of the last
+client if
+.BR setxkbmap (1)
+is installed, and ends when
+.I COMMAND
+or the server exits.
+.PP
+On the first start, the server generates a self-signed TLS certificate and key
+and saves them to
+.IR ~/.config/blood-rdp/server.pem .
+Remove that file to generate a new certificate.
+.SH OPTIONS
+.TP
+.BI \-\-bind " ADDRESS"
+IP address to listen on (default: 127.0.0.1).
+.TP
+.BI \-\-port " PORT"
+Port to listen on (default: 3389).
+.TP
+.BR \-u ", " \-\-user " " \fIUSER\fR
+User allowed to connect, with the password from
+.B BLOOD_RDP_PASSWORD
+or a terminal prompt.
+Without this option, anyone may connect.
+.TP
+.BI \-\-display " DISPLAY"
+X11 display to share (default: the value of
+.BR DISPLAY ).
+With
+.BR \-\-start ,
+this must be a display number such as
+.BR :7 .
+.TP
+.BI \-\-start " COMMAND"
+Share a dedicated desktop running
+.IR COMMAND ,
+such as
+.B startxfce4
+or
+.BR openbox-session .
+Requires
+.BR Xvfb (1).
+Cannot be combined with
+.BR \-\-demo .
+.TP
+.B \-\-demo
+Show a moving test picture instead of an X11 screen.
+.TP
+.B \-\-once
+Stop after the first client leaves.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.SH ENVIRONMENT
+.TP
+.B BLOOD_RDP_PASSWORD
+Password required for
+.BR \-\-user .
+If unset on a terminal,
+.B blood-rdp-server
+prompts for it.
+.TP
+.B DISPLAY
+Default X11 display when neither
+.B \-\-display
+nor
+.B \-\-start
+is given.
+.TP
+.B XDG_CONFIG_HOME
+Base directory for configuration files (default:
+.IR ~/.config ).
+.TP
+.B HOME
+Home directory, used when
+.B XDG_CONFIG_HOME
+is unset.
+.SH FILES
+.TP
+.I ~/.config/blood-rdp/server.pem
+Server TLS certificate and private key (mode 0600), generated on first start.
+.TP
+.I ~/.config/blood-rdp/server.conf
+Environment file read by the
+.B blood-rdp-server.service
+systemd user unit.
+Typically sets
+.B BLOOD_RDP_PASSWORD
+and
+.BR OPTIONS .
+Make it readable only by its owner.
+.TP
+.IR ~/tsclient ", " ~/tsclient-2 ", .\|.\|."
+Mount points for folders shared by connected clients.
+Requires
+.BR fusermount3 (1)
+from
+.BR fuse3 .
+.SH SYSTEMD
+To run the server whenever you are logged in, create
+.I ~/.config/blood-rdp/server.conf
+and run:
+.PP
+.RS
+.EX
+systemctl \-\-user enable \-\-now blood-rdp-server
+.EE
+.RE
+.SH NOTES
+Sound capture uses PulseAudio or PipeWire via
+.IR libpulse .
+Client microphone forwarding requires PipeWire on the server.
+OpenH264
+.RI ( libopenh264 )
+is loaded dynamically when needed; without it, frames are sent losslessly.
+.SH EXIT STATUS
+.B blood-rdp-server
+exits 0 on success, 1 on error, and 2 on invalid command-line usage.
+.SH SEE ALSO
+.BR blood-rdp (1),
+.BR blood-rdp-manager (1)
