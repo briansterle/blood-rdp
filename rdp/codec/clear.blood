@@ -4,6 +4,8 @@ namespace rdp.codec
 
 const GLYPHS: u64 = 4000
 const MAX_GLYPH: u64 = 1024 * 1024
+/// Total pixel budget across all cached glyphs (128 MiB).
+const MAX_GLYPH_CACHE: u64 = 32 * 1024 * 1024
 const BARS: u64 = 32_768
 const SHORT_BARS: u64 = 16_384
 const MAX_BAR: u64 = 52
@@ -11,6 +13,7 @@ const MAX_BAR: u64 = 52
 /// The caches of one connection.
 pub struct Clear {
     priv glyphs: Vec<Vec<u32>>
+    priv glyph_pixels: u64
     /// Whole columns of a band, and the parts of columns that differ from the background. Each is
     /// filled in turn, the oldest first.
     priv bars: Vec<Vec<u32>>
@@ -22,7 +25,7 @@ pub struct Clear {
 }
 
 pub fn Clear.new() -> Clear {
-    Clear { glyphs: [], bars: [], next_bar: 0, short_bars: [], next_short: 0, part: Image.new(0, 0), planes: [] }
+    Clear { glyphs: [], glyph_pixels: 0, bars: [], next_bar: 0, short_bars: [], next_short: 0, part: Image.new(0, 0), planes: [] }
 }
 
 /// Stores `value` at `slot`, and makes the cache long enough first.
@@ -67,7 +70,13 @@ pub fn Clear.decode(mut c: Clear, data: [u8], mut image: Image) fails { Error } 
     c.draw_bands(data[at..at + bands], mut image)?
     at = s.skip(parts)?
     c.draw_parts(data[at..at + parts], mut image)?
-    if glyph is .Some(slot) { store(mut c.glyphs, slot, image.pixels.clone()) }
+    if glyph is .Some(slot) {
+        let old = if slot < c.glyphs.len() { c.glyphs[slot].len() } else { 0 }
+        let next = c.glyph_pixels - old + area
+        if next > MAX_GLYPH_CACHE { fail .Malformed }
+        c.glyph_pixels = next
+        store(mut c.glyphs, slot, image.pixels.clone())
+    }
 }
 
 /// Runs of one color, over the whole image.
