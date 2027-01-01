@@ -191,6 +191,10 @@ priv fn next_packet(mut passage: Passage) -> Option<rdp.gateway.Packet> fails { 
     passage.receiver.next(mut passage.data) catch { _ => fail Error.Gateway(.Garbled) }
 }
 
+/// Most gateway service messages kept before draining, and bytes per message.
+const MAX_NOTICES: u64 = 16
+const MAX_NOTICE_LEN: u64 = 4096
+
 /// Does what the gateway wants. Returns whether `packet` was an order.
 fn Wire.obey(mut wire: Wire, packet: rdp.gateway.Packet) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     let order = rdp.gateway.Order.of(packet) catch { _ => fail Error.Gateway(.Garbled) }
@@ -201,11 +205,27 @@ fn Wire.obey(mut wire: Wire, packet: rdp.gateway.Packet) -> bool needs { std.sys
             wire.send_packet(answer)?
             wire.passage.data = data
         }
-        .Some(.Tell(text)) => wire.passage.notices.push(text),
+        .Some(.Tell(text)) => {
+            if wire.passage.notices.len() < MAX_NOTICES {
+                wire.passage.notices.push(clip_notice(text))
+            }
+        }
         .Some(.Close) => fail Error.Closed,
         .None => return false,
     }
     true
+}
+
+priv fn clip_notice(text: str) -> str {
+    if text.len() <= MAX_NOTICE_LEN { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        if out.len() + one.len() > MAX_NOTICE_LEN { break }
+        out.push_char(c)
+    }
+    out
 }
 
 /// Reads until `rx` starts with a whole TPKT, before TLS protects it, and returns its length.

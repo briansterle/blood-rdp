@@ -176,13 +176,13 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rd
     let client = match move arrival {
         .Ok(client) => client,
         .Err(further) => {
-            std.sys.Stdio.eprintln("$server sends us on to ${further.hosts.get(0) ?? "another session"}")
+            std.sys.Stdio.eprintln("$server sends us on to ${safe_text(further.hosts.get(0) ?? "another session")}")
             return .Err(further)
         }
     }
     errdefer client.close()
     std.sys.Stdio.eprintln("connected in ${started.elapsed_ms()} ms, ${client.session.desktop.width}x${client.session.desktop.height}")
-    for notice in client.take_notices() { std.sys.Stdio.eprintln("the gateway says: $notice") }
+    for notice in client.take_notices() { std.sys.Stdio.eprintln("the gateway says: ${safe_text(notice)}") }
     if gateway is .Some(between) && client.gateway_fingerprint()? is .Some(fingerprint) {
         let place = "${between.host}:${between.port}"
         remember(folder, place, pinned(pins, place), std.enc.hex_str(fingerprint))?
@@ -192,6 +192,15 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rd
         keep_license(folder, license) catch { _ => std.sys.Stdio.eprintln("cannot write $folder/licenses: the server will give this computer another license next time") }
     }
     .Ok(client)
+}
+
+/// Keeps printable characters only so peer text cannot drive the terminal.
+priv fn safe_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= ' ' && c != 0x7F && !(c >= 0x80 && c <= 0x9F) { out.push_char(c) } else if c == '\n' || c == '\t' { out.push(" ") }
+    }
+    out
 }
 
 /// Keeps the certificate of a server that was `known` by another one, or not at all.
