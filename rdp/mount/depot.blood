@@ -18,6 +18,9 @@ const MAX_BYTES_AHEAD: u64 = 4 * 1024 * 1024
 /// Most chunks to hold or wait for. What a program waits for comes on top of that.
 const MAX_CHUNKS: u64 = 96
 
+/// Most partial replies accepted for one chunk before failing it.
+const MAX_CHUNK_RETRIES: u64 = 64
+
 /// Reads that go on at a time may come in another order than they were made.
 const DISORDER: u64 = 2 * 1024 * 1024
 
@@ -28,6 +31,7 @@ struct Chunk {
     offset: u64
     length: u64
     bytes: Vec<u8>
+    retries: u64
     failed: bool
 }
 
@@ -232,7 +236,7 @@ priv fn Depot.fetch(mut d: Depot, node: u64, number: u64) {
     let length = std.num.min(CHUNK, (d.trees[tree].nodes[at].size ?? 0) - offset)
     let stream = d.fresh_stream()
     d.wishes.push(rdp.FileWish { stream, list: list_of(node), file: d.trees[tree].nodes[at].file, part: .Bytes { offset, length: length.to_u32() } })
-    d.chunks.push(Chunk { stream, node, offset, length, bytes: [], failed: false })
+    d.chunks.push(Chunk { stream, node, offset, length, bytes: [], retries: 0, failed: false })
 }
 
 /// Takes what the peer answered to a wish.
@@ -242,12 +246,17 @@ pub fn Depot.take(mut d: Depot, stream: u32, move bytes: Option<Vec<u8>>) {
         // A peer may send less than asked, and then has more to say, unless it sends nothing at all.
         let missing = d.chunks[i].length - d.chunks[i].bytes.len()
         if missing > 0 && !d.chunks[i].failed {
-            let fresh = d.fresh_stream()
-            d.chunks[i].stream = fresh
-            let chunk = d.chunks[i]
-            if d.locate(chunk.node) is .Some((tree, at)) {
-                let part: rdp.FilePart = .Bytes { offset: chunk.offset + chunk.bytes.len(), length: missing.to_u32() }
-                d.wishes.push(rdp.FileWish { stream: fresh, list: list_of(chunk.node), file: d.trees[tree].nodes[at].file, part })
+            if d.chunks[i].retries >= MAX_CHUNK_RETRIES {
+                d.chunks[i].failed = true
+            } else {
+                d.chunks[i].retries += 1
+                let fresh = d.fresh_stream()
+                d.chunks[i].stream = fresh
+                let chunk = d.chunks[i]
+                if d.locate(chunk.node) is .Some((tree, at)) {
+                    let part: rdp.FilePart = .Bytes { offset: chunk.offset + chunk.bytes.len(), length: missing.to_u32() }
+                    d.wishes.push(rdp.FileWish { stream: fresh, list: list_of(chunk.node), file: d.trees[tree].nodes[at].file, part })
+                }
             }
         }
         d.settle()

@@ -246,6 +246,23 @@ test "a folder's list goes on where it was left" {
     assert names[101] == "file number 99"
 }
 
+test "a chunk fails instead of looping forever on 1-byte replies" {
+    let d = Depot.new()
+    assert d.add(3, [file("big.bin", 256 * KILO)]) == ["3/big.bin"]
+    let (node, _) = walk(mut d, "3/big.bin")?
+    let handle = open_node(mut d, node)
+    d.ask(question(9, 15, node, read_body(handle, 0, 128 * KILO)))
+    let replies: u64 = 0
+    while replies < 200 {
+        let wishes = d.take_wishes()
+        if wishes.is_empty() { break }
+        replies += 1
+        d.take(wishes[0].stream, .Some([1]))
+    }
+    assert replies <= MAX_CHUNK_RETRIES + 1
+    assert answer(mut d) is .Err(_)
+}
+
 test "no question and no answer makes the depot trap" (seed: u64, mut tape: std.Tape) {
     let d = Depot.new()
     for round in 0..60u64 {
