@@ -70,6 +70,7 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
     let from_file = is_file(cli.host)
     let (host, port) = parse_place(if from_file { file.address } else { cli.host }, file.port ?? RDP_PORT)?
     let (user, domain) = if cli.user.is_empty() { parse_user(file.user, file.domain) } else { parse_user(cli.user, "") }
+    if has_controls(user) { fail Stop { message: "the user name has characters that no name has" } }
     let size = match cli.size {
         .Some(text) => parse_size(text)?,
         .None => file.size ?? rdp.Desktop { width: 1280, height: 720 },
@@ -113,6 +114,14 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
     }
 }
 
+/// Who gets the password of the server, for the question about it. A file from a stranger can name any gateway,
+/// and one without a login of its own or a `token` hears the same password.
+pub fn Plan.listeners(plan: Plan, token: Option<str>) -> str {
+    let .Some(Between { host, user, token: own, .. }) = plan.gateway.clone() else { return plan.host.clone() }
+    if user is .Some(_) || !(token ?? own).is_empty() { return plan.host.clone() }
+    "${plan.host} and the gateway $host"
+}
+
 /// Whether the user named a file and not a server.
 pub fn is_file(host: str) -> bool { host.lower().ends_with(".rdp") }
 
@@ -124,8 +133,19 @@ pub fn parse_place(text: str, usual: u16) -> (str, u16) fails { Stop } {
     }
     let number = if port.is_empty() { usual.to_u64() } else { std.num.parse_u64(port) ?? 0 }
     let name = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+    // Files come from strangers, and a terminal obeys such characters when it shows the name.
+    if has_controls(name) || name.contains(" ") { fail Stop { message: "the name of the server or the gateway has characters that no name has" } }
     if name.is_empty() || number == 0 || number > 65535 { fail Stop { message: "\"$text\" is no HOST or HOST:PORT" } }
     (name, number.to_u16())
+}
+
+/// Whether `text` holds characters that move the cursor instead of being shown.
+priv fn has_controls(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if bytes[i] < ' ' || bytes[i] == 0x7F || (bytes[i] == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] < 0xA0) { return true }
+    }
+    false
 }
 
 /// The name and the domain in `DOMAIN\NAME`, or the name and `domain`.

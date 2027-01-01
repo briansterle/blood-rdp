@@ -38,6 +38,26 @@ test "a file fills in what the command line leaves open" {
     assert p.full_screen && !p.sound && p.microphone && p.clipboard
 }
 
+test "the question for the password names the gateway that hears it too" {
+    assert plan(["desk"])?.listeners(.None) == "desk"
+    let p = plan(["desk", "--gateway", "gate"])?
+    assert p.listeners(.None) == "desk and the gateway gate"
+    assert p.listeners(.Some("")) == "desk and the gateway gate"
+    assert p.listeners(.Some("T")) == "desk"
+    assert plan(["desk", "--gateway", "gate", "--gateway-user", "eve"])?.listeners(.None) == "desk"
+    // The file brings a token.
+    assert plan(["work.rdp"])?.listeners(.None) == "desk"
+    assert plan(["work.rdp"])?.listeners(.Some("")) == "desk and the gateway gate"
+}
+
+test "no name can write over the question for the password" {
+    for name in ["desk\r", "desk\x1b[2K", "a b", "a\u{9b}2K", "\x7f"] { assert (try parse_place(name, 443)) is .Err(_) }
+    let cli: Cli = cli.parse_versioned<Cli>("blood-rdp", "", ["work.rdp"].to_vec()) catch { _ => fail Stop { message: "usage" } }
+    assert (try Plan.of(cli, rdp.profile.Profile.parse(b"full address:s:desk\nusername:s:ann\x1b[2K"))) is .Err(_)
+    assert Plan.of(cli, rdp.profile.Profile.parse(b"full address:s:desk\nusername:s:Ann Lee"))?.user == "Ann Lee"
+    for name in ["desk", "büro.local", "[fe80::1]:3390"] { assert (try parse_place(name, 443)) is .Ok(_) }
+}
+
 test "the command line wins over the file" {
     let p = plan(["work.rdp", "-u", "bob", "--port", "1", "--size", "800x600", "--gateway", "other:8443", "--gateway-user", "G\\eve", "--no-clipboard"])?
     assert (p.user, p.domain) == ("bob", "")

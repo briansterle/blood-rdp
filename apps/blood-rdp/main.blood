@@ -59,7 +59,7 @@ const MAX_PASSWORD: u64 = 512
 
 priv fn surroundings(args: Plan, keyboard: u32) -> Surroundings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Stop } {
     let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
-    let password = find_password("BLOOD_RDP_PASSWORD", args.user, args.host)?
+    let password = find_password("BLOOD_RDP_PASSWORD", args.user, args.listeners(std.sys.Env.var("BLOOD_RDP_GATEWAY_TOKEN")))?
     let gateway = find_gateway(args, rdp.nla.Login { user: args.user.clone(), domain: args.domain.clone(), password: password.clone() })?
     Surroundings { password, gateway, folder, computer: computer_name(), keyboard, zone: time_zone() }
 }
