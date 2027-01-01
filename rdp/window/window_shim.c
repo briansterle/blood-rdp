@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
@@ -81,7 +85,6 @@ typedef struct rw_window {
     int framed_w, framed_h;  /* of the window outside of full screen */
     char title[MAX_TITLE];
     uint32_t socket_event, raise_event, watched_event, mic_event;
-    uint64_t cmd_w;          /* when Cmd+W was last pressed on a Mac */
     SDL_Cursor *cursor;
 #if !defined(_WIN32)
     SDL_Thread *watcher;
@@ -422,18 +425,40 @@ static void leave_bus_alone(void) {
 #endif
 }
 
+#if defined(__APPLE__)
+/* Takes Cmd+W from SDL's menu, as it is for the server. */
+static void free_cmd_w(void) {
+    id (*get)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id (*item_at)(id, SEL, long) = (id (*)(id, SEL, long))objc_msgSend;
+    long (*count)(id, SEL) = (long (*)(id, SEL))objc_msgSend;
+    void (*set)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+    id bar = get(get((id)objc_getClass("NSApplication"), sel_getUid("sharedApplication")), sel_getUid("mainMenu"));
+    for (long i = bar ? count(bar, sel_getUid("numberOfItems")) : 0; i-- > 0;) {
+        id menu = get(item_at(bar, sel_getUid("itemAtIndex:"), i), sel_getUid("submenu"));
+        for (long j = menu ? count(menu, sel_getUid("numberOfItems")) : 0; j-- > 0;) {
+            id item = item_at(menu, sel_getUid("itemAtIndex:"), j);
+            const char *key = ((const char *(*)(id, SEL))objc_msgSend)(get(item, sel_getUid("keyEquivalent")), sel_getUid("UTF8String"));
+            if (key && !strcmp(key, "w")) set(item, sel_getUid("setKeyEquivalent:"), get((id)objc_getClass("NSString"), sel_getUid("string")));
+        }
+    }
+}
+#endif
+
 static bool start_video(void) {
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"); /* in full screen it is for the server */
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0"); /* the other monitors stay in use */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0"); /* rw_next decides about that */
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1"); /* a flick on the trackpad rolls on, as everywhere on a Mac */
     SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");  /* a key held down repeats */
 #endif
     leave_bus_alone();
-    return SDL_Init(SDL_INIT_VIDEO);
+    if (!SDL_Init(SDL_INIT_VIDEO)) return false;
+#if defined(__APPLE__)
+    free_cmd_w();
+#endif
+    return true;
 }
 
 static int32_t orientation_of(SDL_DisplayOrientation orient) {
@@ -789,19 +814,12 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         return 1;
     }
     switch (e.type) {
-    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-        /* SDL's menu on a Mac closes the window with Cmd+W, which is meant for the remote program. */
-        if (w->cmd_w && e.window.timestamp - w->cmd_w < SDL_NS_PER_SECOND / 2) break;
-        out->kind = EV_QUIT;
-        break;
     case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
         out->kind = EV_QUIT;
         break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
-#if defined(__APPLE__)
-        if (e.key.down && e.key.scancode == SDL_SCANCODE_W && (e.key.mod & SDL_KMOD_GUI)) w->cmd_w = e.key.timestamp;
-#endif
         out->kind = EV_KEY;
         out->code = (int32_t)e.key.scancode;
         out->down = e.key.down;
