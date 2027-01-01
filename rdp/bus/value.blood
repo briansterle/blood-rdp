@@ -1,0 +1,334 @@
+/// What messages carry, and its form on the wire (D-Bus specification, "Marshaling").
+namespace rdp.bus
+
+/// Deepest nesting of what we read. The specification allows 64 levels, and no interface comes near that.
+const MAX_DEPTH: u64 = 32
+
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8),
+    Bool(bool),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    /// The bits of a floating-point number.
+    F64(u64),
+    Text(str),
+    Path(str),
+    Signature(str),
+    /// Which of the message's descriptors this is.
+    File(u32),
+    /// An array of bytes, which is common and can be long.
+    Bytes(Vec<u8>),
+    /// Items of the type `of`, also when there are none.
+    List { of: str, items: Vec<Value> },
+    Struct(Vec<Value>),
+    /// One entry of a dictionary, which is a list of these.
+    Entry(Vec<Value>),
+    Variant(Vec<Value>),
+}
+
+pub fn Value.number(x: f64) -> Value { .F64(std.f64.to_bits(x)) }
+
+pub fn Value.variant(move v: Value) -> Value { .Variant([v]) }
+
+/// The options that many methods take: names with values of any type.
+pub fn Value.options(move entries: Vec<(str, Value)>) -> Value {
+    let items: Vec<Value> = []
+    for (name, value) in move entries { items.push(.Entry([.Text(name), Value.variant(value)])) }
+    .List { of: "{sv}", items }
+}
+
+pub fn Value.texts(all: [str]) -> Value { .List { of: "s", items: [Value.Text(one.clone()) for one in all] } }
+
+/// What `name` stands for in a dictionary like the one of `options`.
+pub fn Value.find(v: Value, name: str) -> Option<Value> {
+    let .List { items, .. } = v else { return .None }
+    for item in items {
+        let .Entry(pair) = item else { continue }
+        if pair.len() != 2 { continue }
+        let .Text(key) = pair[0] else { continue }
+        if key == name { return .Some(pair[1].inside()) }
+    }
+    .None
+}
+
+/// The value itself, without the variants around it.
+pub fn Value.inside(v: Value) -> Value {
+    if v is .Variant(held) && held.len() == 1 { held[0].inside() } else { v.clone() }
+}
+
+/// Any text, also a path.
+pub fn Value.text(v: Value) -> Option<str> {
+    match v {
+        .Text(text) | .Path(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.u32(v: Value) -> Option<u32> { if v is .U32(n) { .Some(n) } else { .None } }
+pub fn Value.i32(v: Value) -> Option<i32> { if v is .I32(n) { .Some(n) } else { .None } }
+pub fn Value.bool(v: Value) -> Option<bool> { if v is .Bool(b) { .Some(b) } else { .None } }
+
+/// The texts of a list, also of one that somebody wrapped in a struct of its own.
+pub fn Value.all_texts(v: Value) -> Vec<str> {
+    match v {
+        .List { items, .. } => [item.text() ?? "" for item in items],
+        .Struct(parts) if parts.len() == 1 => parts[0].all_texts(),
+        _ => [],
+    }
+}
+
+/// Appends the type of `v`.
+fn Value.sign(v: Value, mut out: str) {
+    match v {
+        .Byte(_) => out.push("y"),
+        .Bool(_) => out.push("b"),
+        .I16(_) => out.push("n"),
+        .U16(_) => out.push("q"),
+        .I32(_) => out.push("i"),
+        .U32(_) => out.push("u"),
+        .I64(_) => out.push("x"),
+        .U64(_) => out.push("t"),
+        .F64(_) => out.push("d"),
+        .Text(_) => out.push("s"),
+        .Path(_) => out.push("o"),
+        .Signature(_) => out.push("g"),
+        .File(_) => out.push("h"),
+        .Bytes(_) => out.push("ay"),
+        .List { of, .. } => {
+            out.push("a")
+            out.push(of)
+        }
+        .Struct(parts) => {
+            out.push("(")
+            for part in parts { part.sign(mut out) }
+            out.push(")")
+        }
+        .Entry(parts) => {
+            out.push("{")
+            for part in parts { part.sign(mut out) }
+            out.push("}")
+        }
+        .Variant(_) => out.push("v"),
+    }
+}
+
+fn signature_of(values: [Value]) -> str {
+    let out = ""
+    for value in values { value.sign(mut out) }
+    out
+}
+
+/// Where values of a type begin: at a multiple of this.
+priv fn alignment(kind: u8) -> u64 {
+    match kind {
+        'y' | 'g' | 'v' => 1,
+        'n' | 'q' => 2,
+        'x' | 't' | 'd' | '(' | '{' => 8,
+        _ => 4,
+    }
+}
+
+fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0) } }
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    pad(mut out, 4)
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+    out.push(0)
+}
+
+priv fn push_signature(mut out: Vec<u8>, text: str) {
+    out.push(text.len().to_u8())
+    out.push_bytes(std.bytes.of_str(text))
+    out.push(0)
+}
+
+/// Appends `v` to `out`, which begins at a multiple of 8 in the message.
+fn Value.encode(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Byte(n) => out.push(n),
+        .Bool(b) => {
+            pad(mut out, 4)
+            out.push_u32_le(if b { 1 } else { 0 })
+        }
+        .I16(n) => {
+            pad(mut out, 2)
+            out.push_u16_le(n.to_u16())
+        }
+        .U16(n) => {
+            pad(mut out, 2)
+            out.push_u16_le(n)
+        }
+        .I32(n) => {
+            pad(mut out, 4)
+            out.push_u32_le(n.cast_unsigned())
+        }
+        .U32(n) | .File(n) => {
+            pad(mut out, 4)
+            out.push_u32_le(n)
+        }
+        .I64(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(n.cast_unsigned())
+        }
+        .U64(n) | .F64(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(n)
+        }
+        .Text(text) | .Path(text) => push_text(mut out, text),
+        .Signature(text) => push_signature(mut out, text),
+        .Bytes(bytes) => {
+            pad(mut out, 4)
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        }
+        .List { of, items } => {
+            pad(mut out, 4)
+            let at = out.len()
+            out.push_u32_le(0)
+            pad(mut out, alignment(if of.is_empty() { 'y' } else { of.byte(0) }))
+            let begin = out.len()
+            for item in items { item.encode(mut out) }
+            let length = (out.len() - begin).to_u32()
+            for i in 0..4u32 { out[at + i.to_u64()] = (length >> (8 * i) & 0xFF).to_u8() }
+        }
+        .Struct(parts) | .Entry(parts) => {
+            pad(mut out, 8)
+            for part in parts { part.encode(mut out) }
+        }
+        .Variant(held) => {
+            push_signature(mut out, signature_of(held))
+            for one in held { one.encode(mut out) }
+        }
+    }
+}
+
+/// Reads values from one part of a message, whose first byte is at a multiple of 8.
+@derive(Copy)
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.align(mut r: Reader, to: u64) fails { Error } {
+    while r.at % to != 0 {
+        if r.at >= r.bytes.len() || r.bytes[r.at] != 0 { fail .Malformed }
+        r.at += 1
+    }
+}
+
+fn Reader.take(mut r: Reader, count: u64) -> [u8] fails { Error } {
+    if count > r.bytes.len() - r.at { fail .Malformed }
+    let from = r.at
+    r.at += count
+    r.bytes[from..from + count]
+}
+
+priv fn Reader.word(mut r: Reader, size: u64) -> u64 fails { Error } {
+    r.align(size)?
+    let value: u64 = 0
+    let shift: u64 = 0
+    for byte in r.take(size)? {
+        value = value | byte.to_u64() << shift
+        shift += 8
+    }
+    value
+}
+
+fn Reader.u32(mut r: Reader) -> u32 fails { Error } { r.word(4)?.to_u32() }
+
+/// Text with the zero after it.
+priv fn Reader.text(mut r: Reader, length: u64) -> str fails { Error } {
+    let bytes = r.take(length)?
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail .Malformed }
+    if r.take(1)?[0] != 0 { fail .Malformed }
+    text
+}
+
+fn Reader.signature(mut r: Reader) -> str fails { Error } {
+    let length = r.take(1)?[0].to_u64()
+    r.text(length)?
+}
+
+/// Where the type that begins at `at` ends.
+priv fn end_of_type(types: [u8], at: u64, depth: u64) -> u64 fails { Error } {
+    if at >= types.len() || depth > MAX_DEPTH { fail .Malformed }
+    match types[at] {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' | 'v' => at + 1,
+        'a' => end_of_type(types, at + 1, depth + 1)?,
+        '(' | '{' => {
+            let close: u8 = if types[at] == '(' { ')' } else { '}' }
+            let next = at + 1
+            while next < types.len() && types[next] != close { next = end_of_type(types, next, depth + 1)? }
+            if next >= types.len() || next == at + 1 { fail .Malformed }
+            next + 1
+        }
+        _ => fail .Malformed,
+    }
+}
+
+/// Reads one value for each type in `types`.
+fn Reader.values(mut r: Reader, types: [u8], depth: u64) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    while at < types.len() {
+        let end = end_of_type(types, at, depth)?
+        out.push(r.value(types[at..end], depth)?)
+        at = end
+    }
+    out
+}
+
+priv fn Reader.value(mut r: Reader, kind: [u8], depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail .Malformed }
+    match kind[0] {
+        'y' => .Byte(r.take(1)?[0]),
+        'b' => match r.u32()? {
+            0 => .Bool(false),
+            1 => .Bool(true),
+            _ => fail .Malformed,
+        },
+        'n' => .I16(r.word(2)?.to_i16()),
+        'q' => .U16(r.word(2)?.to_u16()),
+        'i' => .I32(r.u32()?.cast_signed()),
+        'u' => .U32(r.u32()?),
+        'x' => .I64(r.word(8)?.cast_signed()),
+        't' => .U64(r.word(8)?),
+        'd' => .F64(r.word(8)?),
+        's' => .Text(r.text(r.u32()?.to_u64())?),
+        'o' => .Path(r.text(r.u32()?.to_u64())?),
+        'g' => .Signature(r.signature()?),
+        'h' => .File(r.u32()?),
+        'a' => r.list(kind[1..], depth)?,
+        '(' => {
+            r.align(8)?
+            .Struct(r.values(kind[1..kind.len() - 1], depth + 1)?)
+        }
+        '{' => {
+            r.align(8)?
+            .Entry(r.values(kind[1..kind.len() - 1], depth + 1)?)
+        }
+        'v' => {
+            let held = r.signature()?
+            let types = std.bytes.of_str(held)
+            if end_of_type(types, 0, depth)? != types.len() { fail .Malformed }
+            .Variant(r.values(types, depth + 1)?)
+        }
+        _ => fail .Malformed,
+    }
+}
+
+priv fn Reader.list(mut r: Reader, of: [u8], depth: u64) -> Value fails { Error } {
+    let length = r.u32()?.to_u64()
+    r.align(alignment(of[0]))?
+    if length > r.bytes.len() - r.at { fail .Malformed }
+    let end = r.at + length
+    if of[0] == 'y' { return .Bytes(r.take(length)?.to_vec()) }
+    let items: Vec<Value> = []
+    // Every type takes at least a byte, so this ends.
+    while r.at < end { items.push(r.value(of, depth + 1)?) }
+    if r.at != end { fail .Malformed }
+    .List { of: std.text.from_utf8_lossy(of), items }
+}

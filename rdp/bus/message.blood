@@ -1,0 +1,123 @@
+namespace rdp.bus
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Return, Failure, Signal }
+
+/// What one program tells another. Fields that do not apply are empty.
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind = .Signal
+    /// Whether the sender of a call does not care for the answer.
+    pub is_one_way: bool = false
+    /// The number that an answer refers to.
+    pub serial: u32 = 0
+    pub answers: u32 = 0
+    pub path: str = ""
+    pub interface: str = ""
+    /// The method or the signal.
+    pub member: str = ""
+    pub error: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    pub body: Vec<Value> = []
+    /// How many descriptors come with it, and those that did.
+    pub file_count: u32 = 0
+    pub files: Vec<i32> = []
+}
+
+/// Largest message we take. What programs say to us is short, and contents go through pipes.
+const MAX_MESSAGE: u64 = 1024 * 1024
+/// What can be read before its length is known.
+const START: u64 = 16
+
+/// Calls `member` of an object, and wants no answer if nobody would look at it.
+pub fn Message.call(destination: str, path: str, interface: str, member: str, move body: Vec<Value>) -> Message {
+    Message { kind: .Call, destination: destination.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body }
+}
+
+pub fn Message.is_signal(m: Message, path: str, interface: str, member: str) -> bool {
+    m.kind == .Signal && m.member == member && m.interface == interface && m.path == path
+}
+
+priv fn field(code: u8, move value: Value) -> Value { .Struct([.Byte(code), Value.variant(value)]) }
+
+fn Message.encode(m: Message) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for value in m.body { value.encode(mut body) }
+    let out: Vec<u8> = ['l']
+    out.push(match m.kind {
+        .Call => 1,
+        .Return => 2,
+        .Failure => 3,
+        .Signal => 4,
+    })
+    out.push(if m.is_one_way { 1 } else { 0 })
+    out.push(1) // version
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    let fields: Vec<Value> = []
+    if !m.path.is_empty() { fields.push(field(1, .Path(m.path.clone()))) }
+    if !m.interface.is_empty() { fields.push(field(2, .Text(m.interface.clone()))) }
+    if !m.member.is_empty() { fields.push(field(3, .Text(m.member.clone()))) }
+    if !m.error.is_empty() { fields.push(field(4, .Text(m.error.clone()))) }
+    if m.answers != 0 { fields.push(field(5, .U32(m.answers))) }
+    if !m.destination.is_empty() { fields.push(field(6, .Text(m.destination.clone()))) }
+    if !m.sender.is_empty() { fields.push(field(7, .Text(m.sender.clone()))) }
+    if !m.body.is_empty() { fields.push(field(8, .Signature(signature_of(m.body)))) }
+    if m.file_count != 0 { fields.push(field(9, .U32(m.file_count))) }
+    Value.List { of: "(yv)", items: fields }.encode(mut out)
+    pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}
+
+/// The length of the message that `bytes` begin with, if that is clear already.
+fn length_of(bytes: [u8]) -> Option<u64> fails { Error } {
+    if bytes.len() < START { return .None }
+    // A program on this machine with the other byte order would be odd.
+    if bytes[0] != 'l' || bytes[3] != 1 { fail .Malformed }
+    let r = Reader { bytes: bytes[..START], at: 4 }
+    let body = r.u32()?.to_u64()
+    let _ = r.u32()?
+    let fields = r.u32()?.to_u64()
+    let length = (START + fields + 7) / 8 * 8 + body
+    if length > MAX_MESSAGE { fail .Malformed }
+    .Some(length)
+}
+
+/// Reads one whole message. Its descriptors are not in it.
+fn Message.decode(bytes: [u8]) -> Message fails { Error } {
+    if length_of(bytes)? != .Some(bytes.len()) { fail .Malformed }
+    let kind: Kind = match bytes[1] {
+        1 => .Call,
+        2 => .Return,
+        3 => .Failure,
+        4 => .Signal,
+        _ => fail .Malformed,
+    }
+    let m = Message { kind, is_one_way: bytes[2] & 1 != 0 }
+    let r = Reader { bytes, at: 8 }
+    m.serial = r.u32()?
+    let .List { items, .. } = r.values(b"a(yv)", 0)?[0] else { fail .Malformed }
+    let signature = ""
+    for item in items {
+        let .Struct(field) = item else { fail .Malformed }
+        let .Byte(code) = field[0] else { fail .Malformed }
+        match (code, field[1].inside()) {
+            (1, .Path(text)) => { m.path = text }
+            (2, .Text(text)) => { m.interface = text }
+            (3, .Text(text)) => { m.member = text }
+            (4, .Text(text)) => { m.error = text }
+            (5, .U32(number)) => { m.answers = number }
+            (6, .Text(text)) => { m.destination = text }
+            (7, .Text(text)) => { m.sender = text }
+            (8, .Signature(text)) => { signature = text }
+            (9, .U32(number)) => { m.file_count = number }
+            (known, _) => if known <= 9 { fail .Malformed }, // fields of later versions are to be ignored
+        }
+    }
+    r.align(8)?
+    m.body = r.values(std.bytes.of_str(signature), 0)?
+    if r.at != bytes.len() { fail .Malformed }
+    m
+}

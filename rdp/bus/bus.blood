@@ -1,0 +1,267 @@
+namespace rdp.bus
+
+/// Each task owns its own descriptors, and the shim keeps no state.
+pub shareable extern service Sys {
+    priv fn connect(path: [u8]) -> i32 = "rb_connect"
+    priv fn close(fd: i32) = "rb_close"
+    priv fn send(fd: i32, data: [u8]) -> i32 = "rb_send"
+    priv fn receive(fd: i32, mut out: [u8], mut files: [i32], mut count: [u32]) -> i64 = "rb_receive"
+    priv fn wait(fd: i32, ms: i32) -> i32 = "rb_wait"
+    priv fn group() -> i32 = "rb_group"
+    priv fn join(group: i32, fd: i32, to_write: i32) -> i32 = "rb_join"
+    priv fn prepare(fd: i32) -> i32 = "rb_prepare"
+    priv fn read(fd: i32, mut out: [u8]) -> i64 = "rb_read"
+    priv fn write(fd: i32, data: [u8]) -> i64 = "rb_write"
+}
+
+/// How much to read at once.
+const CHUNK: u64 = 64 * 1024
+/// Most descriptors that can come before their messages do, which is also what the shim takes at once.
+const MOST_FILES: u64 = 16
+/// Most messages to keep while waiting for an answer.
+const MOST_WAITING: u64 = 1000
+/// How long the bus itself may take.
+const BUS_MS: i32 = 5000
+
+/// A connection to a message bus.
+pub linear struct Bus {
+    priv fd: i32
+    priv serial: u32
+    priv chunk: Vec<u8>
+    /// Bytes of messages that are not whole yet.
+    priv start: Vec<u8>
+    /// Descriptors whose messages have not been read yet, in the order of the messages.
+    priv files: Vec<i32>
+    /// What came while we waited for something else.
+    priv waiting: Vec<Message>
+    /// Messages that go out together.
+    priv outgoing: Vec<u8>
+}
+
+/// The sockets in an address as `$DBUS_SESSION_BUS_ADDRESS` has it, to be tried in order. One that begins with a
+/// zero is a name without a file.
+fn sockets_of(address: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for one in address.split(";") {
+        let .Ok(pairs) = try one.strip_prefix("unix:") else { continue }
+        for pair in pairs.split(",") {
+            if (try pair.strip_prefix("path=")) is .Ok(path) { out.push(unescape(path)) }
+            if (try pair.strip_prefix("abstract=")) is .Ok(name) {
+                let path: Vec<u8> = [0]
+                path.push_bytes(unescape(name))
+                out.push(path)
+            }
+        }
+    }
+    out
+}
+
+/// Undoes the `%2F` of addresses.
+priv fn unescape(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '%' && at + 2 < bytes.len() && std.enc.hex_nibble(bytes[at + 1]) is .Some(high) && std.enc.hex_nibble(bytes[at + 2]) is .Some(low) {
+            out.push(high << 4 | low)
+            at += 3
+        } else {
+            out.push(bytes[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// How a client says who it is. The bus knows the user of the other end of a socket, and wants to hear the same
+/// number. Nothing is waited for, so that connecting takes one round trip.
+fn greeting(user: u32) -> Vec<u8> {
+    let number = std.bytes.of_str("$user")
+    let digits = ""
+    std.enc.push_hex(mut digits, number, number.len())
+    let out: Vec<u8> = [0]
+    out.push_bytes(std.bytes.of_str("AUTH EXTERNAL $digits\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n"))
+    out
+}
+
+/// Where messages begin after the bus's answer to the greeting, if all of that is here.
+fn end_of_welcome(bytes: [u8]) -> Option<u64> fails { Error } {
+    let at: u64 = 0
+    for expected in ["OK", "AGREE_UNIX_FD"] {
+        let end = at
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        if end == bytes.len() {
+            if end - at > 200 { fail .Unavailable }
+            return .None
+        }
+        if !bytes[at..end].starts_with(std.bytes.of_str(expected)) { fail .Unavailable }
+        at = end + 1
+    }
+    .Some(at)
+}
+
+/// Connects to the bus at `address`, as the user with the number `user`.
+pub fn Bus.open(address: str, user: u32) -> Bus needs { Sys } fails { Error } {
+    let fd: i32 = -1
+    for path in sockets_of(address) {
+        fd = Sys.connect(path)
+        if fd >= 0 { break }
+    }
+    if fd < 0 { fail .Unavailable }
+    let b = Bus { fd, serial: 0, chunk: Vec.filled(CHUNK, 0), start: [], files: [], waiting: [], outgoing: [] }
+    errdefer { b.close() }
+    if Sys.send(fd, greeting(user)) != 0 { fail .Unavailable }
+    let hello = b.send(.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", []))?
+    while true {
+        if end_of_welcome(b.start)? is .Some(end) {
+            b.start.drop_front(end)
+            break
+        }
+        b.hear(BUS_MS)?
+    }
+    let _ = b.answer(hello, BUS_MS)?
+    b
+}
+
+pub fn Bus.close(move b: Bus) needs { Sys } {
+    let Bus { fd, files, waiting, .. } = move b
+    for file in files { Sys.close(file) }
+    for message in waiting { close_files(message) }
+    Sys.close(fd)
+}
+
+/// Closes the descriptors of a message that nobody wants.
+pub fn close_files(m: Message) needs { Sys } { for file in m.files { Sys.close(file) } }
+
+/// Becomes readable when something arrives. Call `take` before waiting on it, as messages may be here already.
+pub fn Bus.fd(b: Bus) -> i32 { b.fd }
+
+/// Sends a message, and returns the number that an answer will have.
+pub fn Bus.send(mut b: Bus, move m: Message) -> u32 needs { Sys } fails { Error } {
+    b.add(m)
+    b.flush()?
+    b.serial
+}
+
+/// Prepares a call that nobody is to answer. `flush` sends all of them at once.
+pub fn Bus.tell(mut b: Bus, move m: Message) { b.add(Message { is_one_way: true, ..m }) }
+
+pub fn Bus.flush(mut b: Bus) needs { Sys } fails { Error } {
+    if b.outgoing.is_empty() { return }
+    let result = Sys.send(b.fd, b.outgoing)
+    b.outgoing.clear()
+    if result != 0 { fail .Lost }
+}
+
+priv fn Bus.add(mut b: Bus, move m: Message) {
+    b.serial = if b.serial == 0xFFFF_FFFF { 1 } else { b.serial + 1 }
+    let serial = b.serial
+    b.outgoing.push_bytes(Message { serial, ..m }.encode())
+}
+
+/// Sends a call and waits for the answer, at most `ms` for each word of the other side. What else arrives is for
+/// `take`. The caller closes the descriptors in the answer.
+pub fn Bus.call(mut b: Bus, move m: Message, ms: i32) -> Message needs { Sys } fails { Error } {
+    let serial = b.send(m)?
+    b.answer(serial, ms)?
+}
+
+priv fn Bus.answer(mut b: Bus, serial: u32, ms: i32) -> Message needs { Sys } fails { Error } {
+    loop {
+        while b.next()? is .Some(m) {
+            if m.answers != serial || m.kind is .Call | .Signal {
+                b.keep(m)?
+                continue
+            }
+            if m.kind == .Failure {
+                close_files(m)
+                fail m.to_error()
+            }
+            return m
+        }
+        b.hear(ms)?
+    }
+}
+
+priv fn Bus.keep(mut b: Bus, move m: Message) needs { Sys } fails { Error } {
+    if b.waiting.len() >= MOST_WAITING {
+        close_files(m)
+        fail .Lost
+    }
+    b.waiting.push(m)
+}
+
+/// Waits for a signal, at most `ms` for each word of the other side. What else arrives is for `take`.
+pub fn Bus.expect(mut b: Bus, path: str, interface: str, member: str, ms: i32) -> Message needs { Sys } fails { Error } {
+    for i in 0..b.waiting.len() {
+        if b.waiting[i].is_signal(path, interface, member) && b.waiting.try_remove(i) is .Some(m) { return m }
+    }
+    loop {
+        while b.next()? is .Some(m) {
+            if m.is_signal(path, interface, member) { return m }
+            b.keep(m)?
+        }
+        b.hear(ms)?
+    }
+}
+
+/// The next message, if one is here. The caller closes its descriptors.
+pub fn Bus.take(mut b: Bus) -> Option<Message> needs { Sys } fails { Error } {
+    if b.waiting.try_remove(0) is .Some(m) { return .Some(m) }
+    if b.next()? is .Some(m) { return .Some(m) }
+    if Sys.wait(b.fd, 0) == 0 { return .None }
+    b.hear(0)?
+    b.next()?
+}
+
+/// Takes a message out of the bytes that have arrived.
+priv fn Bus.next(mut b: Bus) -> Option<Message> needs { Sys } fails { Error } {
+    let .Some(length) = length_of(b.start)? else { return .None }
+    if b.start.len() < length { return .None }
+    let m = Message.decode(b.start[..length])?
+    b.start.drop_front(length)
+    let count = m.file_count.to_u64()
+    if count > b.files.len() { fail .Malformed }
+    m.files = b.files[..count].to_vec()
+    b.files.drop_front(count)
+    .Some(m)
+}
+
+/// Waits at most `ms` for bytes and reads them.
+priv fn Bus.hear(mut b: Bus, ms: i32) needs { Sys } fails { Error } {
+    if ms > 0 && Sys.wait(b.fd, ms) == 0 { fail .Silent }
+    let files: Vec<i32> = Vec.filled(MOST_FILES, -1)
+    let count: Vec<u32> = [0]
+    let got = Sys.receive(b.fd, mut b.chunk, mut files, mut count)
+    for i in 0..count[0].to_u64() { b.files.push(files[i]) }
+    if got < 0 || b.files.len() > MOST_FILES { fail .Lost }
+    b.start.push_bytes(b.chunk[..got.to_u64()])
+}
+
+/// What a failed call says.
+pub fn Message.to_error(m: Message) -> Error {
+    let text = if m.body.is_empty() { "" } else { m.body[0].text() ?? "" }
+    .Refused { name: m.error.clone(), text }
+}
+
+/// A set of descriptors that is itself a descriptor to wait on.
+pub linear struct Group { priv fd: i32 }
+
+pub fn Group.new() -> Group needs { Sys } fails { Error } {
+    let fd = Sys.group()
+    if fd < 0 { fail .Unavailable }
+    Group { fd }
+}
+pub fn Group.close(move g: Group) needs { Sys } {
+    let Group { fd } = move g
+    Sys.close(fd)
+}
+pub fn Group.fd(g: Group) -> i32 { g.fd }
+
+/// Waits until one of them is ready, at most `ms`.
+pub fn Group.wait(g: Group, ms: i32) -> bool needs { Sys } { Sys.wait(g.fd, ms) != 0 }
+
+/// Adds a descriptor that is to be read, or written. It leaves the group when it is closed.
+pub fn Group.join(g: Group, fd: i32, to_write: bool) needs { Sys } fails { Error } {
+    if Sys.join(g.fd, fd, if to_write { 1 } else { 0 }) != 0 { fail .Unavailable }
+}

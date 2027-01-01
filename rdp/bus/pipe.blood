@@ -1,0 +1,49 @@
+namespace rdp.bus
+
+/// What a step on a pipe did.
+@derive(Copy, Eq, Show)
+pub enum Flow { Moved, Waiting, Ended, Broken }
+
+/// The end of a pipe that came with a message. Using it never waits.
+pub linear struct Pipe { priv fd: i32 }
+
+/// Takes the one descriptor out of an answer.
+pub fn Pipe.from(m: Message) -> Option<Pipe> needs { Sys } {
+    if m.files.len() != 1 || Sys.prepare(m.files[0]) != 0 {
+        close_files(m)
+        return .None
+    }
+    .Some(Pipe { fd: m.files[0] })
+}
+
+pub fn Pipe.close(move p: Pipe) needs { Sys } {
+    let Pipe { fd } = move p
+    Sys.close(fd)
+}
+
+pub fn Pipe.fd(p: Pipe) -> i32 { p.fd }
+
+/// Appends what is there to `out`.
+pub fn Pipe.read(p: Pipe, mut out: Vec<u8>) -> Flow needs { Sys } {
+    let begin = out.len()
+    out.resize_u8(begin + CHUNK, 0)
+    let room = out.slice_mut(begin, begin + CHUNK)
+    let got = Sys.read(p.fd, mut room)
+    out.truncate(begin + std.num.max(got, 0).to_u64())
+    match got {
+        -2 => .Waiting,
+        -1 => .Broken,
+        0 => .Ended,
+        _ => .Moved,
+    }
+}
+
+/// Writes as much of `data` as there is room for, and moves `at` on.
+pub fn Pipe.write(p: Pipe, data: [u8], mut at: u64) -> Flow needs { Sys } {
+    if at >= data.len() { return .Ended }
+    let sent = Sys.write(p.fd, data[at..])
+    if sent == -2 { return .Waiting }
+    if sent < 0 { return .Broken }
+    at += sent.to_u64()
+    if at == data.len() { .Ended } else { .Moved }
+}
