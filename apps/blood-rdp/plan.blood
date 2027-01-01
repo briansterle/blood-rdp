@@ -101,7 +101,7 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
         limit_ms: cli.timeout.saturating_mul(1000)
         replace_pin: cli.replace_pin.clone()
         sound: file.sound && !cli.no_sound
-        microphone: cli.microphone || file.microphone
+        microphone: cli.microphone // never because a file says so
         clipboard: file.clipboard && !cli.no_clipboard
         drive: cli.drive.clone()
         drive_read_only: cli.drive_read_only

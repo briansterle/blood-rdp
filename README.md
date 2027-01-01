@@ -63,7 +63,8 @@ server on the first connection and refuses to connect if it changes, unless
 for it. The certificates are kept in ~/.config/blood-rdp/known_hosts.
 
 An .rdp file may name the server, the user, a gateway and the size. Options on the
-command line count more. Folders are never shared because a file says so.
+command line count more. Folders and the microphone are never shared because a file
+says so.
 
     blood-rdp HOST -u NAME --gateway HOST[:PORT] [--gateway-user NAME]
 

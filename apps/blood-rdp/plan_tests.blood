@@ -35,7 +35,7 @@ test "a file fills in what the command line leaves open" {
     assert p.gateway == .Some(Between { host: "gate", port: 443, user: .None, token: "T" })
     assert p.routing == "farm"
     assert p.size == rdp.Desktop { width: 1600, height: 900 }
-    assert p.full_screen && !p.sound && p.microphone && p.clipboard
+    assert p.full_screen && !p.sound && !p.microphone && p.clipboard
 }
 
 test "the question for the password names the gateway that hears it too" {
