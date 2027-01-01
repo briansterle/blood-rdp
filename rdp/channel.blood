@@ -6,6 +6,8 @@ pub const MAX_CHUNK: u64 = 1600
 
 const FIRST_CHUNK: u32 = 1
 const LAST_CHUNK: u32 = 2
+/// Has Windows pass the head of each chunk on to the program behind the channel, and not only what is in it.
+const SHOWN_CHUNK: u32 = 0x10
 const COMPRESSED_CHUNK: u32 = 0x0020_0000
 
 /// Appends `message`, split over as many chunks as it needs.
@@ -15,13 +17,14 @@ pub fn push_message(mut out: Vec<u8>, from: Sender, channel: ChannelId, message:
 }
 
 /// Appends the chunk of `message` that begins at `start`, and returns where the next one does. Other
-/// PDUs may go in between, but nothing else on the same channel.
-pub fn push_chunk(mut out: Vec<u8>, from: Sender, channel: ChannelId, message: [u8], start: u64) -> u64 requires start <= message.len() {
+/// PDUs may go in between, but nothing else on the same channel. Some programs want to see the chunks,
+/// which is what `shown` is for.
+pub fn push_chunk(mut out: Vec<u8>, from: Sender, channel: ChannelId, message: [u8], start: u64, shown: bool = false) -> u64 requires start <= message.len() {
     let total = message.len()
     let end = std.num.min(total, start + MAX_CHUNK)
     let at = begin_send(mut out, from.side, from.user, channel)
     out.push_u32_le(total.to_u32())
-    out.push_u32_le((if start == 0 { FIRST_CHUNK } else { 0 }) | (if end == total { LAST_CHUNK } else { 0 }))
+    out.push_u32_le((if start == 0 { FIRST_CHUNK } else { 0 }) | (if end == total { LAST_CHUNK } else { 0 }) | (if shown { SHOWN_CHUNK } else { 0 }))
     out.push_bytes(message[start..end])
     end_send(mut out, at)
     end

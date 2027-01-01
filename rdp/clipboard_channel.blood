@@ -26,7 +26,9 @@ pub fn ClipboardChannel.new(channels: [Channel], role: ClipboardRole) -> Clipboa
     let id: Option<ChannelId> = .None
     for channel in channels { if channel.name == CLIPBOARD_CHANNEL { id = .Some(channel.id) } }
     let clipboard = Clipboard.new(role)
-    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), parts: Outbox.new(), news: std.VecDeque.new(), pending_lists: [] }
+    // The clipboard program of Windows cannot read anything without the heads of the chunks.
+    let shown = role == .Client
+    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(shown), parts: Outbox.new(shown), news: std.VecDeque.new(), pending_lists: [] }
     let hello: Vec<Vec<u8>> = []
     c.clipboard.start(mut hello)
     c.send(hello)

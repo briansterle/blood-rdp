@@ -10,9 +10,11 @@ pub struct Outbox {
     /// How much of the first message has left.
     priv sent: u64
     priv bytes: u64
+    /// Whether the program on the other side wants to see the chunks.
+    priv shown: bool
 }
 
-pub fn Outbox.new() -> Outbox { Outbox { waiting: std.VecDeque.new(), sent: 0, bytes: 0 } }
+pub fn Outbox.new(shown: bool = false) -> Outbox { Outbox { waiting: std.VecDeque.new(), sent: 0, bytes: 0, shown } }
 
 pub fn Outbox.push(mut o: Outbox, move message: Vec<u8>) {
     o.bytes += message.len()
@@ -65,7 +67,7 @@ pub fn Outbox.is_midway(o: Outbox) -> bool { o.sent > 0 }
 pub fn Outbox.push_some(mut o: Outbox, from: Sender, channel: ChannelId, mut tx: Vec<u8>, end: u64) {
     let .Some(message) = o.waiting.front() else { return }
     while tx.len() < end {
-        o.sent = push_chunk(mut tx, from, channel, message.view_of(), o.sent)
+        o.sent = push_chunk(mut tx, from, channel, message.view_of(), o.sent, o.shown)
         if o.sent == message.len() {
             o.bytes -= message.len()
             o.sent = 0

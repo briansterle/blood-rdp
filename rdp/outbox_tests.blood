@@ -82,3 +82,21 @@ test "parts of files let everything else on the clipboard pass" {
     assert messages[1].len() == 8 // the list, once the part before it was through
     assert messages[2][8] == 2
 }
+
+test "only what a client says about its clipboard shows its chunks" {
+    for (role, flags) in [(ClipboardRole.Client, 0x13u8), (.Server, 3)] {
+        let c = ClipboardChannel.new([Channel { name: CLIPBOARD_CHANNEL, id: CHANNEL }], role)
+        c.give_list(0, .None)
+        c.give_part(1, .None)
+        let wire: Vec<u8> = []
+        while c.is_sending() || c.is_urgent() { let _ = c.push_piece(sender(), true, mut wire) }
+        let at: u64 = 0
+        while at < wire.len() {
+            let Frame.Slow { len } = Frame.peek(wire[at..])? else { break }
+            let .Data { payload, .. } = Mcs.decode(data_payload(wire[at..at + len])?)? else { break }
+            assert payload[4] == flags
+            at += len
+        }
+        assert at == wire.len() && at > 0
+    }
+}
