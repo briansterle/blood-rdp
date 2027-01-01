@@ -8,6 +8,10 @@ int32_t rs_fd(void *s) { (void)s; return -1; }
 uint32_t rs_width(void *s) { (void)s; return 0; }
 uint32_t rs_height(void *s) { (void)s; return 0; }
 int64_t rs_collect(void *s, uint32_t *rects, size_t n) { (void)s; (void)rects; (void)n; return -1; }
+int32_t rs_cursor(void *s, uint32_t *head, size_t heads, uint32_t *pixels, size_t count) {
+    (void)s; (void)head; (void)heads; (void)pixels; (void)count;
+    return 0;
+}
 int32_t rs_grab(void *s, const uint32_t *rects, size_t n, uint32_t *pixels, size_t count) {
     (void)s; (void)rects; (void)n; (void)pixels; (void)count;
     return -1;

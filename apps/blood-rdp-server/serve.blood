@@ -42,6 +42,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut total
         peer.listen(mut events)?
         screen.play(events)
         screen.changes(mut areas)?
+        if screen.take_pointer() is .Some(shape) { peer.point(shape)? }
         for area in areas { remember(mut later, area) }
         let rest = peer.rest()
         if peer.is_drawing() && !peer.is_full() && begun.elapsed_ms() < MAX_PICTURE_MS {

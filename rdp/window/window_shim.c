@@ -25,6 +25,7 @@ typedef struct rw_window {
     bool stale; /* the whole picture has to be drawn again */
     int width, height; /* of the desktop, in pixels */
     uint32_t socket_event;
+    SDL_Cursor *cursor;
     SDL_Thread *watcher;
     SDL_Semaphore *rearm;
     SDL_AtomicInt stop;
@@ -51,6 +52,7 @@ void rw_close(rw_window *w) {
     if (w->rearm) SDL_SignalSemaphore(w->rearm);
     if (w->watcher) SDL_WaitThread(w->watcher, NULL);
     if (w->rearm) SDL_DestroySemaphore(w->rearm);
+    if (w->cursor) SDL_DestroyCursor(w->cursor);
     if (w->texture) SDL_DestroyTexture(w->texture);
     if (w->renderer) SDL_DestroyRenderer(w->renderer);
     if (w->window) SDL_DestroyWindow(w->window);
@@ -145,6 +147,24 @@ int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, 
     }
     return SDL_UpdateWindowSurfaceRects(w->window, &r, 1) ? 0 : -1;
 }
+
+/* Gives the pointer a shape of ARGB pixels, or the system's arrow if there are none. */
+void rw_point(rw_window *w, const uint32_t *pixels, size_t count, uint32_t width, uint32_t height, uint32_t hot_x,
+              uint32_t hot_y) {
+    SDL_Cursor *fresh = NULL;
+    if (width && height && count >= (size_t)width * height) {
+        SDL_Surface *s = SDL_CreateSurfaceFrom((int)width, (int)height, SDL_PIXELFORMAT_ARGB8888, (void *)(uintptr_t)pixels,
+                                               (int)width * 4);
+        if (s) fresh = SDL_CreateColorCursor(s, (int)hot_x, (int)hot_y);
+        SDL_DestroySurface(s);
+    }
+    SDL_SetCursor(fresh ? fresh : SDL_GetDefaultCursor());
+    SDL_ShowCursor();
+    if (w->cursor) SDL_DestroyCursor(w->cursor);
+    w->cursor = fresh;
+}
+
+void rw_hide_pointer(rw_window *w) { (void)w; SDL_HideCursor(); }
 
 /* Call after reading the socket, to hear about the next data. */
 void rw_rearm(rw_window *w) { SDL_SignalSemaphore(w->rearm); }

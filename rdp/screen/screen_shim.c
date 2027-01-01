@@ -1,4 +1,4 @@
-/* Captures an X11 display with DAMAGE and MIT-SHM, and plays input with XTEST, for one thread.
+/* Captures an X11 display with DAMAGE, MIT-SHM and XFIXES, and plays input with XTEST, for one thread.
  *
  * The display says what changed, so nothing is polled. All requests of one grab go out together and
  * cost one round trip. */
@@ -18,7 +18,8 @@ typedef struct rs_screen {
     xcb_connection_t *x;
     xcb_window_t root;
     uint32_t width, height;
-    uint8_t damage_event;
+    uint8_t damage_event, cursor_event;
+    int cursor_changed;
     xcb_damage_damage_t damage;
     xcb_shm_seg_t segment;
     uint32_t *shared;
@@ -65,9 +66,11 @@ rs_screen *rs_open(const uint8_t *name, size_t n) {
 
     const xcb_query_extension_reply_t *damage = xcb_get_extension_data(s->x, &xcb_damage_id);
     const xcb_query_extension_reply_t *shm = xcb_get_extension_data(s->x, &xcb_shm_id);
+    const xcb_query_extension_reply_t *fixes = xcb_get_extension_data(s->x, &xcb_xfixes_id);
     const xcb_query_extension_reply_t *test = xcb_get_extension_data(s->x, &xcb_test_id);
-    if (!damage || !damage->present || !shm || !shm->present || !test || !test->present) goto fail;
+    if (!damage || !damage->present || !shm || !shm->present || !test || !test->present || !fixes || !fixes->present) goto fail;
     s->damage_event = damage->first_event + XCB_DAMAGE_NOTIFY;
+    s->cursor_event = fixes->first_event + XCB_XFIXES_CURSOR_NOTIFY;
     /* Both extensions insist on hearing the client's version first. */
     free(xcb_xfixes_query_version_reply(s->x, xcb_xfixes_query_version(s->x, 5, 0), NULL));
     free(xcb_damage_query_version_reply(s->x, xcb_damage_query_version(s->x, 1, 1), NULL));
@@ -77,6 +80,8 @@ rs_screen *rs_open(const uint8_t *name, size_t n) {
     xcb_change_window_attributes(s->x, s->root, XCB_CW_EVENT_MASK, &events);
     s->damage = xcb_generate_id(s->x);
     xcb_damage_create(s->x, s->damage, s->root, XCB_DAMAGE_REPORT_LEVEL_DELTA_RECTANGLES);
+    xcb_xfixes_select_cursor_input(s->x, s->root, XCB_XFIXES_CURSOR_NOTIFY_MASK_DISPLAY_CURSOR);
+    s->cursor_changed = 1;
     xcb_test_grab_control(s->x, 1); /* go on while another client holds a server grab */
     xcb_flush(s->x);
     return s;
@@ -116,6 +121,8 @@ int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
             } else if (room) {
                 join(rects + (room - 1) * 4, x, y, a.width, a.height);
             }
+        } else if (type == s->cursor_event) {
+            s->cursor_changed = 1;
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             xcb_configure_notify_event_t *c = (xcb_configure_notify_event_t *)event;
             if (c->window == s->root && (c->width != s->width || c->height != s->height)) result = -2;
@@ -124,6 +131,25 @@ int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
     }
     if (xcb_connection_has_error(s->x)) return -1;
     return result ? result : (int64_t)count;
+}
+
+/* If the pointer got a new shape since the last call, writes its width, height and the pixel that
+ * points to `head` and its pixels to `pixels`, and returns 1. Their alpha is multiplied in. Returns 2
+ * for a new shape that cannot be read: X guards the cursors of clients that are gone. */
+int32_t rs_cursor(rs_screen *s, uint32_t *head, size_t heads, uint32_t *pixels, size_t count) {
+    if (!s->cursor_changed || heads < 4) return 0;
+    s->cursor_changed = 0;
+    xcb_xfixes_get_cursor_image_reply_t *r =
+        xcb_xfixes_get_cursor_image_reply(s->x, xcb_xfixes_get_cursor_image(s->x), NULL);
+    if (!r) return 2;
+    size_t size = (size_t)r->width * r->height;
+    int fits = size <= count && size <= (size_t)xcb_xfixes_get_cursor_image_cursor_image_length(r);
+    if (fits) {
+        head[0] = r->width, head[1] = r->height, head[2] = r->xhot, head[3] = r->yhot;
+        memcpy(pixels, xcb_xfixes_get_cursor_image_cursor_image(r), size * 4);
+    }
+    free(r);
+    return fits ? 1 : 2;
 }
 
 /* Copies the given rectangles of the display into `pixels`, a picture of the whole display. */

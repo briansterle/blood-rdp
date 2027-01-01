@@ -14,6 +14,8 @@ pub extern service Sys {
     priv fn close(w: Handle) = "rw_close"
     priv fn resize(w: Handle, width: u32, height: u32) -> i32 = "rw_resize"
     priv fn show(w: Handle, pixels: [u32], x: u32, y: u32, width: u32, height: u32) -> i32 = "rw_show"
+    priv fn point(w: Handle, pixels: [u32], width: u32, height: u32, hot_x: u32, hot_y: u32) = "rw_point"
+    priv fn hide_pointer(w: Handle) = "rw_hide_pointer"
     priv fn rearm(w: Handle) = "rw_rearm"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
 }
@@ -59,6 +61,15 @@ pub fn Window.resize(w: Window, size: rdp.Desktop) needs { Sys } fails { Error }
 /// Shows `area` of `image` at once, or all of it if the window lost its content.
 pub fn Window.show(w: Window, image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } fails { Error } {
     if Sys.show(w.handle, image.pixels, area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32()) != 0 { fail .Lost }
+}
+
+/// Changes what the mouse pointer looks like over the window.
+pub fn Window.point(w: Window, pointer: rdp.Pointer) needs { Sys } {
+    match pointer {
+        .Hidden => Sys.hide_pointer(w.handle),
+        .Default => Sys.point(w.handle, [], 0, 0, 0, 0),
+        .Shape(shape) => Sys.point(w.handle, shape.pixels, shape.width.to_u32(), shape.height.to_u32(), shape.hot_x.to_u32(), shape.hot_y.to_u32()),
+    }
 }
 
 pub fn Window.listen_again(w: Window) needs { Sys } { Sys.rearm(w.handle) }

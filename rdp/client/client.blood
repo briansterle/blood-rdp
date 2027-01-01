@@ -5,11 +5,17 @@ pub linear struct Client {
     priv link: rdp.link.Link
     priv assembler: rdp.Assembler
     priv pipeline: Pipeline
+    /// The shapes the server sent, by slot, and news for the pointer on the screen.
+    priv pointers: Vec<Option<rdp.PointerShape>>
+    priv pointer: Option<rdp.Pointer>
     pub session: rdp.Session
     pub screen: Screen
     /// The server's stated reason for closing, if it gave one.
     pub reason: u32
 }
+
+/// As many pointer shapes as the capabilities promise to keep, and one more, as some servers count from one.
+const POINTER_SLOTS: u16 = 26
 
 /// Connects over `link`, which must already be secured, and answers until the session is active.
 priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -> rdp.Session needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
@@ -63,7 +69,7 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, tru
     if security == .Nla { link.log_in(login, host)? }
     let session = activate(mut link, move secured)?
     let screen = Screen.new(session.desktop)
-    Client { link, assembler: rdp.Assembler.new(0x100_0000), pipeline: Pipeline.open(session), session, screen, reason: 0 }
+    Client { link, assembler: rdp.Assembler.new(0x100_0000), pipeline: Pipeline.open(session), pointers: [], pointer: .None, session, screen, reason: 0 }
 }
 
 priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8]) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net } fails { rdp.link.Error, rdp.Error } {
@@ -131,10 +137,34 @@ priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { rdp.Error, rdp.
         match kind {
             .Bitmap => c.screen.draw_all(body)?,
             .Orders | .Palette | .Synchronize | .Surface => {} // not advertised
-            .PointerHidden | .PointerDefault | .PointerPosition | .PointerColor | .PointerCached | .PointerNew | .PointerLarge => {}
+            .PointerHidden | .PointerDefault | .PointerPosition | .PointerColor | .PointerCached | .PointerNew | .PointerLarge => {
+                if rdp.PointerUpdate.decode(kind, body)? is .Some(update) { c.point(update) }
+            }
         }
     }
 }
+
+priv fn Client.point(mut c: Client, move update: rdp.PointerUpdate) {
+    match move update {
+        .Hidden => c.pointer = .Some(.Hidden),
+        .Default => c.pointer = .Some(.Default),
+        .Moved { .. } => {} // the mouse belongs to the person who holds it
+        .Cached { slot } => {
+            if slot.to_u64() < c.pointers.len() && c.pointers[slot.to_u64()] is .Some(shape) { c.pointer = .Some(.Shape(shape.clone())) }
+        }
+        .Shape { slot, shape } => {
+            // More slots than were asked for are not kept.
+            if slot < POINTER_SLOTS {
+                while c.pointers.len() <= slot.to_u64() { c.pointers.push(.None) }
+                c.pointers[slot.to_u64()] = .Some(shape.clone())
+            }
+            c.pointer = .Some(.Shape(shape))
+        }
+    }
+}
+
+/// The pointer's new looks, if they changed since the last call.
+pub fn Client.take_pointer(mut c: Client) -> Option<rdp.Pointer> { std.mem.take(mut c.pointer) }
 
 priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
@@ -144,6 +174,7 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
             let .Some(share) = rdp.Share.decode(payload)? else { return }
             match share {
                 .Update(update) => if update.len() >= 2 && update[0] == 1 { c.screen.draw_all(update)? },
+                .Pointer(body) => if rdp.PointerUpdate.decode_slow(body)? is .Some(update) { c.point(update) },
                 .ErrorInfo { code } => c.reason = code,
                 .DemandActive { share: id, capabilities } => c.restart(id, capabilities),
                 _ => {} // session control that needs no answer

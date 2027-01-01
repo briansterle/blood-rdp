@@ -12,6 +12,7 @@ pub extern service Sys {
     priv fn height(s: Handle) -> u32 = "rs_height"
     priv fn collect(s: Handle, mut rects: [u32]) -> i64 = "rs_collect"
     priv fn grab(s: Handle, rects: [u32], mut pixels: [u32]) -> i32 = "rs_grab"
+    priv fn cursor(s: Handle, mut head: [u32], mut pixels: [u32]) -> i32 = "rs_cursor"
     priv fn key(s: Handle, code: u32, down: i32) = "rs_key"
     priv fn button(s: Handle, button: u32, down: i32) = "rs_button"
     priv fn move_to(s: Handle, x: i32, y: i32) = "rs_move"
@@ -21,7 +22,7 @@ pub extern service Sys {
 
 @derive(Copy, Eq, Show)
 pub enum Error {
-    /// There is no X11 display, or it lacks DAMAGE, shared memory, XTEST or 24-bit color.
+    /// There is no X11 display, or it lacks DAMAGE, XFIXES, shared memory, XTEST or 24-bit color.
     Unavailable,
     /// The display went away.
     Lost,
@@ -38,6 +39,8 @@ pub linear struct Screen {
     /// What the shim reports and what it is asked for, as x, y, width, height.
     priv raw: Vec<u32>
     priv rects: Vec<u32>
+    /// Room for the largest pointer.
+    priv cursor: Vec<u32>
     /// Keycodes and buttons held down, to let go of when the client leaves.
     priv keys: Vec<u32>
     priv buttons: Vec<u32>
@@ -48,7 +51,7 @@ pub linear struct Screen {
 /// Opens the X11 display `name`, or `$DISPLAY` if it is empty.
 pub fn Screen.open(name: str) -> Screen needs { Sys } fails { Error } {
     let .Some(handle) = Sys.open(std.bytes.of_str(name)) else { fail .Unavailable }
-    Screen { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], keys: [], buttons: [], wheel: [0, 0] }
+    Screen { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], cursor: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0), keys: [], buttons: [], wheel: [0, 0] }
 }
 
 pub fn Screen.close(move s: Screen) needs { Sys } {
@@ -89,6 +92,31 @@ pub fn Screen.grab(mut s: Screen, areas: [rdp.codec.Rect], mut image: rdp.codec.
         for value in [area.x, area.y, area.width, area.height] { s.rects.push(value.to_u32()) }
     }
     if Sys.grab(s.handle, s.rects, mut image.pixels) != 0 { fail .Lost }
+}
+
+/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+pub fn Screen.take_pointer(mut s: Screen) -> Option<rdp.Pointer> needs { Sys } {
+    let head: [u32; 4] = [0; 4]
+    match Sys.cursor(s.handle, mut head, mut s.cursor) {
+        0 => return .None,
+        1 => {},
+        _ => return .Some(.Default),
+    }
+    let (width, height) = (head[0].to_u64(), head[1].to_u64())
+    if width == 0 || height == 0 { return .Some(.Hidden) }
+    let pixels: Vec<u32> = Vec.with_capacity(width * height)
+    for i in 0..width * height { pixels.push(divide_alpha(s.cursor[i])) }
+    let shape = rdp.PointerShape { width, height, hot_x: std.num.min(head[2].to_u64(), width - 1), hot_y: std.num.min(head[3].to_u64(), height - 1), pixels }
+    .Some(if shape.is_invisible() { .Hidden } else { .Shape(shape) })
+}
+
+/// Takes the alpha out of the colors of a pixel that has it multiplied in, as X does.
+priv fn divide_alpha(pixel: u32) -> u32 {
+    let alpha = pixel >> 24
+    if alpha == 0 { return 0 }
+    let result = alpha << 24
+    for shift in [0u32, 8, 16] { result |= std.num.min(((pixel >> shift & 255) * 255 + alpha / 2) / alpha, 255) << shift }
+    result
 }
 
 /// Plays `events` at once, as if they came from this machine's own keyboard and mouse.

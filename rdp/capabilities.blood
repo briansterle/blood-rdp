@@ -14,6 +14,9 @@ pub struct Capabilities {
     /// Accepts surface commands and frame markers.
     pub surface_commands: bool = false
     pub keyboard_layout: u32 = 0x409
+    /// How many pointer shapes it keeps, and the largest it shows, in pixels each way.
+    pub pointer_slots: u16 = 25
+    pub max_pointer: u16 = 384
 }
 
 priv fn push_zero_bytes(mut out: Vec<u8>, count: u64) { out.resize_u8(out.len() + count, 0) }
@@ -111,7 +114,7 @@ pub fn Capabilities.decode(bytes: [u8]) -> Capabilities fails { Error } {
     let r = Reader.new(bytes)
     let count = r.u16_le()?
     r.skip(2)?
-    let c = Capabilities { width: 0, height: 0, bits_per_pixel: 16, fast_path: false, max_update: 0 }
+    let c = Capabilities { width: 0, height: 0, bits_per_pixel: 16, fast_path: false, max_update: 0, pointer_slots: 0, max_pointer: 32 }
     for _ in 0..count {
         let kind = r.u16_le()?
         let len = r.u16_le()?.to_u64()
@@ -124,6 +127,11 @@ pub fn Capabilities.decode(bytes: [u8]) -> Capabilities fails { Error } {
                 c.width = b.u16_le()?
                 c.height = b.u16_le()?
             }
+            8 => {
+                b.skip(4)?
+                // Old clients leave out how many of the newer shapes they keep, as they know none.
+                c.pointer_slots = if b.remaining() >= 2 { b.u16_le()? } else { 0 }
+            }
             13 => {
                 let flags = b.u16_le()?
                 c.fast_path = flags & 0x0028 != 0
@@ -131,6 +139,10 @@ pub fn Capabilities.decode(bytes: [u8]) -> Capabilities fails { Error } {
                 c.keyboard_layout = b.u32_le()?
             }
             26 => c.max_update = b.u32_le()?,
+            27 => {
+                let flags = b.u16_le()?
+                c.max_pointer = if flags & 2 != 0 { 384 } else if flags & 1 != 0 { 96 } else { 32 }
+            }
             28 => c.surface_commands = b.u32_le()? & 0x42 != 0,
             _ => {} // sets that change nothing here
         }

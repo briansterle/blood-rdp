@@ -36,6 +36,9 @@ pub linear struct Peer {
     /// Tiles of the picture being sent that go to the video codec.
     priv moving: Vec<rdp.codec.Rect>
     priv body: Vec<u8>
+    /// The shapes the client has, by slot, and the slot that the next new one replaces.
+    priv pointers: Vec<rdp.PointerShape>
+    priv next_pointer: u64
     pub session: rdp.Session
     pub info: rdp.ClientInfo
     /// Whether the client wants pictures. False while its window is hidden.
@@ -79,6 +82,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         planar: rdp.codec.Planar.new()
         coded: []
         body: []
+        pointers: []
+        next_pointer: 0
         session
         info
         visible: true
@@ -139,6 +144,28 @@ pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys }
     rdp.Mcs.Disconnect.encode(mut link.tx)
     link.flush() ?? ()
     link.close()
+}
+
+/// Changes what the client's pointer looks like.
+pub fn Peer.point(mut p: Peer, pointer: rdp.Pointer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    let slots = p.session.peer.pointer_slots.to_u64()
+    if slots == 0 { return }
+    let update: rdp.PointerUpdate = match pointer {
+        .Hidden => .Hidden,
+        .Default => .Default,
+        .Shape(shape) => p.keep_pointer(shape.fit(p.session.peer.max_pointer.to_u64()), slots),
+    }
+    update.encode(mut p.link.tx)
+    p.link.flush()?
+}
+
+/// The shortest update that shows `shape`, which the client then keeps.
+priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64) -> rdp.PointerUpdate {
+    for slot in 0..p.pointers.len() { if p.pointers[slot] == shape { return .Cached { slot: slot.to_u16() } } }
+    let slot = p.next_pointer
+    p.next_pointer = (slot + 1) % slots
+    if slot == p.pointers.len() { p.pointers.push(shape.clone()) } else { p.pointers[slot] = shape.clone() }
+    .Shape { slot: slot.to_u16(), shape }
 }
 
 /// Notes that `area` of the desktop may have changed. Not while `is_drawing`: the picture being sent

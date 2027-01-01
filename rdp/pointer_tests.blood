@@ -1,0 +1,62 @@
+namespace rdp
+
+priv fn read_back(wire: [u8]) -> Option<PointerUpdate> fails { Error } {
+    let assembler = Assembler.new(1_000_000)
+    let from: u64 = 0
+    while Frame.peek(wire[from..])? is .Fast { len, head } {
+        let at = head
+        if assembler.next(wire[from..from + len], mut at)? is .Some((kind, body)) { return PointerUpdate.decode(kind, body)? }
+        from += len
+    }
+    .None
+}
+
+test "pointers of any size survive the wire" (seed: u64, mut tape: std.Tape) {
+    let (width, height) = (tape.pick(120) + 1, tape.pick(120) + 1)
+    let pixels: Vec<u32> = []
+    for _ in 0..width * height {
+        let alpha = [0u32, 90, 255][tape.pick(3)]
+        pixels.push(if alpha == 0 { 0 } else { alpha << 24 | tape.pick(0x100_0000).to_u32() })
+    }
+    pixels[0] = 0xFF12_3456
+    let sent = PointerUpdate.Shape { slot: 7, shape: PointerShape { width, height, hot_x: tape.pick(width), hot_y: tape.pick(height), pixels } }
+    let wire: Vec<u8> = []
+    sent.encode(mut wire)
+    assert read_back(wire)? == .Some(sent)
+}
+
+test "the other pointer updates survive the wire" {
+    for sent in [PointerUpdate.Hidden, .Default, .Moved { x: 3, y: 500 }, .Cached { slot: 24 }] {
+        let wire: Vec<u8> = []
+        sent.encode(mut wire)
+        assert read_back(wire)? == .Some(sent.clone())
+    }
+}
+
+test "a black and white pointer keeps its rows and gets an edge where it inverts" {
+    // Two rows: black, white, clear, clear; then clear, clear, clear, inverting.
+    let body = b"\x01\x00\x02\x00\x00\x00\x00\x00\x04\x00\x02\x00\x04\x00\x04\x00\x40\x00\x10\x00\x30\x00\xF0\x00"
+    let .Some(.Shape { slot: 2, shape }) = PointerUpdate.decode(.PointerNew, body)? else { fail Error.Malformed { part: .Update } }
+    assert shape.pixels == [BLACK, WHITE, WHITE, WHITE, 0, 0, WHITE, BLACK]
+}
+
+test "a pointer with unused alpha takes its outline from the mask" {
+    // One row of a red and a hidden pixel.
+    let body = b"\x20\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x00\x02\x00\x08\x00\x00\x00\xFF\x00\x00\x00\x00\x00\x40\x00"
+    let .Some(.Shape { shape, .. }) = PointerUpdate.decode(.PointerNew, body)? else { fail Error.Malformed { part: .Update } }
+    assert shape.pixels == [0xFFFF_0000, 0]
+}
+
+test "large pointers shrink by a whole factor" {
+    let shape = PointerShape { width: 64, height: 40, hot_x: 20, hot_y: 10, pixels: Vec.filled(64 * 40, 5) }
+    let small = shape.fit(32)
+    assert small == PointerShape { width: 32, height: 20, hot_x: 10, hot_y: 5, pixels: Vec.filled(640, 5) }
+    assert shape.fit(64) == shape
+}
+
+test "no pointer decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let body: Vec<u8> = []
+    for i in 0..tape.pick(300) { body.push(if i < 20 && tape.pick(3) > 0 { tape.pick(6).to_u8() } else { tape.pick(256).to_u8() }) }
+    for kind in [UpdateKind.PointerNew, .PointerLarge, .PointerColor, .PointerCached, .PointerPosition] { let _ = try PointerUpdate.decode(kind, body) }
+    let _ = try PointerUpdate.decode_slow(body)
+}

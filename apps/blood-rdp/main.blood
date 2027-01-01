@@ -93,6 +93,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
             size = client.session.desktop
             window.resize(size)?
         }
+        if client.take_pointer() is .Some(pointer) { window.point(pointer) }
         let damage = client.screen.take_damage()
         let exposed = events.contains(.Exposed)
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
