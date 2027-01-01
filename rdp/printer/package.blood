@@ -12,9 +12,17 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["rprn_*"]
-        common: Link {
+        linux: Link {
             c_sources: ["printer_shim.c"]
             c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2", "-pthread"]
+        }
+        macos: Link {
+            c_sources: ["printer_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2", "-pthread"]
+        }
+        windows: Link {
+            c_sources: ["no_printer_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
     }
 }

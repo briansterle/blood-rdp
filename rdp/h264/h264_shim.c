@@ -1,14 +1,28 @@
 /* H.264 with OpenH264, which is looked up when first needed, so that programs work without it.
  * Trusted native code. */
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wels/codec_api.h>
 
+#if defined(_WIN32)
+typedef HMODULE rh_lib;
+static void *lib_sym(rh_lib lib, const char *name) { return (void *)(uintptr_t)GetProcAddress(lib, name); }
+static void lib_close(rh_lib lib) { FreeLibrary(lib); }
+#else
+typedef void *rh_lib;
+static void *lib_sym(rh_lib lib, const char *name) { return dlsym(lib, name); }
+static void lib_close(rh_lib lib) { dlclose(lib); }
+#endif
+
 typedef struct rh_encoder {
-    void *library;
+    rh_lib library;
     ISVCEncoder *encoder;
     void (*destroy)(ISVCEncoder *);
     int width, height;
@@ -20,14 +34,14 @@ void rh_close(rh_encoder *e) {
         (*e->encoder)->Uninitialize(e->encoder);
         e->destroy(e->encoder);
     }
-    if (e->library) dlclose(e->library);
+    if (e->library) lib_close(e->library);
     free(e);
 }
 
 static int start(rh_encoder *e, int quantizer, int threads) {
     int (*create)(ISVCEncoder **);
-    *(void **)&create = dlsym(e->library, "WelsCreateSVCEncoder");
-    *(void **)&e->destroy = dlsym(e->library, "WelsDestroySVCEncoder");
+    *(void **)&create = lib_sym(e->library, "WelsCreateSVCEncoder");
+    *(void **)&e->destroy = lib_sym(e->library, "WelsDestroySVCEncoder");
     if (!create || !e->destroy || create(&e->encoder) != 0) return -1;
     int quiet = WELS_LOG_QUIET;
     (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_TRACE_LEVEL, &quiet);
@@ -66,12 +80,19 @@ int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
     return (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &p) == 0 ? 0 : -1;
 }
 
-static void *open_library(void) {
+static rh_lib open_library(void) {
+#if defined(_WIN32)
+    static const char *const names[] = {"openh264-8.dll", "openh264-7.dll", "openh264.dll"};
+    rh_lib library = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = LoadLibraryA(names[i]);
+    return library;
+#else
     static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so",
                                         "@rpath/libopenh264.dylib", "libopenh264.dylib"}; /* macOS */
-    void *library = NULL;
+    rh_lib library = NULL;
     for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     return library;
+#endif
 }
 
 /* NULL if the library is missing or refuses. */
@@ -121,7 +142,7 @@ int32_t rh_take(rh_encoder *e, uint8_t *out, size_t count) {
 /* Decoders, one for each stream that is open. */
 enum { STREAMS = 16 };
 typedef struct rh_decoders {
-    void *library;
+    rh_lib library;
     long (*create)(ISVCDecoder **);
     void (*destroy)(ISVCDecoder *);
     struct { uint32_t id; ISVCDecoder *decoder; } stream[STREAMS];
@@ -140,18 +161,18 @@ rh_decoders *rh_decoders_open(void) {
     if (!d) return NULL;
     d->library = open_library();
     if (d->library) {
-        *(void **)&d->create = dlsym(d->library, "WelsCreateDecoder");
-        *(void **)&d->destroy = dlsym(d->library, "WelsDestroyDecoder");
+        *(void **)&d->create = lib_sym(d->library, "WelsCreateDecoder");
+        *(void **)&d->destroy = lib_sym(d->library, "WelsDestroyDecoder");
     }
     if (d->create && d->destroy) return d;
-    if (d->library) dlclose(d->library);
+    if (d->library) lib_close(d->library);
     free(d);
     return NULL;
 }
 
 void rh_decoders_close(rh_decoders *d) {
     for (int i = 0; i < STREAMS; i++) end_stream(d, i);
-    dlclose(d->library);
+    lib_close(d->library);
     free(d);
 }
 
