@@ -76,15 +76,11 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         attach(mut peer, mut screen, .None, sound_hub, mut totals)?
         return
     }
-    let screen = rdp.seat.Seat.open(.X11 { name: args.display.clone(), cookie: [] }) catch {
-        e => {
-            if arrivals.try_recv() is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
-            fail e
-        }
-    }
-    defer screen.close()
-    let peer = accept(arrivals, present, identity, account, rdp.ServerOptions { desktop: .Some(screen.size()) }, mut totals)?
+    let peer = accept(arrivals, present, identity, account, rdp.ServerOptions {}, mut totals)?
     defer peer.close()
+    let screen = rdp.seat.Seat.open(.X11 { name: args.display.clone(), cookie: [] })?
+    defer screen.close()
+    if screen.size() != peer.session.desktop { peer.resize(screen.size())? }
     attach(mut peer, mut screen, .None, sound_hub, mut totals)?
 }
 
@@ -115,8 +111,18 @@ priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u
         fail rdp.link.Error.Closed
     }
     let size = peer.session.desktop
-    std.sys.Stdio.eprintln("client ${peer.info.user} at ${size.width}x${size.height}")
+    std.sys.Stdio.eprintln("client ${safe_name(peer.info.user)} at ${size.width}x${size.height}")
     peer
+}
+
+/// Strips control characters and caps length before logging peer-supplied names.
+priv fn safe_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if out.len() >= 128 { break }
+        if c >= ' ' && c != 0x7F && !(c >= 0x80 && c <= 0x9F) { out.push_char(c) }
+    }
+    out
 }
 
 /// Says why a client was dropped. The server itself goes on.
