@@ -37,9 +37,12 @@ struct Pipeline {
     priv dynamic: bool
     priv has_via: bool
     priv greeted: bool
-    /// Whether the client may ask for another desktop, and the one it asked for last.
+    /// Whether the client may ask for another desktop, and the layout it asked for last.
     priv resizable: bool
     priv wanted: Option<rdp.Desktop>
+    priv wanted_monitors: Option<Vec<rdp.MonitorLayout>>
+    /// Monitors in graphics surface coordinates (shifted to 0,0).
+    priv monitors: Vec<rdp.MonitorLayout>
     /// The channel of the microphone.
     priv mic_stage: MicStage
     priv mic_channel: u32
@@ -82,6 +85,8 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, resizable: bool,
         greeted: false
         resizable
         wanted: .None
+        wanted_monitors: .None
+        monitors: rdp.shift_monitors_to_origin(client.monitors)
         mic_stage: .Inactive
         mic_channel: 3
         mic_parts: []
@@ -122,6 +127,14 @@ fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.dynamic && 
 
 /// The desktop the client asked for, if it did since the last call.
 fn Pipeline.take_wanted(mut p: Pipeline) -> Option<rdp.Desktop> { std.mem.take(mut p.wanted) }
+
+/// The monitor layout the client asked for over DisplayControl, if any.
+fn Pipeline.take_wanted_monitors(mut p: Pipeline) -> Option<Vec<rdp.MonitorLayout>> { std.mem.take(mut p.wanted_monitors) }
+
+/// Updates the monitor layout advertised in `ResetGraphics` (in surface coordinates starting at 0,0).
+fn Pipeline.set_monitors(mut p: Pipeline, monitors: [rdp.MonitorLayout]) {
+    p.monitors = rdp.shift_monitors_to_origin(monitors)
+}
 
 /// Asks for the channel of the microphone, unless the client has been asked or knows no dynamic channels.
 /// Returns whether it did.
@@ -211,7 +224,10 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>
         },
         // A layout always fits into one part, and one that makes no sense is not worth the session.
         .Data { channel: DISPLAY, data } => if p.resizable && (try rdp.decode_monitor_layout(data)) is .Ok(monitors) {
-            if rdp.desktop_around(monitors) is .Some(size) { p.wanted = .Some(size) }
+            if rdp.desktop_around(monitors) is .Some(size) {
+                p.wanted = .Some(size)
+                p.wanted_monitors = .Some(monitors)
+            }
         },
         .Closed { channel: GRAPHICS } => p.stage = .Absent,
         .First { channel: GRAPHICS } | .Data { channel: GRAPHICS } if p.stage == .Absent => {} // it was closed or never there
@@ -284,7 +300,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, way: Option<r
                 p.in_frame = false
                 p.stage = .Ready
                 p.push(.Confirm(version))
-                p.push(.Reset { width: p.size.width.to_u32(), height: p.size.height.to_u32() })
+                rdp.graphics.push_reset_graphics(mut p.commands, p.size.width.to_u32(), p.size.height.to_u32(), p.monitors)
                 p.push(.CreateSurface { surface: SURFACE, width: p.size.width, height: p.size.height })
                 p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
                 p.wrap(mut tx)
@@ -322,7 +338,7 @@ fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) {
         p.in_frame = false
         p.push(.End { frame: p.frame })
     }
-    p.push(.Reset { width: size.width.to_u32(), height: size.height.to_u32() })
+    rdp.graphics.push_reset_graphics(mut p.commands, size.width.to_u32(), size.height.to_u32(), p.monitors)
     p.push(.CreateSurface { surface: SURFACE, width: size.width, height: size.height })
     p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
     p.wrap(mut tx)

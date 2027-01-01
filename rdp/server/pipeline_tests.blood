@@ -52,6 +52,13 @@ test "a client without the graphics pipeline can still ask for another desktop" 
     assert say(mut p, layout([rdp.MonitorLayout { width: 1200, ..small }]), mut tx)
     assert p.take_wanted() == .Some(rdp.Desktop { width: 1200, height: 700 }) // the newest counts
     assert p.take_wanted() is .None
+
+    let left = rdp.MonitorLayout { flags: 0, left: -800, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let main = rdp.MonitorLayout.primary(rdp.Desktop { width: 1280, height: 720 }, 100)
+    assert say(mut p, layout([left, main]), mut tx)
+    assert p.take_wanted() == .Some(rdp.Desktop { width: 2080, height: 720 })
+    assert p.take_wanted_monitors() == .Some([left, main])
+    assert p.take_wanted_monitors() is .None
 }
 
 test "both channels are offered once, however often the client says hello" {

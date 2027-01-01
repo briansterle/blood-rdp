@@ -383,6 +383,15 @@ pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
 /// The desktop the client asks for, if it did since the last call.
 pub fn Peer.take_wanted(mut p: Peer) -> Option<rdp.Desktop> { p.pipeline.take_wanted() }
 
+/// The monitor layout the client asked for over DisplayControl, if it did since the last call.
+pub fn Peer.take_wanted_monitors(mut p: Peer) -> Option<Vec<rdp.MonitorLayout>> { p.pipeline.take_wanted_monitors() }
+
+/// The monitor layout currently configured for this peer (in surface coordinates starting at 0,0).
+pub fn Peer.monitors(p: Peer) -> Vec<rdp.MonitorLayout> { p.pipeline.monitors.clone() }
+
+/// Updates the monitor layout advertised in future `ResetGraphics` PDUs.
+pub fn Peer.set_monitors(mut p: Peer, monitors: [rdp.MonitorLayout]) { p.pipeline.set_monitors(monitors) }
+
 /// Moves the session to a new desktop size, via Reset in the graphics pipeline or
 /// deactivation-reactivation for clients without it.
 pub fn Peer.resize(mut p: Peer, size: rdp.Desktop) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {

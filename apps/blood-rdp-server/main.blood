@@ -50,6 +50,7 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         let peer = accept(arrivals, present, identity, account, rdp.ServerOptions { resizable: true }, mut totals)?
         defer peer.close()
         let place = own.enter(peer.session.desktop, peer.keyboard)?
+        if peer.monitors().len() > 1 { rdp.desktop.set_monitors(place, peer.monitors()) }
         let screen = rdp.screen.Screen.open(place.display, place.cookie)?
         defer screen.close()
         // Another client may have asked for its own size by now.

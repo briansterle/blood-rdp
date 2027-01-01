@@ -98,6 +98,8 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
     let later: Vec<rdp.codec.Rect> = []
     let begun = std.time.Timer.start()
     let sizes = rdp.desktop.Sizes.new()
+    let pending_monitors: Vec<rdp.MonitorLayout> = []
+    let last_monitors: Vec<rdp.MonitorLayout> = peer.monitors()
     let clock = std.time.Timer.start()
     let microphone = Microphone.new()
     defer microphone.close()
@@ -129,10 +131,22 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
             watches_mount = true
             std.sys.Poll.register(mut poller, mount.fd(), FILES, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
         }
-        if peer.take_wanted() is .Some(size) { sizes.want(size) }
+        if peer.take_wanted_monitors() is .Some(monitors) {
+            if rdp.desktop_around(monitors) is .Some(size) {
+                sizes.want(size)
+                pending_monitors = rdp.shift_monitors_to_origin(monitors)
+            }
+        }
         // While the network is busy with the last size, a newer one would only add to that.
-        if own is .Some(place) && !peer.is_full() && sizes.take_due(clock.elapsed_ms()) is .Some(size) && size != screen.size() {
-            rdp.desktop.resize(place, size)?
+        if own is .Some(place) && !peer.is_full() && sizes.take_due(clock.elapsed_ms()) is .Some(size) {
+            let layout_changed = pending_monitors != last_monitors
+            if size != screen.size() { rdp.desktop.resize(place, size)? }
+            if layout_changed {
+                rdp.desktop.set_monitors(place, pending_monitors)
+                peer.set_monitors(pending_monitors)
+                last_monitors = pending_monitors.clone()
+                if size == screen.size() { peer.resize(size)? }
+            }
         }
         screen.play(events)
         let resized = false
