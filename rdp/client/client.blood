@@ -351,10 +351,10 @@ priv fn Client.send_piece(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, std.s
     c.link.flush()?
 }
 
-/// Asks the server for another desktop. `session.desktop` changes once it agrees. Returns false if it
-/// does not let clients do so, or not yet.
-pub fn Client.request(mut c: Client, layout: rdp.MonitorLayout) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    if !c.pipeline.resize(layout, mut c.link.tx) { return false }
+/// Asks the server for a desktop around these monitors. `session.desktop` changes once it agrees. Returns false
+/// if it does not let clients do so, or not yet, or has no use for so many.
+pub fn Client.request(mut c: Client, monitors: [rdp.MonitorLayout]) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if !c.pipeline.resize(monitors, mut c.link.tx) { return false }
     c.link.flush()?
     true
 }

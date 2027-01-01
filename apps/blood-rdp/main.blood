@@ -89,10 +89,10 @@ priv fn computer_name() -> str needs { std.sys.Env } {
 const MAX_HOPS: u64 = 5
 
 /// Connects, and follows where servers send the client. `to` is where one has sent it already.
-priv fn connect(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, move to: Option<rdp.Redirection>) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn connect(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rdp.MonitorLayout], limit_ms: u64, move to: Option<rdp.Redirection>) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let next = to
     for _ in 0..MAX_HOPS {
-        match visit(args, around, size, limit_ms, next)? {
+        match visit(args, around, size, monitors, limit_ms, next)? {
             .Ok(client) => return client,
             .Err(further) => next = .Some(further),
         }
@@ -101,10 +101,10 @@ priv fn connect(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u
 }
 
 /// Tries the names of a server until one can be reached.
-priv fn visit(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, to: Option<rdp.Redirection>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn visit(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rdp.MonitorLayout], limit_ms: u64, to: Option<rdp.Redirection>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let hosts = if to is .Some(known) && !known.hosts.is_empty() { known.hosts.clone() } else { [args.host.clone()].to_vec() }
     for i in 0..hosts.len() {
-        return show_licenses(args, around, size, limit_ms, hosts[i], to) catch {
+        return show_licenses(args, around, size, monitors, limit_ms, hosts[i], to) catch {
             rdp.link.Error.Unreachable { .. } if i + 1 < hosts.len() => continue,
             e => fail e,
         }
@@ -113,18 +113,18 @@ priv fn visit(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64
 }
 
 /// Connects with the licenses that this computer has.
-priv fn show_licenses(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, host: str, to: Option<rdp.Redirection>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn show_licenses(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rdp.MonitorLayout], limit_ms: u64, host: str, to: Option<rdp.Redirection>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let licenses = read_licenses(around.folder) ?? []
     let any = !licenses.is_empty()
-    knock(args, around, size, limit_ms, host, to, licenses) catch {
+    knock(args, around, size, monitors, limit_ms, host, to, licenses) catch {
         // A server may not like the license that another one gave, and gives a new one to those who have none.
-        rdp.Error.Unlicensed { .. } if any => knock(args, around, size, limit_ms, host, to, [])?,
+        rdp.Error.Unlicensed { .. } if any => knock(args, around, size, monitors, limit_ms, host, to, [])?,
         e => fail e,
     }
 }
 
 /// Connects to one server, unless its certificate changed since it was first seen.
-priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, host: str, to: Option<rdp.Redirection>, move licenses: Vec<rdp.License>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rdp.MonitorLayout], limit_ms: u64, host: str, to: Option<rdp.Redirection>, move licenses: Vec<rdp.License>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let Surroundings { password, gateway, folder, computer, keyboard, zone } = around.clone()
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
@@ -136,6 +136,7 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64
             keyboard_layout: keyboard
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
             channels: channels(args)
+            monitors: if monitors.len() > 1 { monitors.to_vec() } else { [] }
         }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password, zone }
         licenses
@@ -205,7 +206,7 @@ priv fn remember(folder: str, server: str, known: Option<str>, fingerprint: str)
 const US_KEYBOARD: u32 = 0x409
 
 priv fn screenshot(args: Plan, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
-    let client = connect(args, surroundings(args, US_KEYBOARD)?, args.size, args.limit_ms, .None)?
+    let client = connect(args, surroundings(args, US_KEYBOARD)?, args.size, [], args.limit_ms, .None)?
     defer client.close()
     let drawing = std.time.Timer.start()
     client.drain()?
@@ -317,14 +318,23 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
     let around = surroundings(args, rdp.window.keyboard_layout()?)?
     let connecting = std.time.Timer.start()
     let framed = args.size
-    let client = connect(args, around, if args.full_screen { rdp.window.screen_size() ?? framed } else { framed }, args.limit_ms, .None)?
+    let wanted = Wanted {
+        window: rdp.MonitorLayout.primary(if args.full_screen { rdp.window.screen_size() ?? framed } else { framed }, 100)
+        displays: if args.all_monitors { rdp.window.monitors(args.selected_monitors) } else { [] }
+    }
+    let start = wanted.monitors()
+    let client = connect(args, around, rdp.desktop_spanning(start) ?? framed, start, args.limit_ms, .None)?
     // What was quick once should be so again. A way that is still broken is better tried anew than waited for.
     let limit_ms = std.num.min(std.num.max(connecting.elapsed_ms() * 3, MIN_RETRY_MS), args.limit_ms)
     if args.managed { tell(.Connected) }
     let title = "${args.title} - Blood-RDP"
     let style = rdp.window.Style { full_screen: args.full_screen, obey_stdin: args.managed }
     // The size of a window in full screen is the one it will have outside of it.
-    let window = rdp.window.Window.open(title, if args.full_screen { framed } else { client.session.desktop }, client.fd(), style) catch {
+    let window = (if start.len() > 1 {
+        rdp.window.Window.open_monitors(title, wanted.displays, client.session.desktop, framed, client.fd(), style)?
+    } else {
+        rdp.window.Window.open(title, if args.full_screen { framed } else { client.session.desktop }, client.fd(), style)?
+    }) catch {
         e => {
             client.close()
             fail e
@@ -339,7 +349,7 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
     defer {
         if move mic is .Some(m) { m.close() }
     }
-    let wanted = rdp.MonitorLayout.primary(client.session.desktop, 100)
+    wanted.window = rdp.MonitorLayout.primary(client.session.desktop, 100)
     while run(args, move client, mut window, mut folders, names, audio, mic, mut wanted)? is .Some(gap) {
         let size = rdp.Desktop { width: gap.picture.width.to_u16(), height: gap.picture.height.to_u16() }
         folders.forget()
@@ -374,8 +384,8 @@ priv fn dimmed(picture: rdp.codec.Image) -> rdp.codec.Image {
 
 /// Tries once to connect again. `.None` means that the network is still gone, and any other problem is
 /// one that waiting does not solve.
-priv fn attempt(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, to: Option<rdp.Redirection>) -> Option<rdp.client.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop } {
-    let client = connect(args, around, size, limit_ms, to.clone()) catch {
+priv fn attempt(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rdp.MonitorLayout], limit_ms: u64, to: Option<rdp.Redirection>) -> Option<rdp.client.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop } {
+    let client = connect(args, around, size, monitors, limit_ms, to.clone()) catch {
         rdp.link.Error.Unreachable { .. } | rdp.link.Error.Network(_) | rdp.link.Error.TimedOut | rdp.link.Error.Closed => return .None,
         rdp.link.Error.Untrusted { server, .. } => fail Stop { message: "the network came back, but the certificate of $server has changed" },
         rdp.link.Error.Gateway(.HungUp | .Full | .ServerUnreachable | .Status { .. }) => return .None,
@@ -393,16 +403,17 @@ priv fn attempt(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u
 
 /// Connects again, however often that takes. The window answers meanwhile, and `.None` means that the
 /// user closed it.
-priv fn connect_again(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, mut window: rdp.window.Window, gap: Gap, mut wanted: rdp.MonitorLayout) -> Option<rdp.client.Client> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.window.Error } {
+priv fn connect_again(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, mut window: rdp.window.Window, gap: Gap, mut wanted: Wanted) -> Option<rdp.client.Client> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.window.Error } {
     // The user agreed to one new certificate, not to any that comes later.
     let same = Plan { replace_pin: .None, ..args.clone() }
+    let monitors = wanted.monitors()
     let Gap { picture, to } = gap.clone()
     window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: picture.width, height: picture.height })?
     while true {
         let since = std.time.Timer.start()
         let closed = false
         let outcome = scope {
-            let task = fork { attempt(same, around, size, limit_ms, to)? }
+            let task = fork { attempt(same, around, size, monitors, limit_ms, to)? }
             while !task.is_finished() { closed = closed || !keep_open(mut window, picture, mut wanted) }
             task.join()
         }
@@ -421,7 +432,7 @@ priv fn connect_again(args: Plan, around: Surroundings, size: rdp.Desktop, limit
 }
 
 /// Lets a window without a session live on for a moment. Returns whether it is still there and wanted.
-priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: rdp.MonitorLayout) -> bool needs { rdp.window.Sys } {
+priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: Wanted) -> bool needs { rdp.window.Sys } {
     let events: Vec<rdp.window.Event> = []
     window.wait(mut events, .Some(50))
     for event in events {
@@ -430,9 +441,9 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
                 window.hide()
                 return false
             }
-            .Resized { size, scale } => wanted = rdp.MonitorLayout.primary(size, scale),
+            .Resized { size, scale } => wanted.window = rdp.MonitorLayout.primary(size, scale),
             .Exposed => if (try window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
-            .Input(_) | .Readable | .Watched | .Clipboard | .Mic => {}
+            .Input(_) | .Readable | .Watched | .Clipboard | .Mic | .DisplaysChanged => {}
         }
     }
     true
@@ -442,7 +453,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: rdp.MonitorLayout) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
     defer {
@@ -466,8 +477,16 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
     .None
 }
 
+/// Goes over to the monitors that this computer has now, if they are others.
+priv fn follow_monitors(args: Plan, window: rdp.window.Window, mut wanted: Wanted) needs { rdp.window.Sys } fails { rdp.window.Error } {
+    let displays = rdp.window.monitors(args.selected_monitors)
+    if displays.is_empty() || displays == wanted.displays { return }
+    wanted.follow(displays)
+    window.set_monitors(displays)?
+}
+
 /// Carries everything between the window and the server until the user closes the window.
-priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: rdp.MonitorLayout) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
     client.stop_waiting()?
     if !args.sound { client.refuse_sound() }
@@ -475,8 +494,10 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
     let waits_for_room = false
     let size = client.session.desktop
     window.resize(size)?
-    // The size that the server was last asked for.
-    let asked = rdp.MonitorLayout.primary(size, 100)
+    if args.all_monitors { follow_monitors(args, window, mut wanted)? }
+    let monitors = wanted.monitors()
+    // What the server was last asked for.
+    let asked = if monitors.len() > 1 && rdp.desktop_spanning(monitors) == .Some(size) { monitors.clone() } else { [rdp.MonitorLayout.primary(size, 100)].to_vec() }
     let waiting = std.time.Timer.start()
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
@@ -494,9 +515,9 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
             window.resize(size)?
         }
         // Dragging an edge makes many sizes. The server hears the newest one when it is done with the last.
-        if wanted != asked && ((asked.width, asked.height) == (size.width.to_u32(), size.height.to_u32()) || waiting.elapsed_ms() > RESIZE_MS) {
-            if client.request(wanted)? {
-                asked = wanted
+        if monitors != asked && (rdp.desktop_spanning(asked) == .Some(size) || waiting.elapsed_ms() > RESIZE_MS) {
+            if client.request(monitors)? {
+                asked = monitors.clone()
                 waiting = std.time.Timer.start()
             }
         }
@@ -517,7 +538,14 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
             match event {
                 .Quit => return,
                 .Input(one) => input.push(one),
-                .Resized { size: pixels, scale } => wanted = rdp.MonitorLayout.primary(pixels, scale),
+                .Resized { size: pixels, scale } => {
+                    wanted.window = rdp.MonitorLayout.primary(pixels, scale)
+                    monitors = wanted.monitors()
+                }
+                .DisplaysChanged => if args.all_monitors {
+                    follow_monitors(args, window, mut wanted)?
+                    monitors = wanted.monitors()
+                },
                 .Readable | .Watched | .Exposed | .Clipboard | .Mic => {} // handled below and on the next turn
             }
         }

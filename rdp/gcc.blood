@@ -9,6 +9,7 @@ pub struct ChannelRequest { pub name: str, pub options: u32 = 0xC080_0000 }
 pub const SUPPORTS_ERROR_INFO: u16 = 0x0001
 pub const WANTS_32BPP: u16 = 0x0002
 pub const HAS_CONNECTION_TYPE: u16 = 0x0020
+pub const SUPPORTS_MONITOR_LAYOUT: u16 = 0x0040
 pub const SUPPORTS_GRAPHICS_PIPELINE: u16 = 0x0100
 pub const EARLY_DEFAULT: u16 = SUPPORTS_ERROR_INFO | WANTS_32BPP | HAS_CONNECTION_TYPE
 
@@ -28,6 +29,8 @@ pub struct ClientData {
     /// Desktop scale in percent, 100 to 500.
     pub scale: u32 = 100
     pub channels: Vec<ChannelRequest> = []
+    /// Monitors for multi-monitor sessions ([MS-RDPBCGR] 2.2.1.3.6 and 2.2.1.3.9).
+    pub monitors: Vec<MonitorLayout> = []
 }
 
 @derive(Eq, Show)
@@ -115,6 +118,36 @@ pub fn ClientData.encode(data: ClientData, mut out: Vec<u8>) {
         end_block(mut blocks, net)
     }
 
+    if data.monitors.len() > 0 {
+        let count = std.num.min(data.monitors.len(), MAX_DISPLAY_MONITORS.to_u64())
+        let mon = begin_block(mut blocks, 0xC005)
+        blocks.push_u32_le(0)
+        blocks.push_u32_le(count.to_u32())
+        for i in 0..count {
+            let m = data.monitors[i]
+            blocks.push_u32_le(m.left.to_u32())
+            blocks.push_u32_le(m.top.to_u32())
+            blocks.push_u32_le(m.left.wrapping_add(m.width.to_i32() - 1).to_u32())
+            blocks.push_u32_le(m.top.wrapping_add(m.height.to_i32() - 1).to_u32())
+            blocks.push_u32_le(if m.flags & DISPLAY_MONITOR_PRIMARY != 0 { 1 } else { 0 })
+        }
+        end_block(mut blocks, mon)
+
+        let ext = begin_block(mut blocks, 0xC008)
+        blocks.push_u32_le(0)
+        blocks.push_u32_le(20)
+        blocks.push_u32_le(count.to_u32())
+        for i in 0..count {
+            let m = data.monitors[i]
+            blocks.push_u32_le(m.physical_width)
+            blocks.push_u32_le(m.physical_height)
+            blocks.push_u32_le(m.orientation)
+            blocks.push_u32_le(m.desktop_scale)
+            blocks.push_u32_le(m.device_scale)
+        }
+        end_block(mut blocks, ext)
+    }
+
     let gcc: Vec<u8> = []
     gcc.push_bytes(b"\x00\x05\x00\x14\x7C\x00\x01")
     push_per_len(mut gcc, blocks.len() + 14)
@@ -154,6 +187,8 @@ pub fn ClientData.decode(body: [u8]) -> ClientData fails { Error } {
         match kind {
             0xC001 => data.read_core(block)?,
             0xC003 => data.channels = channel_requests(block)?,
+            0xC005 => data.monitors = read_monitors(block)?,
+            0xC008 => read_monitors_ex(block, mut data.monitors),
             _ => {} // blocks this server does not act on
         }
     }
@@ -200,6 +235,59 @@ priv fn channel_requests(block: [u8]) -> Vec<ChannelRequest> fails { Error } {
         channels.push(ChannelRequest { name, options: r.u32_le()? })
     }
     channels
+}
+
+priv fn read_monitors(block: [u8]) -> Vec<MonitorLayout> fails { Error } {
+    let r = Reader.new(block)
+    let _flags = r.u32_le()?
+    let count = r.u32_le()?
+    if count > MAX_DISPLAY_MONITORS { fail Error.Malformed { part: .Gcc } }
+    if count.to_u64() * 20 > r.remaining() { fail Error.Malformed { part: .Gcc } }
+    let monitors: Vec<MonitorLayout> = []
+    for _ in 0..count {
+        let left = r.u32_le()?.to_i32()
+        let top = r.u32_le()?.to_i32()
+        let right = r.u32_le()?.to_i32()
+        let bottom = r.u32_le()?.to_i32()
+        let flags = r.u32_le()?
+        if left > right || top > bottom { fail Error.Malformed { part: .Gcc } }
+        let w = right.to_i64() - left.to_i64() + 1
+        let h = bottom.to_i64() - top.to_i64() + 1
+        if w <= 0 || h <= 0 || w > MAX_DISPLAY_SIDE.to_i64() || h > MAX_DISPLAY_SIDE.to_i64() { fail Error.Malformed { part: .Gcc } }
+        monitors.push(MonitorLayout {
+            flags: if flags & DISPLAY_MONITOR_PRIMARY != 0 { DISPLAY_MONITOR_PRIMARY } else { 0 }
+            left
+            top
+            width: w.to_u32()
+            height: h.to_u32()
+            physical_width: 0
+            physical_height: 0
+            orientation: 0
+            desktop_scale: 100
+            device_scale: 100
+        })
+    }
+    monitors
+}
+
+priv fn read_monitors_ex(block: [u8], mut monitors: Vec<MonitorLayout>) {
+    let r = Reader.new(block)
+    let _flags = try r.u32_le()
+    let .Ok(attr_size) = (try r.u32_le()) else { return }
+    let .Ok(count) = (try r.u32_le()) else { return }
+    if attr_size != 20 || count.to_u64() != monitors.len() || count.to_u64() * 20 > r.remaining() { return }
+    for i in 0..count.to_u64() {
+        let .Ok(pw) = (try r.u32_le()) else { return }
+        let .Ok(ph) = (try r.u32_le()) else { return }
+        let .Ok(orient) = (try r.u32_le()) else { return }
+        let .Ok(scale) = (try r.u32_le()) else { return }
+        let .Ok(dev_scale) = (try r.u32_le()) else { return }
+        monitors[i].physical_width = pw
+        monitors[i].physical_height = ph
+        monitors[i].orientation = if orient == 90 || orient == 180 || orient == 270 { orient } else { 0 }
+        monitors[i].desktop_scale = if scale >= 100 && scale <= 500 { scale } else { 100 }
+        monitors[i].device_scale = if dev_scale == 140 || dev_scale == 180 { dev_scale } else { 100 }
+    }
 }
 
 /// Appends the MCS connect-response PDU. `offer` echoes the client's negotiation request.

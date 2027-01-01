@@ -35,6 +35,23 @@ test "client conference data survives the wire" {
     assert ClientData.decode(data_payload(wire)?)? == sent
 }
 
+test "client monitor data and extended attributes survive the wire" {
+    let left = MonitorLayout { flags: 0, left: -800, top: 120, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let main = MonitorLayout { flags: DISPLAY_MONITOR_PRIMARY, left: 0, top: 0, width: 1280, height: 720, physical_width: 430, physical_height: 240, orientation: 90, desktop_scale: 150, device_scale: 140 }
+    let sent = ClientData { width: 2080, height: 720, name: "blood", monitors: [left, main] }
+    let wire: Vec<u8> = []
+    sent.encode(mut wire)
+    let decoded = ClientData.decode(data_payload(wire)?)?
+    assert decoded.monitors == [left, main]
+
+    // ConnectConfirm flags are extracted cleanly.
+    let confirm: Vec<u8> = []
+    ConnectConfirm.Selected(.Nla).encode(mut confirm)
+    assert ConnectConfirm.decode_flags(confirm) == (EXTENDED_CLIENT_DATA_SUPPORTED | DYNVC_GFX_PROTOCOL_SUPPORTED)
+    confirm[12] = 0
+    assert ConnectConfirm.decode_flags(confirm) == 0
+}
+
 test "server conference data survives the wire with odd and even channel counts" {
     for count in 0..5u16 {
         let sent = ServerData { channels: [ChannelId { raw: 1004 + i } for i in 0..count] }

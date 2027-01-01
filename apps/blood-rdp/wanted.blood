@@ -1,0 +1,21 @@
+/// What desktop the user would like to have.
+namespace blood_rdp
+
+struct Wanted {
+    /// One that is as large as the window.
+    window: rdp.MonitorLayout
+    /// The monitors that it should span, if it should.
+    displays: Vec<rdp.window.Display>
+}
+
+/// The monitors to ask the server for.
+fn Wanted.monitors(w: Wanted) -> Vec<rdp.MonitorLayout> {
+    let all = [display.layout for display in w.displays]
+    if all.len() > 1 && rdp.desktop_spanning(all) is .Some(_) { all } else { [w.window] }
+}
+
+/// Spans other monitors. If only one is left, the window fills that.
+fn Wanted.follow(mut w: Wanted, displays: [rdp.window.Display]) {
+    if displays.len() == 1 { w.window = displays[0].layout }
+    w.displays = displays.to_vec()
+}

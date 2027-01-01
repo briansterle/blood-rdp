@@ -52,7 +52,9 @@ priv fn choose(options: ServerOptions, offer: Offer) -> ConnectConfirm {
 }
 
 priv fn desktop_of(options: ServerOptions, client: ClientData) -> Desktop {
-    options.desktop ?? possible_desktop(client.width.to_u32(), client.height.to_u32())
+    if options.desktop is .Some(fixed) { return fixed }
+    if client.monitors.len() > 1 && desktop_around(client.monitors) is .Some(size) { return size }
+    possible_desktop(client.width.to_u32(), client.height.to_u32())
 }
 
 priv fn server_sender() -> Sender { Sender { side: .Server, user: USER, share: SHARE } }

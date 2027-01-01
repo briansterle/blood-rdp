@@ -11,3 +11,8 @@ int32_t rk_resize(const uint8_t *name, size_t n, const uint8_t *cookie, size_t c
     (void)name; (void)n; (void)cookie; (void)cookies; (void)width; (void)height;
     return -1;
 }
+int32_t rk_set_monitors(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies,
+                        const int32_t *rects, size_t cap) {
+    (void)name; (void)n; (void)cookie; (void)cookies; (void)rects; (void)cap;
+    return -1;
+}

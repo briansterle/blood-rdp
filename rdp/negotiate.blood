@@ -79,6 +79,10 @@ pub fn ConnectRequest.decode(pdu: [u8]) -> ConnectRequest fails { Error } {
     ConnectRequest { user, offer: Offer.from_bits(r.u32_le()?) }
 }
 
+/// Negotiation response flags ([MS-RDPBCGR] 2.2.1.2.1).
+pub const EXTENDED_CLIENT_DATA_SUPPORTED: u8 = 0x01
+pub const DYNVC_GFX_PROTOCOL_SUPPORTED: u8 = 0x02
+
 @derive(Copy, Eq, Show)
 pub enum ConnectConfirm { Selected(Security), Refused(Refusal) }
 
@@ -86,8 +90,9 @@ pub fn ConnectConfirm.encode(confirm: ConnectConfirm, mut out: Vec<u8>) {
     out.push_bytes(b"\x03\x00\x00\x13\x0E\xD0\x00\x00\x12\x34\x00")
     match confirm {
         .Selected(security) => {
-            // EXTENDED_CLIENT_DATA_SUPPORTED | DYNVC_GFX_PROTOCOL_SUPPORTED
-            out.push_bytes(b"\x02\x03\x08\x00")
+            out.push_byte(2)
+            out.push_byte(EXTENDED_CLIENT_DATA_SUPPORTED | DYNVC_GFX_PROTOCOL_SUPPORTED)
+            out.push_bytes(b"\x08\x00")
             out.push_u32_le(security.bits())
         }
         .Refused(refusal) => {
@@ -95,6 +100,12 @@ pub fn ConnectConfirm.encode(confirm: ConnectConfirm, mut out: Vec<u8>) {
             out.push_u32_le(refusal.code())
         }
     }
+}
+
+/// Server flags from an `RDP_NEG_RSP` confirm PDU, or 0 for legacy responses.
+pub fn ConnectConfirm.decode_flags(pdu: [u8]) -> u8 {
+    if pdu.len() < 19 || pdu[5] != 0xD0 || pdu[11] != 2 { return 0 }
+    pdu[12]
 }
 
 pub fn ConnectConfirm.decode(pdu: [u8]) -> ConnectConfirm fails { Error } {

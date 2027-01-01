@@ -50,8 +50,13 @@ test "a client without the graphics pipeline can still ask for another desktop" 
     let small = rdp.MonitorLayout.primary(rdp.Desktop { width: 1000, height: 700 }, 100)
     assert say(mut p, layout([small]), mut tx)
     assert say(mut p, layout([rdp.MonitorLayout { width: 1200, ..small }]), mut tx)
-    assert p.take_wanted() == .Some(rdp.Desktop { width: 1200, height: 700 }) // the newest counts
+    assert p.take_wanted() == .Some([rdp.MonitorLayout { width: 1200, ..small }]) // the newest counts
     assert p.take_wanted() is .None
+
+    let left = rdp.MonitorLayout { flags: 0, left: -800, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let main = rdp.MonitorLayout.primary(rdp.Desktop { width: 1280, height: 720 }, 100)
+    assert say(mut p, layout([left, main]), mut tx)
+    assert p.take_wanted() == .Some([left, main])
 }
 
 test "both channels are offered once, however often the client says hello" {
@@ -110,7 +115,7 @@ test "no dynamic message traps" (seed: u64, mut tape: std.Tape) {
         let message: Vec<u8> = [[0x50u8, 0x10, 0x20, 0x24, 0x30, 0x40][tape.pick(6)], tape.pick(4).to_u8()]
         for _ in 0..tape.pick(80) { message.push(if tape.pick(2) == 0 { 0 } else { tape.pick(256).to_u8() }) }
         let _ = say(mut p, message, mut tx)
-        let size = p.take_wanted() ?? rdp.LARGEST_DESKTOP
+        let size = rdp.desktop_around(p.take_wanted() ?? []) ?? rdp.LARGEST_DESKTOP
         assert size.width <= rdp.LARGEST_DESKTOP.width && size.height <= rdp.LARGEST_DESKTOP.height
     }
 }

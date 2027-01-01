@@ -100,6 +100,31 @@ test "a server that requires NLA turns TLS-only clients down" {
     assert got.err() == .Some(.Refused(.NlaRequired))
 }
 
+test "monitor blocks are sent only when the server allows extended client data" {
+    let left = MonitorLayout { flags: 0, left: -800, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let main = MonitorLayout { flags: DISPLAY_MONITOR_PRIMARY, left: 0, top: 0, width: 1280, height: 720, physical_width: 430, physical_height: 240, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let opts = options(Offer { nla: true })
+    opts.data.monitors = [left, main]
+    let (client, server, _, _) = connect(move opts, ServerOptions {})?
+    assert server.desktop == Desktop { width: 2080, height: 720 }
+    assert client.desktop == server.desktop
+
+    // Without EXTENDED_CLIENT_DATA_SUPPORTED, monitor blocks must not be sent.
+    let tx: Vec<u8> = []
+    let no_ext_opts = options(Offer { nla: true })
+    no_ext_opts.data.monitors = [left, main]
+    let h = ClientHandshake.start(move no_ext_opts, NO_SEEDS.clone(), mut tx)
+    let confirm: Vec<u8> = []
+    ConnectConfirm.Selected(.Nla).encode(mut confirm)
+    confirm[12] = 0
+    let .Secure { handshake: next, .. } = h.step(confirm, mut tx)? else { assert false; return }
+    let gcc_out: Vec<u8> = []
+    let _ = next.secured(mut gcc_out)
+    let sent = ClientData.decode(data_payload(gcc_out)?)?
+    assert sent.monitors.len() == 0
+    assert sent.early & SUPPORTS_MONITOR_LAYOUT == 0
+}
+
 test "a handshake never traps when the peer sends garbage at any point" (seed: u64, mut tape: std.Tape) {
     let tx: Vec<u8> = []
     let client: Option<ClientHandshake> = .Some(ClientHandshake.start(options(Offer {}), NO_SEEDS.clone(), mut tx).secured(mut tx))

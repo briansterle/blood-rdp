@@ -20,10 +20,17 @@ Then:
     make
     sudo make install
 
-installs to /usr/local, or elsewhere with PREFIX. `make client`, `make server` and
-`make manager` build only one of the programs, and `make test` runs the tests. The
-programs need a processor with AVX2, which most have since 2013. For others, build
-with BLOOD_CPU=generic.
+installs to /usr/local, or elsewhere with PREFIX, together with the manual pages
+`blood-rdp(1)`, `blood-rdp-server(1)` and `blood-rdp-manager(1)`. `make client`,
+`make server` and `make manager` build only one of the programs, and `make test`
+runs the tests. The programs need a processor with AVX2, which most have since
+2013. For others, build with BLOOD_CPU=generic.
+
+To install from packages on Fedora, Debian or Ubuntu, build them with `make rpm`
+or `make deb` (which use BLOOD_CPU=generic) and install the packages you want:
+`blood-rdp`, `blood-rdp-server` and `blood-rdp-manager` are separate, and the
+manager brings wgpu-native along. On Fedora, `sudo dnf install ./out/blood-rdp*.rpm`;
+on Debian or Ubuntu, `sudo apt install ./out/blood-rdp*.deb`.
 
 OpenH264 is loaded when it is first needed. Without it the server sends everything
 without loss, and the client does not offer H.264. The manager needs wgpu-native 29
@@ -37,7 +44,7 @@ Client
 ------
 
     blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
-              [--no-sound] [--microphone] [--no-clipboard]
+              [--all-monitors] [--no-sound] [--microphone] [--no-clipboard]
     blood-rdp FILE.rdp
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
@@ -60,7 +67,9 @@ BLOOD_RDP_GATEWAY_TOKEN. This has been tried with rdpgw, not yet with the gatewa
 Windows.
 
 Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
-server, also those that your own desktop would act on, such as Alt+Tab.
+server, also those that your own desktop would act on, such as Alt+Tab. With
+--all-monitors (or `use multimon:i:1` in an .rdp file), the session fills every
+monitor with its own window.
 
 If the network fails, the window stays, with a darker picture, and the client
 connects again until you close it. A gap of some seconds does not end the session

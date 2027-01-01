@@ -92,7 +92,7 @@ priv fn change(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.search = text.clone()
             if s.page is .Settings { s.page = .Devices }
         }
-        .Type { .. } | .TypePassword(_) | .ShowTab(_) | .SetSize(_) | .SetFullScreen(_) | .SetRemember(_) => if s.sheet.take() is .Some(sheet) {
+        .Type { .. } | .TypePassword(_) | .ShowTab(_) | .SetSize(_) | .SetFullScreen(_) | .SetAllMonitors(_) | .SetRemember(_) => if s.sheet.take() is .Some(sheet) {
             s.sheet = .Some(fill(move sheet, msg))
         },
         .Trust => if s.sheet.take() is .Some(sheet) {
@@ -206,7 +206,7 @@ priv fn start(mut s: State, at: u64, move account: Option<Account>, move passwor
     if !(d.phase is .Idle) { return }
     let file: Option<str> = if d.file is .Some(opened) { .Some(opened.path.clone()) } else { .None }
     let size: Option<Size> = if file is .Some(_) && d.pc.size is .Some(_) { .None } else { .Some(d.pc.size ?? s.settings.size) }
-    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, gateway: d.pc.gateway, file, account, size, full_screen: d.pc.full_screen, password })
+    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, gateway: d.pc.gateway, file, account, size, full_screen: d.pc.full_screen, all_monitors: d.pc.all_monitors, password })
 }
 
 priv fn launch(mut s: State, at: u64, move order: Order) {
@@ -262,6 +262,7 @@ priv fn fill(move sheet: Sheet, msg: Msg) -> Sheet {
                 .ShowTab(tab) => editor.tab = tab,
                 .SetSize(size) => editor.size = size,
                 .SetFullScreen(full_screen) => editor.full_screen = full_screen,
+                .SetAllMonitors(all_monitors) => editor.all_monitors = all_monitors,
                 _ => {}
             }
             .Editor(editor)
@@ -357,6 +358,7 @@ pub fn Editor.of(d: Device) -> Editor {
         gateway: if d.pc.gateway is .Some(gateway) { gateway.text() } else { "" }
         size: d.pc.size
         full_screen: d.pc.full_screen
+        all_monitors: d.pc.all_monitors
     }
 }
 
@@ -365,7 +367,7 @@ pub fn Editor.ready(e: Editor) -> Option<Computer> {
     let address = Address.parse(e.host) catch { BadAddress {} => return .None }
     let gateway: Option<Gateway> = .None
     if !e.gateway.trim().is_empty() { gateway = .Some(Gateway.parse(e.gateway) catch { BadAddress {} => return .None }) }
-    .Some(Computer { address, gateway, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size, full_screen: e.full_screen })
+    .Some(Computer { address, gateway, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size, full_screen: e.full_screen, all_monitors: e.all_monitors })
 }
 
 /// What is wrong with the addresses in the form. An empty one is not wrong yet.
