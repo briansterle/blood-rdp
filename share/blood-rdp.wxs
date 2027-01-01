@@ -52,7 +52,8 @@
     </Component>
 
     <Component Id="RdpFileAssociation" Directory="INSTALLFOLDER" Guid="9C3B7E52-1A4D-4F86-B2C9-7D4E5F6A1B28">
-      <RegistryValue Root="HKCU" Key="Software\Classes\.rdp" Value="BloodRDP.File" Type="string" KeyPath="yes" />
+      <!-- Offers itself for .rdp files and leaves the choice to the user. -->
+      <RegistryValue Root="HKCU" Key="Software\Classes\.rdp\OpenWithProgids" Name="BloodRDP.File" Value="" Type="string" KeyPath="yes" />
       <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File" Value="Remote desktop connection" Type="string" />
       <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File\DefaultIcon" Value="[INSTALLFOLDER]blood-rdp-manager.exe,0" Type="string" />
       <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File\shell\open\command" Value="&quot;[INSTALLFOLDER]blood-rdp-manager.exe&quot; &quot;%1&quot;" Type="string" />
