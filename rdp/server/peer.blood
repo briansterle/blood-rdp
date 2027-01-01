@@ -17,6 +17,10 @@ const COARSEST: u8 = 44
 /// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.
 const COARSE: u8 = 38
 
+/// Most that a picture may take without loss, however fast the network is. What is larger goes as video, in one piece, so
+/// that it neither tears nor holds up the next picture.
+const LARGE: u64 = 256 * 1024
+
 /// How much of the budget there must be for each tile that is sharpened.
 const SHARPENING: u64 = 16 * 1024
 /// Uses a single slice up to 720p to avoid thread sync and slice header overhead; scales up for larger desktops.
@@ -460,11 +464,8 @@ pub fn Peer.rest(mut p: Peer) -> Option<u64> needs { std.sys.Clock } {
     if p.pipeline.is_undecided() && now < PATIENCE_MS { return .Some(PATIENCE_MS - now) }
     let still = std.mem.take(mut p.still)
     still.clear()
-    // Sharpening comes in small steps on a slow link, as it must not hold up what is new.
-    let steps = match p.pipeline.pace.budget() {
-        .Some(budget) => std.num.max(budget / SHARPENING, 1),
-        .None => EVERYTHING,
-    }
+    // Sharpening comes in small steps, as it must not hold up what is new.
+    let steps = std.num.max(p.most_lossless() / SHARPENING, 1)
     p.motion.settled(now, steps, mut still)
     for tile in still { p.tracker.forget(tile) }
     p.still = still
@@ -474,11 +475,15 @@ pub fn Peer.rest(mut p: Peer) -> Option<u64> needs { std.sys.Clock } {
     .Some(std.num.min(sharpening ?? files, files))
 }
 
+/// How many bytes of a picture may go without loss.
+priv fn Peer.most_lossless(p: Peer) -> u64 { std.num.min(p.pipeline.pace.budget() ?? LARGE, LARGE) }
+
 /// Starts a new picture, and replaces `areas` with what `draw` needs of it in its newest state.
 /// What an unfinished picture left out is part of the new one.
 pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
     p.reach = if p.left > 0 { std.num.max(MIN_REACH, (p.taken - p.left) * 2) } else { std.num.min(p.reach * 2, EVERYTHING) }
-    p.taken = std.num.min(p.reach, p.tracker.open_tiles())
+    // With video all of a picture goes at once.
+    p.taken = if p.pipeline.is_ready() && p.pipeline.h264 { p.tracker.open_tiles() } else { std.num.min(p.reach, p.tracker.open_tiles()) }
     p.left = p.taken
     p.tracker.wanted(p.taken, mut areas)
     p.span = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
@@ -513,8 +518,8 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
             }
         }
     }
-    if p.pipeline.h264 && p.pipeline.pace.budget() is .Some(budget) {
-        // On a slow link the picture goes out in one piece, without loss only if all of it can.
+    if p.pipeline.h264 {
+        // The picture goes out in one piece, without loss only if all of it can.
         let changes = std.mem.take(mut p.changes)
         changes.clear()
         let pixels: u64 = 0
@@ -522,7 +527,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
             changes.push(changed)
             pixels += changed.width * changed.height
         }
-        let scarce = pixels * p.density / 1024 > budget
+        let scarce = pixels * p.density / 1024 > p.most_lossless()
         for changed in changes { p.draw_change(image, changed, scarce, now) }
         p.changes = changes
         p.left = 0
