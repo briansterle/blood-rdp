@@ -40,7 +40,10 @@ priv fn Folders.take(mut f: Folders, payload: [u8]) fails { rdp.Error } {
     let replies: Vec<Vec<u8>> = []
     for one in rdp.hear_drives(message, mut replies)? {
         match one {
-            .Added { device, .. } => if !f.devices.contains(device) { f.devices.push(device) },
+            .Added { device, .. } => if !f.devices.contains(device) {
+                if f.devices.len() >= rdp.MAX_DEVICES.to_u64() { continue }
+                f.devices.push(device)
+            },
             .Gone { device } => f.devices.retain({ other => other != device }),
             .Answered { .. } => {}
         }

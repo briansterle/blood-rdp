@@ -196,16 +196,33 @@ pub fn Remote.take_asks(mut d: Remote) -> Vec<Vec<u8>> { std.mem.take(mut d.asks
 
 pub fn Remote.is_empty(d: Remote) -> bool { d.shares.is_empty() }
 
+/// Most shared folders kept at a time.
+const MOST_SHARES: u64 = 256
+const LONGEST_SHARE_NAME: u64 = 255
+
+priv fn fit_share_name(base: str, suffix: str) -> str {
+    let limit = LONGEST_SHARE_NAME - suffix.len()
+    let out = ""
+    for c in base.chars() {
+        let piece = ""
+        piece.push_char(c)
+        if out.len() + piece.len() > limit { break }
+        out.push_char(c)
+    }
+    "$out$suffix"
+}
+
 /// Shows another folder.
 fn Remote.add(mut d: Remote, device: u32, wanted: str) {
     d.remove(device)
+    if d.shares.len() >= MOST_SHARES { return }
     let plain = wanted.replace("/", "_").replace("\\", "_").replace("\0", "_")
     let base = if is_showable(plain) { plain } else { "folder" }
     let name = base.clone()
     let count: u64 = 1
     while d.shares.any({ share => share.name == name }) {
         count += 1
-        name = "$base $count"
+        name = fit_share_name(base, " $count")
     }
     d.shares.push(Share { device, name: name.clone(), space: .None })
     let number = d.fresh_number()

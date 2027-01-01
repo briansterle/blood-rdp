@@ -12,7 +12,7 @@ const SMART_CARD_SET: u16 = 5
 const NOT_SUPPORTED: u32 = 0xC000_00BB
 
 /// Most devices that a client may offer at a time.
-const MAX_DEVICES: u32 = 256
+pub const MAX_DEVICES: u32 = 256
 
 const CAN_LIST: u32 = 0x1
 const CAN_SEE: u32 = 0x80
