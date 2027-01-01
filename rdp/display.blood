@@ -19,7 +19,7 @@ pub const MIN_DISPLAY_SIDE: u32 = 200
 pub const MAX_DISPLAY_SIDE: u32 = 8192
 
 /// Upper bound on monitors accepted from a peer.
-const MAX_DISPLAY_MONITORS: u32 = 16
+pub const MAX_DISPLAY_MONITORS: u32 = 16
 
 /// The largest desktop a server of ours makes: one 8K monitor, or four with 4K.
 pub const LARGEST_DESKTOP: Desktop = Desktop { width: 7680, height: 4320 }
@@ -63,20 +63,98 @@ pub fn possible_desktop(width: u32, height: u32) -> Desktop {
     }
 }
 
-/// The desktop that spans all `monitors`, if there are any.
-pub fn desktop_around(monitors: [MonitorLayout]) -> Option<Desktop> {
-    if monitors.len() == 0 { return .None }
-    let (left, top, right, bottom) = (std.i64.MAX, std.i64.MAX, std.i64.MIN, std.i64.MIN)
+/// Largest side of a desktop that spans monitors, by [MS-RDPBCGR].
+const MAX_SPAN: i64 = 32766
+
+/// How wide and high it is from the first of `monitors` to the last. Two may claim to be 2^32 pixels apart.
+priv fn extent(monitors: [MonitorLayout]) -> (i64, i64) {
+    let (left, top) = desktop_origin(monitors)
+    let (width, height): (i64, i64) = (0, 0)
     for m in monitors {
-        left = std.num.min(left, m.left.to_i64())
-        top = std.num.min(top, m.top.to_i64())
-        right = std.num.max(right, m.left.to_i64() + m.width.to_i64())
-        bottom = std.num.max(bottom, m.top.to_i64() + m.height.to_i64())
+        width = std.num.max(width, m.left.to_i64() - left.to_i64() + m.width.to_i64())
+        height = std.num.max(height, m.top.to_i64() - top.to_i64() + m.height.to_i64())
     }
-    // Two monitors may claim to be up to 2^32 pixels apart.
-    let most = MAX_DISPLAY_SIDE.to_i64()
-    .Some(possible_desktop(std.num.min(right - left, most).to_u32(), std.num.min(bottom - top, most).to_u32()))
+    (width, height)
 }
+
+/// The desktop that spans all `monitors`, if RDP can have it.
+pub fn desktop_spanning(monitors: [MonitorLayout]) -> Option<Desktop> {
+    let (width, height) = extent(monitors)
+    if width == 0 || height == 0 || width > MAX_SPAN || height > MAX_SPAN { return .None }
+    .Some(Desktop { width: width.to_u16(), height: height.to_u16() })
+}
+
+/// The desktop of our server that comes closest to spanning all `monitors`, if there are any.
+pub fn desktop_around(monitors: [MonitorLayout]) -> Option<Desktop> {
+    if monitors.is_empty() { return .None }
+    let (width, height) = extent(monitors)
+    .Some(possible_desktop(std.num.min(width, MAX_SPAN).to_u32(), std.num.min(height, MAX_SPAN).to_u32()))
+}
+
+/// The top left corner of what `monitors` span.
+pub fn desktop_origin(monitors: [MonitorLayout]) -> (i32, i32) {
+    if monitors.is_empty() { return (0, 0) }
+    let (left, top) = (std.i32.MAX, std.i32.MAX)
+    for m in monitors {
+        left = std.num.min(left, m.left)
+        top = std.num.min(top, m.top)
+    }
+    (left, top)
+}
+
+/// `monitors` as the graphics pipeline counts them: from the top left corner of the desktop, and not from that of
+/// the primary one.
+pub fn shift_monitors_to_origin(monitors: [MonitorLayout]) -> Vec<MonitorLayout> {
+    let (left, top) = desktop_origin(monitors)
+    [MonitorLayout { left: m.left.wrapping_sub(left), top: m.top.wrapping_sub(top), ..m } for m in monitors]
+}
+
+/// The same if there are several. A single one is as large as the desktop and needs no mention.
+pub fn several_monitors(monitors: [MonitorLayout]) -> Vec<MonitorLayout> { if monitors.len() > 1 { shift_monitors_to_origin(monitors) } else { [] } }
+
+/// Shifts `monitors` so that the primary monitor sits at `(0, 0)` and ensures exactly one is primary.
+pub fn normalize_monitors(monitors: [MonitorLayout]) -> Vec<MonitorLayout> {
+    if monitors.len() == 0 { return [] }
+    let primary_idx: u64 = 0
+    for i in 0..monitors.len() {
+        if monitors[i].flags & DISPLAY_MONITOR_PRIMARY != 0 {
+            primary_idx = i
+            break
+        }
+    }
+    let (bx, by) = (monitors[primary_idx].left, monitors[primary_idx].top)
+    let out: Vec<MonitorLayout> = []
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let size = normalize_desktop(Desktop {
+            width: std.num.clamp(m.width, MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE).to_u16()
+            height: std.num.clamp(m.height, MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE).to_u16()
+        })
+        let w = size.width.to_u32()
+        let h = size.height.to_u32()
+        let phys_w = if m.physical_width > 0 { m.physical_width } else { std.num.clamp((w * 254 + 480) / 960, 10, 10000) }
+        let phys_h = if m.physical_height > 0 { m.physical_height } else { std.num.clamp((h * 254 + 480) / 960, 10, 10000) }
+        let orient = if m.orientation == 90 || m.orientation == 180 || m.orientation == 270 { m.orientation } else { 0 }
+        let scale = std.num.clamp(m.desktop_scale, 100, 500)
+        let dev_scale = if m.device_scale == 140 || m.device_scale == 180 { m.device_scale } else { 100 }
+        out.push(MonitorLayout {
+            flags: if i == primary_idx { DISPLAY_MONITOR_PRIMARY } else { 0 }
+            left: m.left.wrapping_sub(bx)
+            top: m.top.wrapping_sub(by)
+            width: w
+            height: h
+            physical_width: phys_w
+            physical_height: phys_h
+            orientation: orient
+            desktop_scale: scale
+            device_scale: dev_scale
+        })
+    }
+    out
+}
+
+/// Whether `monitors`, counted from the top left corner, span just a desktop of this `size`.
+pub fn monitors_cover(monitors: [MonitorLayout], size: Desktop) -> bool { desktop_origin(monitors) == (0, 0) && desktop_spanning(monitors) == .Some(size) }
 
 /// What a server offers whose largest desktop is `LARGEST_DESKTOP`. Clients multiply the three.
 pub fn DisplayCaps.offered() -> DisplayCaps { DisplayCaps { max_monitors: 4, max_area_a: 3840, max_area_b: 2160 } }

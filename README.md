@@ -37,7 +37,7 @@ Client
 ------
 
     blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
-              [--no-sound] [--microphone] [--no-clipboard]
+              [--all-monitors] [--no-sound] [--microphone] [--no-clipboard]
     blood-rdp FILE.rdp
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
@@ -59,7 +59,9 @@ to support WebSocket, and NTLM, Basic or a token from its web page, which comes 
 the gateway of Windows.
 
 Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
-server, also those that your own desktop would act on, such as Alt+Tab.
+server, also those that your own desktop would act on, such as Alt+Tab. With
+--all-monitors (or `use multimon:i:1` in an .rdp file), the session fills every
+monitor with its own window.
 
 If the network fails, the window stays, with a darker picture, and the client
 connects again until you close it. A gap of some seconds does not end the session

@@ -11,6 +11,9 @@ priv struct RawEvent { priv kind: u32, priv code: i32, priv down: i32, priv x: i
 /// SDL, which must be used from the program's first thread.
 pub extern service Sys {
     priv fn open(title: [u8], width: u32, height: u32, fd: i32, orders: i32, full_screen: bool) -> Option<Handle> = "rw_open"
+    priv fn open_monitors(title: [u8], layout: [i32], spread_w: u32, spread_h: u32, width: u32, height: u32, framed_w: u32, framed_h: u32, fd: i32, orders: i32) -> Option<Handle> = "rw_open_monitors"
+    priv fn set_monitors(w: Handle, layout: [i32], width: u32, height: u32) -> i32 = "rw_set_monitors"
+    priv fn monitors(mut out: [i32]) -> i32 = "rw_monitors"
     priv fn screen_size(mut width: u32, mut height: u32) -> i32 = "rw_screen_size"
     priv fn toggle_full_screen(w: Handle) = "rw_toggle_full_screen"
     priv fn close(w: Handle) = "rw_close"
@@ -52,7 +55,25 @@ pub enum Event {
     Resized { size: rdp.Desktop, scale: u32 },
     /// Recorded microphone audio is waiting to be sent.
     Mic,
+    /// A monitor was plugged in, unplugged, moved or changed mode.
+    DisplaysChanged,
 }
+
+/// A monitor of this computer, and what the server hears of it.
+@derive(Copy, Eq, Show)
+pub struct Display {
+    pub id: u32
+    pub layout: rdp.MonitorLayout
+}
+
+/// Where a monitor is on the local desktop, which may not count in pixels, and how many of them it has.
+@derive(Copy, Eq, Show)
+struct Spot { left: i32, top: i32, width: i32, height: i32, pixel_width: i32, pixel_height: i32 }
+
+/// Whether some place is on both.
+fn Spot.meets(a: Spot, b: Spot) -> bool { overlap(a.left, a.width, b.left, b.width) && overlap(a.top, a.height, b.top, b.height) }
+
+priv fn overlap(a: i32, length: i32, b: i32, other: i32) -> bool { a.to_i64() < b.to_i64() + other.to_i64() && b.to_i64() < a.to_i64() + length.to_i64() }
 
 pub linear struct Window {
     priv handle: Handle
@@ -81,6 +102,113 @@ pub fn Window.open(title: str, size: rdp.Desktop, fd: std.os.BorrowedFd, style: 
     let orders = if style.obey_stdin { 0i32 } else { -1i32 }
     let .Some(handle) = Sys.open(std.bytes.of_str(title), size.width.to_u32(), size.height.to_u32(), fd.raw_fd(), orders, style.full_screen) else { fail .NoDisplay }
     Window { handle, keys: Keys {}, x: 0, y: 0 }
+}
+
+/// How many numbers `Sys.monitors` tells of each.
+const MONITOR_INTS: u64 = 10
+
+/// The monitors of this computer, or those with the numbers in `selected` if there are any. The main one comes
+/// first and is at (0, 0).
+pub fn monitors(selected: [u32]) -> Vec<Display> needs { Sys } {
+    let raw: Vec<i32> = Vec.filled(rdp.MAX_DISPLAY_MONITORS.to_u64() * MONITOR_INTS, 0)
+    let count = std.num.max(Sys.monitors(mut raw), 0).to_u64()
+    let least = rdp.MIN_DISPLAY_SIDE.to_i32()
+    let chosen: Vec<u64> = []
+    for i in 0..count {
+        let at = i * MONITOR_INTS
+        if (!selected.is_empty() && !selected.any({ one => one == i.to_u32() })) || raw[at + 5] < least || raw[at + 6] < least { continue }
+        chosen.push(at)
+    }
+    chosen.sort_by_key({ at => if raw[at + 9] != 0 { 0u64 } else { at + 1 } })
+    let spots: Vec<Spot> = []
+    for at in std.mem.take(mut chosen) {
+        let spot = Spot { left: raw[at + 1], top: raw[at + 2], width: raw[at + 3], height: raw[at + 4], pixel_width: raw[at + 5], pixel_height: raw[at + 6] }
+        // Monitors that show the same are one.
+        if spots.any({ other => other.meets(spot) }) { continue }
+        spots.push(spot)
+        chosen.push(at)
+    }
+    let places = in_pixels(spots)
+    let layouts: Vec<rdp.MonitorLayout> = []
+    for i in 0..chosen.len() {
+        let at = chosen[i]
+        layouts.push(rdp.MonitorLayout {
+            flags: if i == 0 { rdp.DISPLAY_MONITOR_PRIMARY } else { 0 }
+            left: places[i].0
+            top: places[i].1
+            width: raw[at + 5].to_u32()
+            height: raw[at + 6].to_u32()
+            physical_width: 0
+            physical_height: 0
+            orientation: raw[at + 7].to_u32()
+            desktop_scale: raw[at + 8].to_u32()
+            device_scale: 100
+        })
+    }
+    let normalized = rdp.normalize_monitors(layouts)
+    [Display { id: raw[chosen[i]].to_u32(), layout: normalized[i] } for i in 0..chosen.len()]
+}
+
+/// The left and top of each monitor in pixels. Where their scales differ, the local desktop is no help: monitors
+/// that touch there do so here, and none covers another.
+fn in_pixels(spots: [Spot]) -> Vec<(i32, i32)> {
+    let across = pack([(s.left, s.width, s.pixel_width) for s in spots])
+    let down = pack([(s.top, s.height, s.pixel_height) for s in spots])
+    [(across[i], down[i]) for i in 0..spots.len()]
+}
+
+/// The same for one direction, with the start, the length and the pixels of each monitor.
+priv fn pack(spans: [(i32, i32, i32)]) -> Vec<i32> {
+    let order: Vec<u64> = [i for i in 0..spans.len()]
+    order.sort_by_key({ i => spans[i].0 })
+    let out: Vec<i32> = Vec.filled(spans.len(), 0)
+    let first: i64 = if order.is_empty() { 0 } else { spans[order[0]].0.to_i64() }
+    for k in 0..order.len() {
+        let (start, length, pixels) = spans[order[k]]
+        let at: Option<i64> = .None
+        for before in order[..k] {
+            let end = spans[before].0.to_i64() + spans[before].1.to_i64()
+            if end > start.to_i64() { continue }
+            let next = out[before].to_i64() + spans[before].2.to_i64() + scaled(start.to_i64() - end, length, pixels)
+            at = .Some(std.num.max(at ?? next, next))
+        }
+        out[order[k]] = std.num.clamp(at ?? scaled(start.to_i64() - first, length, pixels), 0, FARTHEST).to_i32()
+    }
+    out
+}
+
+/// A distance in the pixels of a monitor that has so many on its length.
+priv fn scaled(distance: i64, length: i32, pixels: i32) -> i64 { distance * pixels.to_i64() / std.num.max(length, 1).to_i64() }
+
+/// Farther away than any desktop of RDP reaches.
+const FARTHEST: i64 = 1_000_000
+
+/// What the shim needs to know of each monitor, and the size of a desktop that spans them.
+priv fn pack_panes(displays: [Display]) -> Option<(Vec<i32>, rdp.Desktop)> {
+    let layouts = [d.layout for d in displays]
+    let size = rdp.desktop_spanning(layouts)?
+    let places = rdp.shift_monitors_to_origin(layouts)
+    let packed: Vec<i32> = []
+    for i in 0..displays.len() {
+        let place = places[i]
+        for number in [displays[i].id.to_i32(), place.left, place.top, place.width.to_i32(), place.height.to_i32()] { packed.push(number) }
+    }
+    .Some((packed, size))
+}
+
+/// Opens a window on each of `displays`, if `size`, which the desktop has, is that of all of them. Otherwise one
+/// of them shows all of it. In a window it would have the size `framed`.
+pub fn Window.open_monitors(title: str, displays: [Display], size: rdp.Desktop, framed: rdp.Desktop, fd: std.os.BorrowedFd, style: Style) -> Window needs { Sys } fails { Error } {
+    let orders = if style.obey_stdin { 0i32 } else { -1i32 }
+    let .Some((packed, spread)) = pack_panes(displays) else { fail .NoDisplay }
+    let .Some(handle) = Sys.open_monitors(std.bytes.of_str(title), packed, spread.width.to_u32(), spread.height.to_u32(), size.width.to_u32(), size.height.to_u32(), framed.width.to_u32(), framed.height.to_u32(), fd.raw_fd(), orders) else { fail .NoDisplay }
+    Window { handle, keys: Keys {}, x: 0, y: 0 }
+}
+
+/// Goes over to other monitors.
+pub fn Window.set_monitors(w: Window, displays: [Display]) needs { Sys } fails { Error } {
+    let .Some((packed, spread)) = pack_panes(displays) else { return }
+    if Sys.set_monitors(w.handle, packed, spread.width.to_u32(), spread.height.to_u32()) != 0 { fail .Lost }
 }
 
 /// The size of the main screen, or `.None` if there is none that RDP can fill.
@@ -235,6 +363,7 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
             }
         }
         12 => events.push(.Mic),
+        13 => events.push(.DisplaysChanged),
         _ => {} // events SDL sends that nothing here uses
     }
     false

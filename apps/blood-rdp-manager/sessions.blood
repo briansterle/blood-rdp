@@ -15,6 +15,7 @@ pub struct Order {
     /// `.None` leaves it to the file.
     pub size: Option<Size>
     pub full_screen: bool = false
+    pub all_monitors: bool = false
     /// Empty lets the computer ask for it on its own logon screen.
     pub password: str
     /// The new certificate that the user agreed to. No other one will do.
@@ -166,6 +167,7 @@ priv fn session_args(order: Order) -> Vec<str> {
         args.push(size.text())
     }
     if order.full_screen { args.push("--full-screen") }
+    if order.all_monitors { args.push("--all-monitors") }
     if order.account is .Some(account) {
         args.push("-u")
         args.push(account.user.clone())

@@ -95,10 +95,18 @@ pub fn push_activation(mut tx: Vec<u8>, sender: Sender, capabilities: Capabiliti
 pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>) -> ClientProgress fails { Error } {
     let ClientHandshake { options, seeds, phase } = move h
     if phase is .Negotiating {
+        let flags = ConnectConfirm.decode_flags(pdu)
         return match ConnectConfirm.decode(pdu)? {
             .Selected(.Legacy) => fail Error.Unsupported { part: .Security },
             .Selected(security) => {
                 options.data.security = security.bits()
+                // Only send monitor blocks when the server allows extended client data.
+                if flags & EXTENDED_CLIENT_DATA_SUPPORTED == 0 {
+                    options.data.monitors.clear()
+                    options.data.early = options.data.early & ~SUPPORTS_MONITOR_LAYOUT
+                } else if options.data.monitors.len() > 1 {
+                    options.data.early = options.data.early | SUPPORTS_MONITOR_LAYOUT
+                }
                 .Secure { handshake: ClientHandshake { options, seeds, phase: .Securing }, security }
             }
             .Refused(refusal) => fail Error.Refused(refusal),

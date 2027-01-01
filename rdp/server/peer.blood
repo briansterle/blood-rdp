@@ -393,8 +393,14 @@ priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64)
 /// does not show the change, so the mark would be lost.
 pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
 
-/// The desktop the client asks for, if it did since the last call.
-pub fn Peer.take_wanted(mut p: Peer) -> Option<rdp.Desktop> { p.pipeline.take_wanted() }
+/// The monitors that the client wants a desktop around, if it asked for one since the last call.
+pub fn Peer.take_wanted(mut p: Peer) -> Option<Vec<rdp.MonitorLayout>> { p.pipeline.take_wanted() }
+
+/// The monitors on which the client shows the desktop, counted from its top left corner. None if it is a single one.
+pub fn Peer.monitors(p: Peer) -> Vec<rdp.MonitorLayout> { p.pipeline.monitors.clone() }
+
+/// The client hears of these with the next `resize`.
+pub fn Peer.set_monitors(mut p: Peer, monitors: [rdp.MonitorLayout]) { p.pipeline.monitors = monitors.to_vec() }
 
 /// Moves the session to a new desktop size, via Reset in the graphics pipeline or
 /// deactivation-reactivation for clients without it.

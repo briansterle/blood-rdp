@@ -21,6 +21,8 @@ pub struct Profile {
     pub routing: str = ""
     pub size: Option<rdp.Desktop> = .None
     pub full_screen: bool = false
+    pub multimon: bool = false
+    pub selected_monitors: Vec<u32> = []
     pub sound: bool = true
     pub microphone: bool = false
     pub clipboard: bool = true
@@ -52,6 +54,8 @@ pub fn Profile.parse(bytes: [u8]) -> Profile {
             "desktopwidth" => width = number,
             "desktopheight" => height = number,
             "screen mode id" => p.full_screen = number == 2,
+            "use multimon" => p.multimon = number != 0,
+            "selectedmonitors" => p.selected_monitors = parse_monitor_list(value),
             "audiomode" => p.sound = number == 0,
             "audiocapturemode" => p.microphone = number != 0,
             "redirectclipboard" => p.clipboard = number != 0,
@@ -65,6 +69,16 @@ pub fn Profile.parse(bytes: [u8]) -> Profile {
         p.size = .Some(rdp.Desktop { width: width.to_u16(), height: height.to_u16() })
     }
     p
+}
+
+priv fn parse_monitor_list(value: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in value.split(",") {
+        let trimmed = part.trim()
+        let parsed: Option<u32> = try std.num.parse_u32(trimmed)
+        if parsed is .Some(idx) && idx < rdp.MAX_DISPLAY_MONITORS && !out.contains(idx) { out.push(idx) }
+    }
+    out
 }
 
 priv fn text_of(bytes: [u8]) -> str {

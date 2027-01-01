@@ -1,0 +1,22 @@
+namespace rdp.window
+
+priv fn spot(left: i32, top: i32, width: i32, height: i32, scale: i32) -> Spot { Spot { left, top, width, height, pixel_width: width * scale, pixel_height: height * scale } }
+
+test "monitors keep their places where the local desktop counts in pixels" {
+    assert in_pixels([spot(0, 0, 2560, 1440, 1), spot(-1920, 200, 1920, 1080, 1), spot(2560, -300, 1080, 1920, 1)]) == [(1920, 300), (0, 500), (4480, 0)]
+    assert in_pixels([spot(0, 0, 1920, 1080, 2), spot(1920, 100, 1920, 1080, 2)]) == [(0, 0), (3840, 200)]
+    assert in_pixels([]).is_empty()
+}
+
+test "monitors that show the same are found" {
+    let main = spot(0, 0, 1920, 1080, 1)
+    assert main.meets(main) && main.meets(spot(0, 0, 1280, 720, 1)) && main.meets(spot(1919, 1079, 800, 600, 1))
+    assert !main.meets(spot(1920, 0, 1920, 1080, 1)) && !main.meets(spot(0, -1080, 1920, 1080, 2))
+}
+
+test "monitors of different scales touch, and none covers another" {
+    // A laptop with two pixels per point, and a monitor with one on either side.
+    assert in_pixels([spot(0, 0, 1920, 1080, 2), spot(1920, 0, 1920, 1080, 1), spot(-1920, 0, 1920, 1080, 1)]) == [(1920, 0), (5760, 0), (0, 0)]
+    // One above the other.
+    assert in_pixels([spot(0, 0, 1920, 1080, 2), spot(0, 1080, 1920, 1080, 1)]) == [(0, 0), (0, 2160)]
+}

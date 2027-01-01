@@ -5,7 +5,7 @@ priv fn sample() -> Library {
         computers: [
             Computer { address: Address { host: "build", port: 3390 }, name: "Build server", account: .Some(Account { user: "ana", domain: "CORP" }), group: "Work", size: .Some(Size { width: 1920, height: 1080 }), favorite: true, last_connected: .Some(1767200000) },
             Computer { address: Address { host: "10.0.0.5" } },
-            Computer { address: Address { host: "desk" }, gateway: .Some(Gateway { host: "gate.example", port: 8443 }) },
+            Computer { address: Address { host: "desk" }, gateway: .Some(Gateway { host: "gate.example", port: 8443 }), all_monitors: true },
         ]
         settings: Settings { look: .Dark, sort: .LastConnected }
     }

@@ -1,0 +1,20 @@
+namespace blood_rdp
+
+priv fn display(id: u32, left: i32, width: u16, height: u16) -> rdp.window.Display {
+    let layout = rdp.MonitorLayout.primary(rdp.Desktop { width, height }, 100)
+    rdp.window.Display { id, layout: rdp.MonitorLayout { left, flags: if left == 0 { layout.flags } else { 0 }, ..layout } }
+}
+
+test "a desktop spans the monitors while there are several" {
+    let window = rdp.MonitorLayout.primary(rdp.Desktop { width: 1280, height: 720 }, 100)
+    let wanted = Wanted { window, displays: [] }
+    assert wanted.monitors() == [window]
+    let (main, side) = (display(1, 0, 2560, 1440), display(2, 2560, 1920, 1080))
+    wanted.follow([main, side])
+    assert wanted.monitors() == [main.layout, side.layout]
+    wanted.follow([side])
+    assert wanted.monitors() == [side.layout]
+    // No desktop of RDP is that wide.
+    wanted.follow([main, display(3, 31000, 1920, 1080)])
+    assert wanted.monitors() == [side.layout]
+}

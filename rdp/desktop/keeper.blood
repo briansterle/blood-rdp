@@ -9,6 +9,7 @@ pub shareable extern service Sys {
     priv fn reap() -> i64 = "rk_reap"
     priv fn signal(pid: u32, number: i32) = "rk_signal"
     priv fn resize(name: [u8], cookie: [u8], width: u32, height: u32) -> i32 = "rk_resize"
+    priv fn set_monitors(name: [u8], cookie: [u8], rects: [i32]) -> i32 = "rk_set_monitors"
 }
 
 /// Why there is no desktop.
@@ -177,4 +178,20 @@ pub fn resize(place: Place, size: rdp.Desktop) needs { Sys } fails { Failed } {
     if Sys.resize(std.bytes.of_str(place.display), place.cookie, size.width.to_u32(), size.height.to_u32()) != 0 {
         fail Failed { reason: "${place.display} does not take the size ${size.width}x${size.height}" }
     }
+}
+
+/// Tells the programs on a desktop of our own which monitors it spans, so that windows fill one of them. None means
+/// a single one.
+pub fn set_monitors(place: Place, monitors: [rdp.MonitorLayout]) needs { Sys } {
+    let packed: Vec<i32> = []
+    for m in monitors {
+        packed.push(m.left)
+        packed.push(m.top)
+        packed.push(m.width.to_i32())
+        packed.push(m.height.to_i32())
+        packed.push(m.physical_width.to_i32())
+        packed.push(m.physical_height.to_i32())
+        packed.push(if m.flags & rdp.DISPLAY_MONITOR_PRIMARY != 0 { 1 } else { 0 })
+    }
+    let _ = Sys.set_monitors(std.bytes.of_str(place.display), place.cookie, packed)
 }

@@ -121,8 +121,9 @@ test "an edit keeps what the form does not show" {
         d.send(.Type { field: .Name, text: "Yak" })
         d.send(.SetSize(.Some(Size { width: 1920, height: 1080 })))
         d.send(.SetFullScreen(true))
+        d.send(.SetAllMonitors(true))
         d.click(SUBMIT_ID)
-        let expected = Computer { name: "Yak", size: .Some(Size { width: 1920, height: 1080 }), full_screen: true, last_connected: .Some(7), ..named("Zebra", true) }
+        let expected = Computer { name: "Yak", size: .Some(Size { width: 1920, height: 1080 }), full_screen: true, all_monitors: true, last_connected: .Some(7), ..named("Zebra", true) }
         assert saved().computers[0] == expected
     }
 }

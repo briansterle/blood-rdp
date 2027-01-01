@@ -117,8 +117,9 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
                     form_row(mut v, "size", "Resolution", skin) { mut v =>
                         pop_up(mut v, "input", "Resolution", if e.size is .Some(size) { size_label(size) } else { "Default (${size_label(s.settings.size)})" }, .Size, skin)
                     }
-                    v.col("full", ui.Box { pad: ui.Insets { left: FORM_LABEL_W + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.col("full", ui.Box { gap: 4.0, pad: ui.Insets { left: FORM_LABEL_W + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                         tick(mut v, "screen", "Start in full screen", e.full_screen, skin, .SetFullScreen(!e.full_screen))
+                        tick(mut v, "monitors", "Use all monitors", e.all_monitors, skin, .SetAllMonitors(!e.all_monitors))
                         v.row("hint", ui.Box { pad: ui.Insets { left: 25.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                             words(mut v, "text", "Ctrl+Alt+Enter leaves it and comes back.", 11.5, ui.FACE_REGULAR, c.soft)
                         }
