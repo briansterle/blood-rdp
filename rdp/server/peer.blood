@@ -88,6 +88,9 @@ pub linear struct Peer {
     pub visible: bool
 }
 
+/// How long a client may take to say anything at all. That needs no human.
+const HELLO_MS: u64 = 10_000
+
 /// Takes a fresh TCP connection through security and the handshake. If `options` ask for a login,
 /// `lookup` gives a password hash by user and domain.
 pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc, rdp.tls.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
@@ -164,7 +167,7 @@ const COMPUTER: str = "BLOOD-RDP"
 /// Settles on a security protocol in plaintext.
 priv fn greet(fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline) -> (rdp.ServerHandshake, rdp.tls.Tls, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let rx = std.bytes.Bytes.new()
-    let len = rdp.link.read_plain_pdu(fd, mut rx, deadline)?
+    let len = rdp.link.read_plain_pdu(fd, mut rx, deadline.within(HELLO_MS))?
     // A client speaks TLS only after the confirm, so nothing may follow the request yet.
     if len != rx.len() { fail rdp.Error.Malformed { part: .Negotiation } }
     let tx: Vec<u8> = []

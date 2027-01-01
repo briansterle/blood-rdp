@@ -49,6 +49,11 @@ pub fn Deadline.after(limit_ms: u64) -> Deadline needs { std.sys.Clock } {
     Deadline { timer: std.time.Timer.start(), limit_ms }
 }
 
+/// This deadline, or `limit_ms` from now if that is sooner.
+pub fn Deadline.within(d: Deadline, limit_ms: u64) -> Deadline needs { std.sys.Clock } {
+    if d.timer.elapsed_ms() + limit_ms < d.limit_ms { Deadline.after(limit_ms) } else { d }
+}
+
 priv fn Deadline.remaining_ns(d: Deadline) -> u64 needs { std.sys.Clock } fails { Error } {
     let spent = d.timer.elapsed_ms()
     if spent >= d.limit_ms { fail Error.TimedOut }

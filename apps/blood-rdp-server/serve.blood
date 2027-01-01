@@ -1,9 +1,9 @@
 /// The loops that serve one client. Both sleep until there is something to do.
 namespace blood_rdp_server
 
-/// What a client cost.
+/// What a client cost, and whether it got past the login.
 @derive(Copy)
-priv struct Totals { frames: u64 = 0, bytes: u64 = 0 }
+priv struct Totals { frames: u64 = 0, bytes: u64 = 0, is_in: bool = false }
 
 const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
 const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
