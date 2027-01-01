@@ -1,7 +1,7 @@
 /// The app without a screen: real inputs on the real window, with the outside world in memory.
 namespace blood_rdp_manager
 
-priv const FOLDER: str = if std.os.target() is .Windows { "/config\\blood-rdp" } else { "/config/blood-rdp" }
+priv const FOLDER: str = std.path.join("/config", "blood-rdp")
 priv const CONFIG_VARIABLE: str = if std.os.target() is .Windows { "APPDATA" } else { "XDG_CONFIG_HOME" }
 priv const ITEMS: ui.Id = ui.key("root").child("menu").child("place").child("rows")
 
@@ -482,7 +482,8 @@ test "a damaged list is kept aside and the user is told" {
         std.sys.Fs.make_dir_all(FOLDER)?
         std.sys.write_text("$FOLDER/computers.json", "{\"computers\": [{\"addr")?
         let (state, folder) = load(Machine {})
-        assert folder == .Some(FOLDER) && state.notice.contains("computers.damaged-1.json")
+        assert folder == .Some(FOLDER)
+        assert state.notice.contains("computers.damaged-1.json")
         let d = Desk.open(state, folder)
         d.send(.Add)
         d.write("studio")

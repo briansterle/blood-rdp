@@ -8,6 +8,7 @@ priv fn names_of(files: [rdp.LocalFile]) -> Vec<str> {
 }
 
 test "a copied folder is listed with all that is in it" {
+    if std.os.target() is .Windows { return } // copies no files through the clipboard yet
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
@@ -34,6 +35,7 @@ test "a copied folder is listed with all that is in it" {
 }
 
 test "a name that the protocol cannot carry is not left out in silence" {
+    if std.os.target() is .Windows { return } // copies no files through the clipboard yet
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()

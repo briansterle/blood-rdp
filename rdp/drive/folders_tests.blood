@@ -127,7 +127,7 @@ test "lists show files and folders that fit, and no links" {
         defer root.close_quiet()
         playground(root)?
         std.sys.Fs.write(root.join("share/.hidden")?, [])?
-        std.sys.Fs.write(root.join("share/back\\slash")?, [])?
+        if !(std.os.target() is .Windows) { std.sys.Fs.write(root.join("share/back\\slash")?, [])? }
         let f = Folders.new()
         defer f.close()
         f.add("work", root.join("share")?, false)?

@@ -5,7 +5,7 @@ test "paths are split at both kinds of slashes" {
     assert split_path("/dir//a.txt/")? == ["dir", "a.txt"]
     assert split_path("")?.is_empty()
     assert split_path("\\")?.is_empty()
-    assert split_path("..a\\b..\\...")? == ["..a", "b..", "..."]
+    assert split_path_on("..a\\b..\\...", false)? == ["..a", "b..", "..."]
 }
 
 test "no path leads up or is out of proportion" {
