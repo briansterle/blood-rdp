@@ -13,5 +13,9 @@ Package {
             c_sources: ["h264_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-Wl,-rpath,/opt/homebrew/lib"]
+        }
     }
 }
