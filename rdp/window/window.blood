@@ -16,7 +16,7 @@ pub extern service Sys {
     priv fn show(w: Handle, pixels: [u32], x: u32, y: u32, width: u32, height: u32) -> i32 = "rw_show"
     priv fn point(w: Handle, pixels: [u32], width: u32, height: u32, hot_x: u32, hot_y: u32) = "rw_point"
     priv fn hide_pointer(w: Handle) = "rw_hide_pointer"
-    priv fn rearm(w: Handle) = "rw_rearm"
+    priv fn listen(w: Handle, room: i32) = "rw_listen"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
     priv fn clipboard_len(w: Handle, limit: u64) -> i64 = "rw_clipboard_len"
     priv fn clipboard_copy(w: Handle, mut out: [u8]) -> u64 = "rw_clipboard_copy"
@@ -30,7 +30,7 @@ pub enum Error { NoDisplay, Lost }
 @derive(Copy, Eq, Show)
 pub enum Event {
     Quit,
-    /// The session's socket can be read. Call `listen_again` once it has been.
+    /// The session's socket can be read, or has room again. Call `listen` once it has been seen to.
     Readable,
     Input(rdp.Input),
     /// The window must be drawn again.
@@ -79,7 +79,8 @@ pub fn Window.point(w: Window, pointer: rdp.Pointer) needs { Sys } {
     }
 }
 
-pub fn Window.listen_again(w: Window) needs { Sys } { Sys.rearm(w.handle) }
+/// Waits for the next data on the socket, and with `room` also until it takes more.
+pub fn Window.listen(w: Window, room: bool) needs { Sys } { Sys.listen(w.handle, if room { 1 } else { 0 }) }
 
 /// Returns the local clipboard text if there is one within `rdp.MAX_CLIPBOARD_TEXT`.
 pub fn Window.clipboard(w: Window) -> Option<str> needs { Sys } {
@@ -97,9 +98,9 @@ pub fn Window.set_clipboard(w: Window, text: str) needs { Sys } {
     Sys.set_clipboard(w.handle, std.bytes.of_str(text))
 }
 
-/// Sleeps until something happens, then appends everything that has.
-pub fn Window.wait(mut w: Window, mut events: Vec<Event>) needs { Sys } {
-    let timeout: i32 = -1
+/// Appends everything that has happened. Sleeps until something does, unless there is `other_work`.
+pub fn Window.wait(mut w: Window, mut events: Vec<Event>, other_work: bool) needs { Sys } {
+    let timeout: i32 = if other_work { 0 } else { -1 }
     let raw = RawEvent { kind: 0, code: 0, down: 0, x: 0, y: 0, locks: 0 }
     while Sys.next(w.handle, timeout, mut raw) != 0 {
         timeout = 0

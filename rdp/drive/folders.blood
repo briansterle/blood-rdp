@@ -1,0 +1,152 @@
+/// Shared folders, and the files that the server has open in them.
+namespace rdp.drive
+
+pub shareable extern service Sys {
+    priv fn room(folder: i32, mut total: u64, mut free: u64) -> i32 = "rd_room"
+    /// `std.os.ftruncate` wants to own the file, which stays in a list here.
+    priv fn cut(file: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+}
+
+/// Most files open at a time, in all folders. Programs may have 1024 on most systems.
+pub const MAX_OPEN: u64 = 512
+
+const FILE_TYPE: u16 = 0o170000
+const REGULAR: u16 = 0o100000
+const DIRECTORY: u16 = 0o040000
+const OWNER_WRITES: u32 = 0o200
+const ANYONE_WRITES: u32 = 0o222
+
+/// Bytes of names that are read from the disk at once.
+const LIST_CHUNK: u64 = 32 * 1024
+
+/// The largest offset that a file can have.
+const LAST_OFFSET: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+priv linear struct Share { root: std.os.DirFd, name: str, writable: bool }
+
+priv linear enum Body { File(std.os.Fd), Folder(std.os.DirFd) }
+
+/// A list that the server reads name by name. The two names that every folder has come first.
+priv struct Listing { cursor: std.os.DirCursor, buffer: std.bytes.Bytes, pattern: Option<str>, dots: u64, empty: bool }
+
+/// Something that the server has open.
+priv linear struct Handle {
+    id: u32
+    device: u32
+    body: Body
+    names: Vec<str>
+    listing: Listing
+    /// Goes away when it is closed.
+    doomed: bool
+}
+
+pub linear struct Folders {
+    priv shares: Vec<Share>
+    priv handles: Vec<Handle>
+    priv last: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// It is not a folder, or may not be read.
+    Unusable,
+}
+
+pub fn Folders.new() -> Folders { Folders { shares: Vec.new_linear(), handles: Vec.new_linear(), last: 0 } }
+
+/// Shares the folder at `path`. Requests name it by its place, counted from 1.
+pub fn Folders.add(mut f: Folders, name: str, path: str, writable: bool) needs { std.os.Libc } fails { Error } {
+    let root = std.os.DirFd.open_dir(path) catch { _ => fail .Unusable }
+    f.shares.push_linear(Share { root, name: name.clone(), writable })
+}
+
+/// Closes what the server has open, for a server that has forgotten it. Nothing is deleted.
+pub fn Folders.forget(mut f: Folders) needs { std.os.Libc } {
+    let handles = std.mem.replace(mut f.handles, Vec.new_linear())
+    handles.drain_with() { move h => drop_handle(move h) }
+}
+
+pub fn Folders.close(move f: Folders) needs { std.os.Libc } {
+    let Folders { shares, handles, .. } = move f
+    handles.drain_with() { move h => drop_handle(move h) }
+    shares.drain_with() { move share =>
+        let Share { root, .. } = move share
+        root.close_quiet()
+    }
+}
+
+priv fn drop_handle(move h: Handle) needs { std.os.Libc } {
+    let Handle { body, .. } = move h
+    match move body {
+        .File(file) => std.os.close_quiet(move file),
+        .Folder(folder) => folder.close_quiet(),
+    }
+}
+
+/// Does what the server asks of a shared folder, and says how it went.
+pub fn Folders.answer(mut f: Folders, device: u32, file: u32, action: rdp.DriveAction) -> rdp.DriveReply needs { std.os.Libc, Sys } {
+    f.handle(device, file, action) catch {
+        std.os.Errno { code } => .Failed(reason(code)),
+        why => .Failed(why),
+    }
+}
+
+priv fn Folders.handle(mut f: Folders, device: u32, file: u32, action: rdp.DriveAction) -> rdp.DriveReply needs { std.os.Libc, Sys } fails { rdp.DriveFailure, std.os.Errno } {
+    if device == 0 || device.to_u64() > f.shares.len_linear() { fail .Other }
+    let at = device.to_u64() - 1
+    match action {
+        .Open(want) => return f.open(device, want)?,
+        .QueryVolume(_) => return .Volume(volume(f.shares[at])?),
+        .Lock | .Control => return .Done, // nobody else has the file
+        .Watch | .Unknown => fail .NotSupported,
+        .Broken => fail .BadRequest,
+        .Close | .Read { .. } | .Write { .. } | .Query(_) | .Change(_) | .List { .. } => {}
+    }
+    let .Some(i) = f.find(device, file) else { fail .BadHandle }
+    match action {
+        .Close => {
+            let h = f.handles.swap_remove(i) catch { _ => fail .BadHandle }
+            finish(f.shares[at], move h)?
+            .Done
+        }
+        .Read { offset, length } => .Data { bytes: read(f.handles[i].body, offset, length.to_u64())? },
+        .Query(_) => .Facts(f.handles[i].facts()?),
+        .List { pattern, .. } => next_entry(mut f.handles[i], pattern)?,
+        .Write { .. } | .Change(_) if !f.shares[at].writable => fail .Denied,
+        .Write { offset, data } => {
+            write(f.handles[i].body, offset, data)?
+            .Written { length: data.len().to_u32() }
+        }
+        .Change(change) => {
+            make_change(f.shares[at], mut f.handles[i], change)?
+            .Done
+        }
+        _ => fail .NotSupported,
+    }
+}
+
+priv fn Folders.find(f: Folders, device: u32, id: u32) -> Option<u64> {
+    for i in 0..f.handles.len_linear() {
+        if f.handles[i].id == id && f.handles[i].device == device { return .Some(i) }
+    }
+    .None
+}
+
+/// Numbers come back only after all others, so that an old one does not soon mean a new file.
+priv fn Folders.fresh_number(f: Folders) -> u32 {
+    let number = f.last
+    loop {
+        number = if number == 0xFFFF_FFFF { 1 } else { number + 1 }
+        if !f.handles.any({ h => h.id == number }) { return number }
+        continue()
+    }
+}
+
+priv fn Folders.open(mut f: Folders, device: u32, want: rdp.DriveOpen) -> rdp.DriveReply needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    if f.handles.len_linear() >= MAX_OPEN { fail .TooManyFiles }
+    let names = split_path(want.path)?
+    let body = open_body(f.shares[device.to_u64() - 1], names, want)?
+    f.last = f.fresh_number()
+    f.handles.push_linear(Handle { id: f.last, device, body, names, listing: Listing.new(.None), doomed: want.delete_on_close })
+    .Opened { file: f.last }
+}

@@ -2,6 +2,7 @@
 Package {
     name: "blood-rdp"
     entry: "blood_rdp.main"
+    ffi: Ffi {} // to open files relative to a shared folder
     deps: [
         Dep { name: "rdp" },
         Dep { name: "rdp.codec" },
@@ -10,6 +11,7 @@ Package {
         Dep { name: "rdp.nla" },
         Dep { name: "rdp.link", allow_ffi: true, caps: [.Net, .Random] },
         Dep { name: "rdp.client", allow_ffi: true, caps: [.Net, .Random] },
+        Dep { name: "rdp.drive", allow_ffi: true },
         Dep { name: "rdp.window", allow_ffi: true, caps: [.Tty] },
         Dep { name: "image", source: .Blood, caps: [] },
     ]

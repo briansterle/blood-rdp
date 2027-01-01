@@ -10,20 +10,21 @@ const COMPRESSED_CHUNK: u32 = 0x0020_0000
 
 /// Appends `message`, split over as many chunks as it needs.
 pub fn push_message(mut out: Vec<u8>, from: Sender, channel: ChannelId, message: [u8]) {
+    let start = push_chunk(mut out, from, channel, message, 0)
+    while start < message.len() { start = push_chunk(mut out, from, channel, message, start) }
+}
+
+/// Appends the chunk of `message` that begins at `start`, and returns where the next one does. Other
+/// PDUs may go in between, but nothing else on the same channel.
+pub fn push_chunk(mut out: Vec<u8>, from: Sender, channel: ChannelId, message: [u8], start: u64) -> u64 requires start <= message.len() {
     let total = message.len()
-    let start: u64 = 0
-    loop {
-        let size = std.num.min(total - start, MAX_CHUNK)
-        let last = start + size == total
-        let at = begin_send(mut out, from.side, from.user, channel)
-        out.push_u32_le(total.to_u32())
-        out.push_u32_le((if start == 0 { FIRST_CHUNK } else { 0 }) | (if last { LAST_CHUNK } else { 0 }))
-        out.push_bytes(message[start..start + size])
-        end_send(mut out, at)
-        start += size
-        if last { return }
-        continue()
-    }
+    let end = std.num.min(total, start + MAX_CHUNK)
+    let at = begin_send(mut out, from.side, from.user, channel)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le((if start == 0 { FIRST_CHUNK } else { 0 }) | (if end == total { LAST_CHUNK } else { 0 }))
+    out.push_bytes(message[start..end])
+    end_send(mut out, at)
+    end
 }
 
 /// Puts the chunks of one channel back together.

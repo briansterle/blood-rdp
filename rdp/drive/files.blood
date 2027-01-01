@@ -1,0 +1,308 @@
+/// The work on single files and folders. All of it starts at the descriptor of a shared folder and
+/// takes one name at a time without following links, so nothing that changes on the disk meanwhile
+/// can lead out of the folder.
+namespace rdp.drive
+
+/// Opens the folder that holds the last of `names`.
+priv fn enter(root: std.os.DirFd, names: Vec<str>) -> std.os.DirFd needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let at = root.open_dir_at(".")?
+    for i in 1..names.len() {
+        let next = at.open_dir_at_nofollow_bytes(names[i - 1]) catch {
+            std.os.Errno { code } => {
+                at.close_quiet()
+                fail if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { .NoSuchPath } else { reason(code) }
+            }
+        }
+        at.close_quiet()
+        at = next
+    }
+    at
+}
+
+/// What a name stands for, if it exists. Links, devices and pipes are not for the server.
+priv fn look(parent: std.os.DirFd, name: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let stat = parent.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        e => fail e,
+    }
+    if !is_file(stat) && !is_folder(stat) { fail .Denied }
+    .Some(stat)
+}
+
+priv fn is_file(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == REGULAR }
+priv fn is_folder(stat: std.sys.CStat) -> bool { std.sys.stat_mode(stat) & FILE_TYPE == DIRECTORY }
+
+fn open_body(share: Share, names: Vec<str>, want: rdp.DriveOpen) -> Body needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let replaces = want.how is .Supersede | .Overwrite | .OverwriteOrCreate
+    if (want.writes || want.delete_on_close || replaces) && !share.writable { fail .Denied }
+    if names.is_empty() {
+        if want.how == .Create { fail .Exists }
+        if want.kind == .File || replaces { fail .IsDirectory }
+        if want.delete_on_close { fail .Denied }
+        return .Folder(share.root.open_dir_at(".")?)
+    }
+    let name = names[names.len() - 1]
+    let parent = enter(share.root, names)?
+    defer parent.close_quiet()
+    let .Some(found) = look(parent, name)? else {
+        if want.how is .Open | .Overwrite { fail .NoSuchFile }
+        if !share.writable { fail .Denied }
+        if want.kind != .Directory { return .File(open_file(parent, name, want, true, std.os.O_CREAT | std.os.O_EXCL)?) }
+        parent.mkdir_at_bytes(name, 0o777)?
+        return .Folder(parent.open_dir_at_nofollow_bytes(name)?)
+    }
+    if want.how == .Create { fail .Exists }
+    if is_folder(found) {
+        if want.kind == .File || replaces { fail .IsDirectory }
+        return .Folder(parent.open_dir_at_nofollow_bytes(name)?)
+    }
+    if want.kind == .Directory { fail .NotDirectory }
+    let file = open_file(parent, name, want, share.writable, 0)?
+    if replaces {
+        std.os.ftruncate(mut file, 0) catch {
+            e => {
+                std.os.close_quiet(move file)
+                fail e
+            }
+        }
+    }
+    .File(file)
+}
+
+priv fn open_file(parent: std.os.DirFd, name: str, want: rdp.DriveOpen, writable: bool, extra: i32) -> std.os.Fd needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    // Whatever takes the name in the meantime must neither be followed nor make us wait.
+    let flags = extra | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let replaces = want.how is .Supersede | .Overwrite | .OverwriteOrCreate
+    let access = if want.probes && writable || (want.writes || replaces) && want.reads {
+        std.os.O_RDWR
+    } else if want.writes || replaces {
+        std.os.O_WRONLY
+    } else {
+        std.os.O_RDONLY
+    }
+    let file = parent.open_at_bytes(name, access | flags, 0o666) catch {
+        std.os.Errno { code } if want.probes && !want.writes && !replaces && reason(code) == .Denied => parent.open_at_bytes(name, std.os.O_RDONLY | flags, 0o666)?,
+        e => fail e,
+    }
+    let fine = (try file.fstat()) is .Ok(stat) && is_file(stat)
+    if !fine {
+        std.os.close_quiet(move file)
+        fail .Denied
+    }
+    file
+}
+
+/// Closes a file, and deletes it if the server asked for that.
+fn finish(share: Share, move h: Handle) needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let stat = try h.stat()
+    let (doomed, names) = (h.doomed, std.mem.take(mut h.names))
+    drop_handle(move h)
+    if !doomed { return }
+    let opened = stat?
+    let parent = enter(share.root, names)?
+    defer parent.close_quiet()
+    let name = names[names.len() - 1]
+    check_same(parent, name, opened)?
+    parent.unlink_at_bytes(name, if is_folder(opened) { std.os.AT_REMOVEDIR } else { 0 })?
+}
+
+/// Fails if the name has gone to another file since it was opened.
+priv fn check_same(parent: std.os.DirFd, name: str, stat: std.sys.CStat) needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let .Some(now) = look(parent, name)? else { fail .NoSuchFile }
+    if std.sys.stat_ino(now) != std.sys.stat_ino(stat) || std.sys.stat_dev(now) != std.sys.stat_dev(stat) { fail .NoSuchFile }
+}
+
+fn read(body: Body, offset: u64, length: u64) -> Vec<u8> needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let .File(file) = body else { fail .IsDirectory }
+    if length > rdp.MAX_DRIVE_IO || offset > LAST_OFFSET { fail .BadRequest }
+    let size = std.sys.stat_size(file.fstat()?).to_u64()
+    let out: Vec<u8> = []
+    if offset >= size { return out }
+    out.resize_u8(std.num.min(length, size - offset), 0)
+    let got: u64 = 0
+    while got < out.len() {
+        let some = file.pread(mut out[got..], offset + got)?
+        if some == 0 { break } // cut short meanwhile
+        got += some
+    }
+    out.truncate(got)
+    out
+}
+
+fn write(body: Body, offset: u64, data: [u8]) needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let .File(file) = body else { fail .IsDirectory }
+    if offset > LAST_OFFSET - data.len() { fail .BadRequest }
+    let done: u64 = 0
+    while done < data.len() {
+        let some = file.pwrite(data[done..], offset + done)?
+        if some == 0 { fail .Full }
+        done += some
+    }
+}
+
+priv fn Handle.stat(h: Handle) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    match h.body {
+        .File(file) => file.fstat()?,
+        .Folder(folder) => folder.borrow_dir().as_fd().fstat()?,
+    }
+}
+
+priv fn Handle.raw(h: Handle) -> i32 {
+    match h.body {
+        .File(file) => file.borrow().raw_fd(),
+        .Folder(folder) => folder.borrow_dir().raw_fd(),
+    }
+}
+
+fn Handle.facts(h: Handle) -> rdp.FileFacts needs { std.os.Libc } fails { std.os.Errno } {
+    let hidden = !h.names.is_empty() && h.names[h.names.len() - 1].starts_with(".")
+    rdp.FileFacts { hidden, doomed: h.doomed, ..facts_of(h.stat()?) }
+}
+
+priv fn facts_of(stat: std.sys.CStat) -> rdp.FileFacts {
+    let folder = is_folder(stat)
+    let written = ticks(std.sys.stat_mtime(stat))
+    rdp.FileFacts {
+        size: if folder { 0 } else { std.sys.stat_size(stat).to_u64() }
+        allocated: if folder { 0 } else { std.sys.stat_blocks(stat).to_u64().wrapping_mul(512) }
+        links: std.num.min(std.sys.stat_nlink(stat), 0xFFFF_FFFF).to_u32()
+        created: if std.sys.stat_birth(stat) is .Some(birth) { ticks(birth) } else { written }
+        accessed: ticks(std.sys.stat_atime(stat))
+        written
+        changed: ticks(std.sys.stat_ctime(stat))
+        directory: folder
+        read_only: std.sys.stat_mode(stat).to_u32() & OWNER_WRITES == 0
+    }
+}
+
+priv fn ticks(time: std.os.Timespec) -> u64 { rdp.windows_time(time.sec, time.nsec) }
+
+fn volume(share: Share) -> rdp.VolumeFacts needs { std.os.Libc, Sys } fails { rdp.DriveFailure, std.os.Errno } {
+    let folder = share.root.borrow_dir().as_fd()
+    let (total, free) = (0u64, 0u64)
+    if Sys.room(folder.raw_fd(), mut total, mut free) < 0 { fail .Other }
+    let stat = folder.fstat()?
+    rdp.VolumeFacts {
+        label: share.name.clone()
+        serial: std.sys.stat_dev(stat).to_u32()
+        created: facts_of(stat).created
+        total
+        free
+        read_only: !share.writable
+    }
+}
+
+fn make_change(share: Share, mut h: Handle, change: rdp.FileChange) needs { std.os.Libc, Sys } fails { rdp.DriveFailure, std.os.Errno } {
+    match change {
+        .Basic { accessed, written, read_only } => {
+            if read_only is .Some(wanted) {
+                let mode = std.sys.stat_mode(h.stat()?).to_u32() & 0o7777
+                let now = mode & OWNER_WRITES == 0
+                if wanted != now { std.os.fchmod(h.raw(), if wanted { mode & ~ANYONE_WRITES } else { mode | OWNER_WRITES })? }
+            }
+            if accessed is .Some(_) || written is .Some(_) {
+                std.os.futimens(h.raw(), std.os.FileTimes { access: timespec(accessed), modified: timespec(written) })?
+            }
+        }
+        .Size { bytes } => resize(h, bytes)?,
+        .Allocation { bytes } => if bytes < h.facts()?.size { resize(h, bytes)? },
+        .Delete { yes } => {
+            if h.names.is_empty() { fail .Denied }
+            if yes && (h.body is .Folder(folder)) && !is_empty(folder)? { fail .NotEmpty }
+            h.doomed = yes
+        }
+        .Rename { path, replace } => {
+            let target = split_path(path)?
+            if h.names.is_empty() || target.is_empty() { fail .Denied }
+            let from = enter(share.root, h.names)?
+            defer from.close_quiet()
+            let name = h.names[h.names.len() - 1]
+            check_same(from, name, h.stat()?)?
+            let to = enter(share.root, target)?
+            defer to.close_quiet()
+            let other = target[target.len() - 1]
+            if (look(to, other)? is .Some(_)) && !replace { fail .Exists }
+            from.rename_at_bytes(name, to, other)?
+            h.names = target
+        }
+    }
+}
+
+priv fn resize(h: Handle, bytes: u64) needs { Sys } fails { rdp.DriveFailure, std.os.Errno } {
+    if bytes > LAST_OFFSET { fail .BadRequest }
+    if h.body is .Folder(_) { fail .IsDirectory }
+    let _ = Sys.cut(h.raw(), bytes.to_i64())?
+}
+
+priv fn timespec(time: Option<u64>) -> std.os.Timespec {
+    let .Some(ticks) = time else { return std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }
+    let (sec, nsec) = rdp.unix_time(ticks)
+    std.os.Timespec { sec, nsec }
+}
+
+priv fn is_empty(folder: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    // Another descriptor, as the list of this one may be half read.
+    let again = folder.open_dir_at(".")?
+    defer again.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    cursor.next(again, mut buffer, LIST_CHUNK)? is .None
+}
+
+/// The next name of a list, which starts again with a new `pattern`.
+fn next_entry(mut h: Handle, pattern: Option<str>) -> rdp.DriveReply needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    if pattern is .Some(text) { h.rewind(last_part(text)?)? }
+    let .Folder(folder) = h.body else { fail .NotDirectory }
+    let .Some(wanted) = h.listing.pattern else { fail .NoMoreFiles }
+    while h.listing.dots < 2 {
+        let name = if h.listing.dots == 0 { "." } else { ".." }
+        h.listing.dots += 1
+        // Both look like the folder itself, as what is above a shared folder is nobody's business.
+        if fits(wanted, name) {
+            let own = facts_of(h.stat()?)
+            return h.listing.found(name, own)
+        }
+    }
+    while h.listing.cursor.next(folder, mut h.listing.buffer, LIST_CHUNK)? is .Some(raw) {
+        let .Ok(name) = try std.text.from_utf8_slice(h.listing.buffer.view_range(raw.name_off, raw.name_off + raw.name_len)) else { continue }
+        if name.contains("\\") || !fits(wanted, name) { continue }
+        let .Ok(stat) = try folder.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) else { continue } // gone already
+        if !is_file(stat) && !is_folder(stat) { continue }
+        return h.listing.found(name, rdp.FileFacts { hidden: name.starts_with("."), ..facts_of(stat) })
+    }
+    fail if h.listing.empty { .NoSuchFile } else { .NoMoreFiles }
+}
+
+fn Listing.new(move pattern: Option<str>) -> Listing {
+    Listing { cursor: std.os.DirCursor.new(), buffer: std.bytes.Bytes.new(), pattern, dots: 0, empty: true }
+}
+
+priv fn Listing.found(mut l: Listing, name: str, facts: rdp.FileFacts) -> rdp.DriveReply {
+    l.empty = false
+    .Entry { name: name.clone(), facts }
+}
+
+priv fn Handle.rewind(mut h: Handle, move pattern: str) needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
+    let .Folder(folder) = h.body else { fail .NotDirectory }
+    let fresh = folder.open_dir_at(".")?
+    match move std.mem.replace(mut h.body, .Folder(fresh)) {
+        .File(old) => std.os.close_quiet(move old),
+        .Folder(old) => old.close_quiet(),
+    }
+    h.listing = Listing.new(.Some(pattern))
+}
+
+fn reason(code: i32) -> rdp.DriveFailure {
+    if code == std.os.ENOENT { return .NoSuchFile }
+    if code == std.os.EEXIST { return .Exists }
+    if code == std.os.ENOTDIR { return .NotDirectory }
+    if code == std.os.EISDIR { return .IsDirectory }
+    if code == std.os.ENOTEMPTY { return .NotEmpty }
+    if code == std.os.ENOSPC || code == std.os.EFBIG { return .Full }
+    if code == std.os.EMFILE || code == std.os.ENFILE { return .TooManyFiles }
+    if code == std.os.EXDEV { return .OtherVolume }
+    if code == std.os.ENAMETOOLONG { return .BadName }
+    if code == std.os.EINVAL { return .BadRequest }
+    if code == std.os.EACCES || code == std.os.EPERM || code == std.os.EROFS || code == std.os.ELOOP || code == std.os.EBADF { return .Denied }
+    .Other
+}

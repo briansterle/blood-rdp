@@ -12,6 +12,8 @@ priv struct Cli {
     @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") timeout: u64
     @cli.Command(help: "accept a changed server certificate and remember it") replace_pin: bool
     @cli.Command(help: "disable sound playback") no_sound: bool
+    @cli.Command(value_name: "NAME=FOLDER", help: "share a folder with the server; may be given again") drive: Vec<str>
+    @cli.Command(help: "let the server only read the shared folders") drive_read_only: bool
 }
 
 /// A problem to report to the user.
@@ -35,15 +37,20 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
     image.png_encode(image.Image { w: source.width.to_u32(), h: source.height.to_u32(), pixels })?
 }
 
+/// What the client asks for. What it does not want, the server does not even hear of.
+priv fn channels(args: Cli) -> Vec<rdp.ChannelRequest> {
+    let wanted = [rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL }, rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL }]
+    if args.screenshot is .Some(_) { return wanted }
+    // Windows keeps silent about folders if the channel for sound is missing.
+    if !args.no_sound || !args.drive.is_empty() { wanted.push(rdp.ChannelRequest { name: rdp.SOUND_CHANNEL }) }
+    if !args.drive.is_empty() { wanted.push(rdp.ChannelRequest { name: rdp.DRIVE_CHANNEL }) }
+    wanted
+}
+
 /// Connects, unless the server's certificate changed since it was first seen.
 priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
-    let channels: Vec<rdp.ChannelRequest> = [
-        rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL },
-        rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL },
-    ]
-    if !args.no_sound { channels.push(rdp.ChannelRequest { name: rdp.SOUND_CHANNEL }) }
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
@@ -52,7 +59,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
             height: size.height
             name: "blood-rdp"
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
-            channels
+            channels: channels(args)
         }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
@@ -94,6 +101,31 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
     std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
 }
 
+/// Opens the folders to share, and returns their names.
+priv fn open_folders(args: Cli, mut folders: rdp.drive.Folders) -> Vec<str> needs { std.os.Libc } fails { Stop } {
+    let names: Vec<str> = []
+    for drive in args.drive {
+        let .Ok(std.text.Pair { before: name, after: path }) = try drive.split_once("=") else { fail Stop { message: "--drive must be NAME=FOLDER" } }
+        if name.is_empty() || names.contains(name) { fail Stop { message: "each --drive needs a name of its own" } }
+        folders.add(name, path, !args.drive_read_only) catch { _ => fail Stop { message: "cannot open the folder $path" } }
+        names.push(name.clone())
+    }
+    names
+}
+
+/// Does one thing that the server wants of the shared folders.
+priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys } fails { rdp.link.Error, rdp.Error } {
+    match client.next_errand() {
+        .Some(.Forget) => folders.forget(),
+        .Some(.Ask { message }) => {
+            let request = rdp.DriveRequest.decode(message)?
+            client.answer(request.answer(folders.answer(request.device, request.file, request.action)))
+        }
+        .None => {}
+    }
+    client.send_answers()?
+}
+
 /// How long a server may take to change its size before it is asked again.
 const RESIZE_MS: u64 = 1000
 
@@ -122,15 +154,21 @@ priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Aud
 }
 
 /// Runs the session in a window until the user closes it or the server ends it.
-priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+    let folders = rdp.drive.Folders.new()
+    defer folders.close()
+    let names = open_folders(args, mut folders)?
     let client = connect(args)?
     defer client.close()
+    if !names.is_empty() { client.share(names, "blood-rdp")? }
+    let waits_for_room = false
     let size = client.session.desktop
     // The size of the window, and the one the server was last asked for.
     let (wanted, asked) = (rdp.MonitorLayout.primary(size, 100), rdp.MonitorLayout.primary(size, 100))
     let waiting = std.time.Timer.start()
     let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
     defer window.close()
+    if args.no_sound { client.refuse_sound() }
     let audio: Option<rdp.window.Audio> = if args.no_sound { .None } else { rdp.window.Audio.open() }
     defer {
         if move audio is .Some(a) { a.close() }
@@ -158,7 +196,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
         events.clear()
         input.clear()
-        window.wait(mut events)
+        window.wait(mut events, client.has_errand())
         for event in events {
             match event {
                 .Quit => return,
@@ -175,7 +213,12 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         if events.contains(.Readable) {
             client.pump_ready()?
             handle_sound(mut client, audio)?
-            window.listen_again()
+        }
+        // Files come last, in short turns.
+        if client.has_errand() { run_errand(mut client, mut folders)? }
+        if events.contains(.Readable) || client.is_full() != waits_for_room {
+            waits_for_room = client.is_full()
+            window.listen(waits_for_room)
         }
     }
 }
@@ -187,7 +230,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys } {
+    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         try {
             match args.screenshot {

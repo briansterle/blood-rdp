@@ -17,6 +17,7 @@ pub linear struct Client {
     priv sound: rdp.Sound
     priv sound_via_dvc: bool
     priv sound_events: Vec<rdp.SoundEvent>
+    priv sharing: Sharing
     pub session: rdp.Session
     pub screen: Screen
     /// The server's stated reason for closing, if it gave one.
@@ -100,6 +101,7 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
         sound: rdp.Sound.new(.Client)
         sound_via_dvc: false
         sound_events: []
+        sharing: Sharing.new(.None, [], "")
         session
         screen
         reason: 0
@@ -203,6 +205,12 @@ pub fn Client.take_pointer(mut c: Client) -> Option<rdp.Pointer> { std.mem.take(
 /// New clipboard text from the server, if any arrived since the last call.
 pub fn Client.take_clipboard(mut c: Client) -> Option<str> { std.mem.take(mut c.copied) }
 
+/// Leaves the server's offers of sound unanswered, so that it sends none.
+pub fn Client.refuse_sound(mut c: Client) {
+    c.sound_channel = .None
+    c.pipeline.sound_enabled = false
+}
+
 /// Pending audio events decoded from `rdpsnd` or `AUDIO_PLAYBACK_DVC`.
 pub fn Client.take_sound(mut c: Client) -> Vec<rdp.SoundEvent> { std.mem.take(mut c.sound_events) }
 
@@ -279,6 +287,7 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
             let whole = try c.sound_joiner.take(payload)
             if whole is .Ok(.Some(message)) { c.on_sound_message(message, false) }
         }
+        .Data { channel, payload } if c.sharing.channel == .Some(channel) => c.sharing.receive(payload),
         _ => {} // other channels are not used yet
     }
 }

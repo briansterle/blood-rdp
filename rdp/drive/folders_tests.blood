@@ -1,0 +1,352 @@
+namespace rdp.drive
+
+/// What a server asks when it opens a file to read it.
+priv fn reading(path: str) -> rdp.DriveOpen {
+    rdp.DriveOpen { path: path.clone(), reads: true, writes: false, probes: false, how: .Open, kind: .Any, delete_on_close: false }
+}
+
+priv fn writing(path: str, how: rdp.Disposition) -> rdp.DriveOpen {
+    rdp.DriveOpen { writes: true, how, ..reading(path) }
+}
+
+priv fn Folders.ask(mut f: Folders, move want: rdp.DriveOpen) -> u32 needs { std.os.Libc, Sys } fails { rdp.DriveFailure } {
+    match f.answer(1, 0, .Open(want)) {
+        .Opened { file } => file,
+        .Failed(why) => fail why,
+        _ => fail .Other,
+    }
+}
+
+/// The names in a folder, without the two that all folders have.
+priv fn Folders.names_in(mut f: Folders, path: str, pattern: str) -> Vec<str> needs { std.os.Libc, Sys } fails { rdp.DriveFailure } {
+    let folder = f.ask(reading(path))?
+    let names: Vec<str> = []
+    let next: Option<str> = .Some("$path\\$pattern")
+    while f.answer(1, folder, .List { layout: .BothDirectory, pattern: next }) is .Entry { name, .. } {
+        next = .None
+        if name != "." && name != ".." { names.push(name.clone()) }
+    }
+    assert f.answer(1, folder, .Close) == .Done
+    names.sort()
+    names
+}
+
+/// A folder to share, next to a secret that must stay out of reach.
+priv fn playground(root: std.r#test.TempDir) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root.join("share/dir")?)?
+    std.sys.Fs.make_dir_all(root.join("outside")?)?
+    std.sys.Fs.write(root.join("share/a.txt")?, b"blood".to_vec())?
+    std.sys.Fs.write(root.join("share/dir/b.txt")?, b"deep".to_vec())?
+    std.sys.Fs.write(root.join("outside/secret")?, b"secret".to_vec())?
+    std.sys.Fs.symlink("../outside", root.join("share/out")?)?
+    std.sys.Fs.symlink("../outside/secret", root.join("share/link")?)?
+    std.sys.Fs.symlink("a.txt", root.join("share/inner")?)?
+}
+
+test "files are made, written, read, renamed and deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+
+        let file = f.ask(writing("\\dir\\new.bin", .Create))?
+        assert f.answer(1, file, .Write { offset: 0, data: b"one two" }) == .Written { length: 7 }
+        assert f.answer(1, file, .Write { offset: 10, data: b"!" }) == .Written { length: 1 }
+        assert f.answer(1, file, .Read { offset: 4, length: 100 }) == .Data { bytes: b"two\0\0\0!".to_vec() }
+        assert f.answer(1, file, .Read { offset: 11, length: 5 }) == .Data { bytes: [] }
+        assert f.answer(1, file, .Read { offset: 1 << 40, length: 5 }) == .Data { bytes: [] }
+        let .Facts(facts) = f.answer(1, file, .Query(.Standard)) else { fail rdp.DriveFailure.Other }
+        assert facts.size == 11 && !facts.directory && !facts.doomed && facts.links == 1
+        assert f.answer(1, file, .Change(.Size { bytes: 3 })) == .Done
+        assert f.answer(1, file, .Change(.Allocation { bytes: 9000 })) == .Done
+        assert f.answer(1, file, .Read { offset: 0, length: 100 }) == .Data { bytes: b"one".to_vec() }
+        assert f.answer(1, file, .Change(.Rename { path: "\\renamed.bin", replace: false })) == .Done
+        assert f.answer(1, file, .Close) == .Done
+        assert std.sys.Fs.read(root.join("share/renamed.bin")?)? == b"one"
+        assert !std.sys.Fs.exists(root.join("share/dir/new.bin")?)?
+
+        // xrdp opens a file again without the right to delete it, and then does so.
+        let again = f.ask(reading("renamed.bin"))?
+        assert f.answer(1, again, .Change(.Delete { yes: true })) == .Done
+        let .Facts(last) = f.answer(1, again, .Query(.Standard)) else { fail rdp.DriveFailure.Other }
+        assert last.doomed
+        assert f.answer(1, again, .Close) == .Done
+        assert !std.sys.Fs.exists(root.join("share/renamed.bin")?)?
+        assert f.answer(1, again, .Close) == .Failed(.BadHandle)
+    }
+}
+
+test "each way to open a file treats new and old ones as it should" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        for how in [rdp.Disposition.Supersede, .Open, .Create, .OpenOrCreate, .Overwrite, .OverwriteOrCreate] {
+            std.sys.Fs.write(root.join("share/a.txt")?, b"blood".to_vec())?
+            let old = try f.ask(writing("a.txt", how))
+            let left = std.sys.Fs.read(root.join("share/a.txt")?)?.len()
+            match how {
+                .Create => {
+                    assert old == .Err(.Exists)
+                    assert left == 5
+                }
+                .Open | .OpenOrCreate => assert (old is .Ok(_)) && left == 5,
+                _ => assert (old is .Ok(_)) && left == 0,
+            }
+            let fresh = try f.ask(writing("fresh $how", how))
+            assert (fresh is .Ok(_)) == !(how is .Open | .Overwrite)
+            if fresh is .Err(why) { assert why == .NoSuchFile }
+        }
+        assert (try f.ask(writing("none\\a", .Create))) == .Err(.NoSuchPath)
+        assert (try f.ask(writing("a.txt\\a", .Create))) == .Err(.NoSuchPath)
+        assert (try f.ask(writing("dir", .Overwrite))) == .Err(.IsDirectory)
+    }
+}
+
+test "lists show files and folders that fit, and no links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        std.sys.Fs.write(root.join("share/.hidden")?, [])?
+        std.sys.Fs.write(root.join("share/back\\slash")?, [])?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, false)?
+        assert f.names_in("", "*")? == [".hidden", "a.txt", "dir"]
+        assert f.names_in("", "A.*")? == ["a.txt"]
+        assert f.names_in("dir", "*")? == ["b.txt"]
+        for i in 0..2000u64 { std.sys.Fs.write(root.join("share/dir/a rather long name, so that one chunk is not enough $i")?, [])? }
+        assert f.names_in("dir", "*")?.len() == 2001
+
+        let folder = f.ask(reading("\\"))?
+        assert f.answer(1, folder, .List { layout: .Names, pattern: .None }) == .Failed(.NoMoreFiles)
+        assert f.answer(1, folder, .List { layout: .Names, pattern: .Some("\\nothing") }) == .Failed(.NoSuchFile)
+        let .Entry { name, facts } = f.answer(1, folder, .List { layout: .Names, pattern: .Some("\\*") }) else { fail rdp.DriveFailure.Other }
+        assert name == "." && facts.directory
+        let .Entry { name: second, .. } = f.answer(1, folder, .List { layout: .Names, pattern: .None }) else { fail rdp.DriveFailure.Other }
+        assert second == ".."
+        let .Entry { name: hidden, facts: about } = f.answer(1, folder, .List { layout: .Names, pattern: .Some("\\.hid*") }) else { fail rdp.DriveFailure.Other }
+        assert hidden == ".hidden" && about.hidden && !about.directory
+        assert f.answer(1, folder, .List { layout: .Names, pattern: .None }) == .Failed(.NoMoreFiles)
+        assert f.answer(1, folder, .Read { offset: 0, length: 1 }) == .Failed(.IsDirectory)
+
+        let file = f.ask(reading("a.txt"))?
+        assert f.answer(1, file, .List { layout: .Names, pattern: .Some("\\*") }) == .Failed(.NotDirectory)
+    }
+}
+
+test "nothing outside the folder can be reached" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let secret = root.join("outside/secret")?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        for path in ["..\\outside\\secret", "../outside/secret", "\\dir\\..\\..\\outside\\secret", "..", "\\..", secret.clone(), "link", "inner", "out", "out\\secret", "\\out/secret"] {
+            for how in [rdp.Disposition.Open, .OpenOrCreate, .Create, .Overwrite, .Supersede] {
+                for kind in [rdp.FileKind.Any, .File, .Directory] {
+                    assert (try f.ask(rdp.DriveOpen { kind, ..writing(path, how) })) is .Err(_)
+                    assert (try f.ask(rdp.DriveOpen { kind, how, ..reading(path) })) is .Err(_)
+                }
+            }
+        }
+        assert std.sys.Fs.read(secret)? == b"secret"
+
+        // The same for the new name of a file.
+        let file = f.ask(writing("a.txt", .Open))?
+        for path in ["..\\gone", "\\out\\gone", "..\\outside\\secret", "link", "out", "", "\\"] {
+            assert f.answer(1, file, .Change(.Rename { path: path.clone(), replace: true })) is .Failed(_)
+        }
+        assert std.sys.Fs.exists(root.join("share/a.txt")?)?
+        assert std.sys.Fs.read(secret)? == b"secret"
+
+        // The shared folder itself stays.
+        let top = f.ask(reading(""))?
+        assert f.answer(1, top, .Change(.Delete { yes: true })) == .Failed(.Denied)
+        assert f.answer(1, top, .Change(.Rename { path: "b", replace: true })) == .Failed(.Denied)
+        assert (try f.ask(rdp.DriveOpen { delete_on_close: true, ..reading("") })) is .Err(_)
+    }
+}
+
+test "a folder that turns into a link meanwhile leads nowhere" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        let file = f.ask(writing("dir\\b.txt", .Open))?
+        let folder = f.ask(reading("dir"))?
+        std.sys.Fs.rename(root.join("share/dir")?, root.join("share/was")?)?
+        std.sys.Fs.symlink("../outside", root.join("share/dir")?)?
+        std.sys.Fs.write(root.join("outside/b.txt")?, b"not yours".to_vec())?
+
+        // What was open is still the old file, wherever it is now.
+        assert f.answer(1, file, .Read { offset: 0, length: 9 }) == .Data { bytes: b"deep".to_vec() }
+        let .Entry { name, .. } = f.answer(1, folder, .List { layout: .Names, pattern: .Some("\\dir\\b*") }) else { fail rdp.DriveFailure.Other }
+        assert name == "b.txt"
+        assert f.answer(1, file, .Change(.Rename { path: "stolen", replace: true })) == .Failed(.NoSuchPath)
+        assert f.answer(1, file, .Change(.Delete { yes: true })) == .Done
+        assert f.answer(1, file, .Close) == .Failed(.NoSuchPath)
+        assert std.sys.Fs.read(root.join("outside/b.txt")?)? == b"not yours"
+        assert std.sys.Fs.read(root.join("share/was/b.txt")?)? == b"deep"
+
+        // A new file under the old name is not the one to delete.
+        let first = f.ask(rdp.DriveOpen { delete_on_close: true, ..reading("a.txt") })?
+        std.sys.Fs.rename(root.join("share/a.txt")?, root.join("share/b.txt")?)?
+        std.sys.Fs.write(root.join("share/a.txt")?, b"new".to_vec())?
+        assert f.answer(1, first, .Close) == .Failed(.NoSuchFile)
+        assert std.sys.Fs.read(root.join("share/a.txt")?)? == b"new"
+    }
+}
+
+test "devices cannot be opened and are not listed" {
+    provide { std.os.Libc, Sys } {
+        let f = Folders.new()
+        defer f.close()
+        f.add("dev", "/dev", false)?
+        assert (try f.ask(reading("null"))) == .Err(.Denied)
+        assert f.names_in("", "null")?.is_empty()
+    }
+}
+
+test "a folder shared for reading only stays as it is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, false)?
+        for how in [rdp.Disposition.Supersede, .Open, .Create, .OpenOrCreate, .Overwrite, .OverwriteOrCreate] {
+            assert (try f.ask(writing("a.txt", how))) == .Err(.Denied)
+            assert (try f.ask(writing("new", how))) == .Err(.Denied)
+        }
+        assert (try f.ask(rdp.DriveOpen { how: .Overwrite, ..reading("a.txt") })) == .Err(.Denied)
+        assert (try f.ask(rdp.DriveOpen { how: .OpenOrCreate, kind: .Directory, ..reading("new") })) == .Err(.Denied)
+        assert (try f.ask(rdp.DriveOpen { delete_on_close: true, ..reading("a.txt") })) == .Err(.Denied)
+
+        let file = f.ask(rdp.DriveOpen { probes: true, ..reading("a.txt") })?
+        assert f.answer(1, file, .Read { offset: 0, length: 9 }) == .Data { bytes: b"blood".to_vec() }
+        assert f.answer(1, file, .Write { offset: 0, data: b"x" }) == .Failed(.Denied)
+        for change in [
+            rdp.FileChange.Size { bytes: 0 }, .Allocation { bytes: 0 }, .Delete { yes: true }, .Rename { path: "b", replace: true },
+            .Basic { accessed: .Some(1), written: .Some(1), read_only: .Some(true) },
+        ] {
+            assert f.answer(1, file, .Change(change.clone())) == .Failed(.Denied)
+        }
+        assert f.answer(1, file, .Close) == .Done
+        assert std.sys.Fs.read(root.join("share/a.txt")?)? == b"blood"
+        let .Volume(volume) = f.answer(1, 0, .QueryVolume(.Attribute)) else { fail rdp.DriveFailure.Other }
+        assert volume.read_only && volume.label == "work" && volume.total > volume.free && volume.free > 0
+    }
+}
+
+test "times and the mark against writing can be set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        let file = f.ask(reading("a.txt"))?
+        let then = rdp.windows_time(1_000_000_000, 500)
+        assert f.answer(1, file, .Change(.Basic { accessed: .None, written: .Some(then), read_only: .Some(true) })) == .Done
+        let .Facts(facts) = f.answer(1, file, .Query(.Basic)) else { fail rdp.DriveFailure.Other }
+        assert facts.written == then && facts.accessed != then && facts.read_only
+        assert f.answer(1, file, .Change(.Basic { accessed: .Some(then), written: .None, read_only: .Some(false) })) == .Done
+        let .Facts(after) = f.answer(1, file, .Query(.Basic)) else { fail rdp.DriveFailure.Other }
+        assert after.written == then && after.accessed == then && !after.read_only
+    }
+}
+
+test "only empty folders are deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        let full = f.ask(reading("dir"))?
+        assert f.answer(1, full, .Change(.Delete { yes: true })) == .Failed(.NotEmpty)
+        assert f.answer(1, full, .Close) == .Done
+        let made = f.ask(rdp.DriveOpen { kind: .Directory, how: .Create, ..reading("dir\\empty") })?
+        assert f.answer(1, made, .Change(.Delete { yes: true })) == .Done
+        assert f.answer(1, made, .Close) == .Done
+        assert f.names_in("dir", "*")? == ["b.txt"]
+    }
+}
+
+test "a server can have only so many files open, and a new start closes them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        f.add("other", root.join("share")?, true)?
+        let first = f.ask(rdp.DriveOpen { delete_on_close: true, ..reading("a.txt") })?
+        assert f.answer(2, first, .Read { offset: 0, length: 1 }) == .Failed(.BadHandle)
+        for _ in 1..MAX_OPEN { let _ = f.ask(reading("a.txt"))? }
+        assert (try f.ask(reading("a.txt"))) == .Err(.TooManyFiles)
+        f.forget()
+        assert f.answer(1, first, .Close) == .Failed(.BadHandle)
+        // A restart is no reason to delete.
+        assert f.ask(reading("a.txt"))? != first
+    }
+}
+
+test "no request traps, whatever it says" (seed: u64, mut tape: std.Tape) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.new()?
+        defer root.close_quiet()
+        playground(root)?
+        let f = Folders.new()
+        defer f.close()
+        f.add("work", root.join("share")?, true)?
+        let numbers = [0u64, 1, 5, 4096, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF]
+        let paths = ["", "a.txt", "dir", "dir\\b.txt", "..", "out", "link", "new", "dir\\new", "\0"]
+        for _ in 0..300 {
+            let n = numbers[tape.pick(7)]
+            let path = paths[tape.pick(10)].clone()
+            let yes = tape.pick(2) == 0
+            let action: rdp.DriveAction = match tape.pick(12) {
+                0 | 1 | 2 => .Open(rdp.DriveOpen {
+                    path
+                    reads: yes
+                    writes: tape.pick(2) == 0
+                    probes: tape.pick(3) == 0
+                    how: [rdp.Disposition.Supersede, .Open, .Create, .OpenOrCreate, .Overwrite, .OverwriteOrCreate][tape.pick(6)]
+                    kind: [rdp.FileKind.Any, .File, .Directory][tape.pick(3)]
+                    delete_on_close: tape.pick(6) == 0
+                }),
+                3 => .Close,
+                4 => .Read { offset: n, length: numbers[tape.pick(7)].to_u32() },
+                5 => .Write { offset: n, data: b"bytes" },
+                6 => .Query(.Standard),
+                7 => .Change(.Rename { path, replace: yes }),
+                8 => .Change(if yes { .Delete { yes } } else { .Basic { accessed: .Some(n), written: .Some(n), read_only: .Some(yes) } }),
+                // Some file systems take the largest size, and others do not.
+                9 => .Change(if yes { .Size { bytes: n } } else { .Allocation { bytes: n } }),
+                10 => .List { layout: .Names, pattern: if yes { .Some(path) } else { .None } },
+                _ => .QueryVolume(.Size),
+            }
+            let reply = f.answer(tape.pick(3).to_u32(), tape.pick(40).to_u32(), action)
+            if reply is .Data { bytes } { assert bytes.len() <= rdp.MAX_DRIVE_IO }
+        }
+        assert std.sys.Fs.read(root.join("outside/secret")?)? == b"secret"
+    }
+}

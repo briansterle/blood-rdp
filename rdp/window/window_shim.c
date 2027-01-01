@@ -1,9 +1,11 @@
 /* A window over SDL 3, for one thread. A helper thread watches the session's socket and turns
  * "readable" into an SDL event, so the caller sleeps in one place and wakes for either at once. */
 #include <SDL3/SDL.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED };
 
@@ -27,33 +29,51 @@ typedef struct rw_window {
     uint32_t socket_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
-    SDL_Semaphore *rearm;
-    SDL_AtomicInt stop;
+    SDL_AtomicInt wants; /* what the watcher waits for */
+    int wake[2];         /* a pipe that tells it of a change */
     int fd;
     char *clip;
     size_t clip_len;
 } rw_window;
 
+enum { WANT_DATA = 1, WANT_ROOM = 2, WANT_END = 4 };
+
 static int SDLCALL watch(void *data) {
     rw_window *w = data;
-    while (!SDL_GetAtomicInt(&w->stop)) {
-        struct pollfd p = {.fd = w->fd, .events = POLLIN};
-        if (poll(&p, 1, 200) == 0) continue;
+    for (;;) {
+        int wants = SDL_GetAtomicInt(&w->wants);
+        if (wants & WANT_END) return 0;
+        struct pollfd p[2] = {{.fd = w->wake[0], .events = POLLIN}, {.fd = wants ? w->fd : -1}};
+        if (wants & WANT_DATA) p[1].events |= POLLIN;
+        if (wants & WANT_ROOM) p[1].events |= POLLOUT;
+        if (poll(p, 2, -1) < 0) continue;
+        if (p[0].revents) {
+            char old[64];
+            while (read(w->wake[0], old, sizeof old) > 0) {}
+            continue;
+        }
+        /* Quiet until the caller has looked at the socket. */
+        if (!SDL_CompareAndSwapAtomicInt(&w->wants, wants, 0)) continue;
         SDL_Event e;
         SDL_zero(e);
         e.type = w->socket_event;
         SDL_PushEvent(&e);
-        SDL_WaitSemaphore(w->rearm); /* quiet until the caller has read the socket */
     }
-    return 0;
+}
+
+static void want(rw_window *w, int wants) {
+    SDL_SetAtomicInt(&w->wants, wants);
+    /* A full pipe has woken the watcher already. */
+    if (write(w->wake[1], "", 1) < 0) return;
 }
 
 void rw_close(rw_window *w) {
     if (!w) return;
-    SDL_SetAtomicInt(&w->stop, 1);
-    if (w->rearm) SDL_SignalSemaphore(w->rearm);
-    if (w->watcher) SDL_WaitThread(w->watcher, NULL);
-    if (w->rearm) SDL_DestroySemaphore(w->rearm);
+    if (w->watcher) {
+        want(w, WANT_END);
+        SDL_WaitThread(w->watcher, NULL);
+    }
+    for (int i = 0; i < 2; i++) if (w->wake[i] >= 0) close(w->wake[i]);
     if (w->cursor) SDL_DestroyCursor(w->cursor);
     if (w->texture) SDL_DestroyTexture(w->texture);
     if (w->renderer) SDL_DestroyRenderer(w->renderer);
@@ -116,12 +136,18 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
     w->fd = fd;
+    w->wake[0] = w->wake[1] = -1;
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
     w->socket_event = SDL_RegisterEvents(1);
-    w->rearm = SDL_CreateSemaphore(0);
+    if (pipe(w->wake) != 0) { rw_close(w); return NULL; }
+    for (int i = 0; i < 2; i++) {
+        fcntl(w->wake[i], F_SETFL, O_NONBLOCK);
+        fcntl(w->wake[i], F_SETFD, FD_CLOEXEC);
+    }
+    SDL_SetAtomicInt(&w->wants, WANT_DATA);
     w->watcher = SDL_CreateThread(watch, "rdp-socket", w);
-    if (!w->rearm || !w->watcher) { rw_close(w); return NULL; }
+    if (!w->watcher) { rw_close(w); return NULL; }
     return w;
 }
 
@@ -169,8 +195,8 @@ void rw_point(rw_window *w, const uint32_t *pixels, size_t count, uint32_t width
 
 void rw_hide_pointer(rw_window *w) { (void)w; SDL_HideCursor(); }
 
-/* Call after reading the socket, to hear about the next data. */
-void rw_rearm(rw_window *w) { SDL_SignalSemaphore(w->rearm); }
+/* Call after looking at the socket, to hear about the next data, and about room to send if asked. */
+void rw_listen(rw_window *w, int32_t room) { want(w, room ? WANT_DATA | WANT_ROOM : WANT_DATA); }
 
 static int32_t clamp(float v, int limit) { return v < 0 ? 0 : v >= (float)limit ? limit - 1 : (int32_t)v; }
 

@@ -42,6 +42,14 @@ It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
 progressive), ClearCodec and planar pictures, and plain bitmaps from older
 servers.
 
+    blood-rdp HOST -u NAME --drive NAME=FOLDER [--drive NAME=FOLDER]... [--drive-read-only]
+
+shares folders with the server, so that files can be copied both ways. Windows
+shows them in the Explorer, and xrdp in ~/thinclient_drives, where names have at
+most 8 characters. The server can read, change and delete everything in these
+folders, or only read with --drive-read-only. It cannot get out of them: links
+are not followed and not shown.
+
 blood-rdp-manager is a window with your saved computers. It starts blood-rdp,
 which has to be in the same folder or in PATH, for each one you open.
 
@@ -66,7 +74,9 @@ Limits
 The server needs X11 and resizes the session when the screen changes size. The
 clipboard carries plain text only (UTF-16LE, up to 1 MiB). The client hears
 what the server's default output plays, if PulseAudio or PipeWire runs there.
-There is no microphone, and no drive or printer sharing.
+The client shares folders, but blood-rdp-server does not show the folders of its
+clients. Shared folders have been tried with xrdp, not yet with Windows. There is
+no microphone and no printer sharing.
 
 
 License

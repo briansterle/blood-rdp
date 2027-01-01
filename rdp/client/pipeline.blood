@@ -27,7 +27,7 @@ linear struct Pipeline {
     /// Latest resize asked before the server sent display control caps.
     priv pending_resize: Option<rdp.MonitorLayout>
     /// Dynamic audio playback channel (`AUDIO_PLAYBACK_DVC`), when enabled.
-    priv sound_enabled: bool
+    sound_enabled: bool
     priv sound_channel: Option<u32>
     priv sound_parts: Vec<u8>
     priv sound_expected: u64

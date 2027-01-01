@@ -1,0 +1,503 @@
+/// What the server asks of a shared folder, and how the answers look on the wire ([MS-RDPEFS] 2.2.3.3, 2.2.3.4).
+namespace rdp
+
+const IRP_OPEN: u32 = 0
+const IRP_CLOSE: u32 = 2
+const IRP_READ: u32 = 3
+const IRP_WRITE: u32 = 4
+const IRP_QUERY: u32 = 5
+const IRP_CHANGE: u32 = 6
+const IRP_QUERY_VOLUME: u32 = 0xA
+const IRP_DIRECTORY: u32 = 0xC
+const IRP_CONTROL: u32 = 0xE
+const IRP_LOCK: u32 = 0x11
+
+/// The two kinds of `IRP_DIRECTORY`.
+const LIST_DIRECTORY: u32 = 1
+const WATCH_DIRECTORY: u32 = 2
+
+// What a server wants to do with a file that it opens. Each generic bit stands for several others.
+const CAN_READ: u32 = 0x1 | 0x20 | 0x8000_0000 | 0x2000_0000 | 0x1000_0000
+const CAN_WRITE: u32 = 0x2 | 0x4 | 0x4000_0000 | 0x1000_0000
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000
+
+const WANTS_DIRECTORY: u32 = 0x1
+const WANTS_FILE: u32 = 0x40
+const DELETE_ON_CLOSE: u32 = 0x1000
+
+const ATTRIBUTE_READ_ONLY: u32 = 0x1
+const ATTRIBUTE_HIDDEN: u32 = 0x2
+const ATTRIBUTE_DIRECTORY: u32 = 0x10
+const ATTRIBUTE_ARCHIVE: u32 = 0x20
+
+/// Case matters, case is kept, and names are Unicode.
+const VOLUME_FLAGS: u32 = 1 | 2 | 4
+const VOLUME_READ_ONLY: u32 = 0x0008_0000
+const LONGEST_NAME: u32 = 255
+/// Windows allows 32767 UTF-16 units.
+const LONGEST_PATH: u64 = 65536
+const SECTOR: u32 = 512
+const SECTORS_PER_UNIT: u32 = 8
+
+/// One request, which has to be answered even if it makes no sense.
+@derive(Eq)
+pub struct DriveRequest {
+    /// The place of the folder in the names that were announced, counted from 1.
+    pub device: u32
+    /// The number that answered `Open`.
+    pub file: u32
+    pub action: DriveAction
+    priv completion: u32
+    priv major: u32
+    /// The length field of a change, which its answer repeats.
+    priv echo: u32
+}
+
+@derive(Eq)
+pub enum DriveAction {
+    Open(DriveOpen),
+    Close,
+    Read { offset: u64, length: u32 },
+    Write { offset: u64, data: [u8] },
+    Query(FileQuery),
+    Change(FileChange),
+    QueryVolume(VolumeQuery),
+    /// Gives one name after another. `pattern` starts a new list: a folder, and a name with wildcards.
+    List { layout: ListLayout, pattern: Option<str> },
+    /// Wants to hear of changes in a folder.
+    Watch,
+    Lock,
+    Control,
+    Unknown,
+    /// Cut short, or with a value that does not exist.
+    Broken,
+}
+
+/// Names start at the shared folder, with `\` or `/` between them.
+@derive(Eq, Show)
+pub struct DriveOpen {
+    pub path: str
+    pub reads: bool
+    pub writes: bool
+    /// Wants whatever is allowed, and will find out what that is.
+    pub probes: bool
+    pub how: Disposition
+    pub kind: FileKind
+    pub delete_on_close: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Disposition { Supersede, Open, Create, OpenOrCreate, Overwrite, OverwriteOrCreate }
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Any, File, Directory }
+
+@derive(Copy, Eq, Show)
+pub enum FileQuery { Basic, Standard, AttributeTag }
+
+@derive(Eq, Show)
+pub enum FileChange {
+    /// `None` leaves a value as it is. Times are as in `FileFacts`.
+    Basic { accessed: Option<u64>, written: Option<u64>, read_only: Option<bool> },
+    Rename { path: str, replace: bool },
+    /// Whether the file goes away when it is closed.
+    Delete { yes: bool },
+    Size { bytes: u64 },
+    /// Room to set aside. What is beyond it is cut off.
+    Allocation { bytes: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum VolumeQuery { Volume, Size, Device, Attribute, FullSize }
+
+@derive(Copy, Eq, Show)
+pub enum ListLayout { Directory, FullDirectory, BothDirectory, Names }
+
+/// An answer. Each action but `Query`, `QueryVolume`, `List`, `Open`, `Read` and `Write` takes `Done`.
+@derive(Eq, Show)
+pub enum DriveReply {
+    Failed(DriveFailure),
+    Done,
+    Opened { file: u32 },
+    Data { bytes: Vec<u8> },
+    Written { length: u32 },
+    Facts(FileFacts),
+    Entry { name: str, facts: FileFacts },
+    Volume(VolumeFacts),
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriveFailure {
+    NoMoreFiles,
+    NoSuchFile,
+    /// A folder on the way to the file is missing.
+    NoSuchPath,
+    BadHandle,
+    BadRequest,
+    BadName,
+    Exists,
+    Denied,
+    NotEmpty,
+    IsDirectory,
+    NotDirectory,
+    Full,
+    TooManyFiles,
+    OtherVolume,
+    NotSupported,
+    Other,
+}
+
+/// Times count 100 ns from 1601, as `windows_time` makes them.
+@derive(Copy, Eq, Show)
+pub struct FileFacts {
+    pub size: u64 = 0
+    pub allocated: u64 = 0
+    pub links: u32 = 1
+    pub created: u64 = 0
+    pub accessed: u64 = 0
+    pub written: u64 = 0
+    pub changed: u64 = 0
+    pub directory: bool = false
+    pub read_only: bool = false
+    pub hidden: bool = false
+    /// Goes away when it is closed.
+    pub doomed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct VolumeFacts {
+    pub label: str
+    pub serial: u32 = 0
+    pub created: u64 = 0
+    /// In bytes.
+    pub total: u64 = 0
+    pub free: u64 = 0
+    pub read_only: bool = false
+}
+
+const EPOCH_GAP: i64 = 11_644_473_600
+/// The year 30828, where Windows stops.
+const LAST_SECOND: i64 = 910_692_730_085
+
+pub fn windows_time(seconds: i64, nanos: i64) -> u64 {
+    let s = std.num.max(std.num.min(seconds, LAST_SECOND - 1), 0 - EPOCH_GAP) + EPOCH_GAP
+    let n = std.num.max(std.num.min(nanos, 999_999_999), 0)
+    s.to_u64() * 10_000_000 + n.to_u64() / 100
+}
+
+/// Seconds from 1970, and nanoseconds.
+pub fn unix_time(ticks: u64) -> (i64, i64) {
+    ((ticks / 10_000_000).to_i64() - EPOCH_GAP, (ticks % 10_000_000 * 100).to_i64())
+}
+
+pub fn DriveRequest.decode(message: [u8]) -> DriveRequest fails { Error } {
+    let r = Reader.new(message)
+    r.skip(4)?
+    let device = r.u32_le()?
+    let file = r.u32_le()?
+    let completion = r.u32_le()?
+    let major = r.u32_le()?
+    let minor = r.u32_le()?
+    let echo = if major == IRP_CHANGE && r.remaining() >= 8 {
+        let ahead = r
+        ahead.skip(4)?
+        ahead.u32_le()?
+    } else { 0 }
+    let action = decode_action(major, minor, message[message.len() - r.remaining()..]) ?? DriveAction.Broken
+    DriveRequest { device, file, action, completion, major, echo }
+}
+
+priv fn decode_action(major: u32, minor: u32, body: [u8]) -> DriveAction fails { Error } {
+    let r = Reader.new(body)
+    match major {
+        IRP_OPEN => .Open(DriveOpen.decode(r)?),
+        IRP_CLOSE => .Close,
+        IRP_READ => {
+            let length = r.u32_le()?
+            .Read { offset: r.u64_le()?, length }
+        }
+        IRP_WRITE => {
+            let length = r.u32_le()?
+            let offset = r.u64_le()?
+            r.skip(20)?
+            if length.to_u64() > r.remaining() { fail Error.Truncated { at: body.len() } }
+            .Write { offset, data: body[32..32 + length.to_u64()] }
+        }
+        IRP_QUERY => match r.u32_le()? {
+            4 => .Query(.Basic),
+            5 => .Query(.Standard),
+            35 => .Query(.AttributeTag),
+            _ => .Unknown,
+        },
+        IRP_CHANGE => decode_change(r)?,
+        IRP_QUERY_VOLUME => match r.u32_le()? {
+            1 => .QueryVolume(.Volume),
+            3 => .QueryVolume(.Size),
+            4 => .QueryVolume(.Device),
+            5 => .QueryVolume(.Attribute),
+            7 => .QueryVolume(.FullSize),
+            _ => .Unknown,
+        },
+        IRP_DIRECTORY if minor == LIST_DIRECTORY => {
+            let class = r.u32_le()?
+            let first = r.u8()? != 0
+            let length = r.u32_le()?
+            r.skip(23)?
+            let pattern: Option<str> = if first { .Some(take_path(mut r, length)?) } else { .None }
+            match class {
+                1 => .List { layout: .Directory, pattern },
+                2 => .List { layout: .FullDirectory, pattern },
+                3 => .List { layout: .BothDirectory, pattern },
+                12 => .List { layout: .Names, pattern },
+                _ => .Unknown,
+            }
+        }
+        IRP_DIRECTORY if minor == WATCH_DIRECTORY => .Watch,
+        IRP_CONTROL => .Control,
+        IRP_LOCK => .Lock,
+        _ => .Unknown,
+    }
+}
+
+priv fn take_path(mut r: Reader, length: u32) -> str fails { Error } {
+    if length.to_u64() > LONGEST_PATH { fail Error.Malformed { part: .Channel } }
+    utf16_to_str(r.take(length.to_u64())?)
+}
+
+priv fn DriveOpen.decode(body: Reader) -> DriveOpen fails { Error } {
+    let r = body
+    let access = r.u32_le()?
+    r.skip(16)? // the size to set aside, attributes and sharing
+    let how: Disposition = match r.u32_le()? {
+        0 => .Supersede,
+        1 => .Open,
+        2 => .Create,
+        3 => .OpenOrCreate,
+        4 => .Overwrite,
+        5 => .OverwriteOrCreate,
+        _ => fail Error.Malformed { part: .Channel },
+    }
+    let options = r.u32_le()?
+    let length = r.u32_le()?
+    DriveOpen {
+        path: take_path(mut r, length)?
+        reads: access & CAN_READ != 0
+        writes: access & CAN_WRITE != 0
+        probes: access & MAXIMUM_ALLOWED != 0
+        how
+        kind: if options & WANTS_DIRECTORY != 0 { .Directory } else if options & WANTS_FILE != 0 { .File } else { .Any }
+        delete_on_close: options & DELETE_ON_CLOSE != 0
+    }
+}
+
+priv fn decode_change(body: Reader) -> DriveAction fails { Error } {
+    let r = body
+    let class = r.u32_le()?
+    let length = r.u32_le()?
+    r.skip(24)?
+    match class {
+        4 => {
+            r.skip(8)? // the time of creation, which cannot be changed here
+            let accessed = time_to_set(r.u64_le()?)
+            let written = time_to_set(r.u64_le()?)
+            r.skip(8)?
+            let attributes = r.u32_le()?
+            let read_only: Option<bool> = if attributes == 0 { .None } else { .Some(attributes & ATTRIBUTE_READ_ONLY != 0) }
+            .Change(.Basic { accessed, written, read_only })
+        }
+        10 => {
+            let replace = r.u8()? != 0
+            r.skip(1)?
+            let name = r.u32_le()?
+            .Change(.Rename { path: take_path(mut r, name)?, replace })
+        }
+        // xrdp leaves the flag out, and means "yes".
+        13 => .Change(.Delete { yes: length == 0 || r.u8()? != 0 }),
+        19 => .Change(.Allocation { bytes: r.u64_le()? }),
+        20 => .Change(.Size { bytes: r.u64_le()? }),
+        _ => .Unknown,
+    }
+}
+
+/// 0 means "as it is", and so do the negative numbers that stop and resume the server's own updates.
+priv fn time_to_set(ticks: u64) -> Option<u64> {
+    if ticks == 0 || ticks >= 0x8000_0000_0000_0000 { .None } else { .Some(ticks) }
+}
+
+/// The message that answers this request.
+pub fn DriveRequest.answer(q: DriveRequest, reply: DriveReply) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if reply is .Data { bytes } { 20 + bytes.len() } else { 128 })
+    out.push_u16_le(CORE)
+    out.push_u16_le(IO_COMPLETION)
+    out.push_u32_le(q.device)
+    out.push_u32_le(q.completion)
+    out.push_u32_le(if reply is .Failed(why) { why.status() } else { 0 })
+    match reply {
+        .Failed(_) => q.push_empty(mut out),
+        .Done => if q.major == IRP_CHANGE { out.push_u32_le(q.echo) } else { q.push_empty(mut out) },
+        .Opened { file } => {
+            out.push_u32_le(file)
+            out.push(if q.action is .Open(open) { open.how.outcome() } else { 0 })
+        }
+        .Data { bytes } => {
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        }
+        .Written { length } => {
+            out.push_u32_le(length)
+            out.push(0)
+        }
+        .Facts(facts) => {
+            let body: Vec<u8> = if q.action is .Query(what) { facts.encode(what) } else { [] }
+            push_counted(mut out, body)
+        }
+        .Entry { name, facts } => {
+            let body: Vec<u8> = if q.action is .List { layout, .. } { encode_entry(layout, name, facts) } else { [] }
+            push_counted(mut out, body)
+        }
+        .Volume(volume) => {
+            let body: Vec<u8> = if q.action is .QueryVolume(what) { volume.encode(what) } else { [] }
+            push_counted(mut out, body)
+        }
+    }
+    out
+}
+
+/// The body of an answer with nothing in it: a length or a file number of 0, and the padding of its kind.
+priv fn DriveRequest.push_empty(q: DriveRequest, mut out: Vec<u8>) {
+    out.push_u32_le(0)
+    if q.major == IRP_OPEN || q.major == IRP_WRITE || q.major == IRP_DIRECTORY || q.major == IRP_LOCK { out.push(0) }
+}
+
+priv fn push_counted(mut out: Vec<u8>, body: [u8]) {
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn Disposition.outcome(how: Disposition) -> u8 {
+    match how {
+        .OpenOrCreate => 1,
+        .OverwriteOrCreate => 3,
+        .Supersede | .Open | .Create | .Overwrite => 0,
+    }
+}
+
+priv fn DriveFailure.status(why: DriveFailure) -> u32 {
+    match why {
+        .NoMoreFiles => 0x8000_0006,
+        .Other => 0xC000_0001,
+        .BadHandle => 0xC000_0008,
+        .BadRequest => 0xC000_000D,
+        .NoSuchFile => 0xC000_000F,
+        .Denied => 0xC000_0022,
+        .BadName => 0xC000_0033,
+        .Exists => 0xC000_0035,
+        .NoSuchPath => 0xC000_003A,
+        .Full => 0xC000_007F,
+        .IsDirectory => 0xC000_00BA,
+        .NotSupported => 0xC000_00BB,
+        .OtherVolume => 0xC000_00D4,
+        .NotEmpty => 0xC000_0101,
+        .NotDirectory => 0xC000_0103,
+        .TooManyFiles => 0xC000_011F,
+    }
+}
+
+priv fn FileFacts.attributes(f: FileFacts) -> u32 {
+    (if f.directory { ATTRIBUTE_DIRECTORY } else { ATTRIBUTE_ARCHIVE })
+        | (if f.read_only { ATTRIBUTE_READ_ONLY } else { 0 })
+        | (if f.hidden { ATTRIBUTE_HIDDEN } else { 0 })
+}
+
+priv fn FileFacts.push_times(f: FileFacts, mut out: Vec<u8>) {
+    out.push_u64_le(f.created)
+    out.push_u64_le(f.accessed)
+    out.push_u64_le(f.written)
+    out.push_u64_le(f.changed)
+}
+
+// The reserved fields at the end of these structures must be left out here.
+priv fn FileFacts.encode(f: FileFacts, what: FileQuery) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match what {
+        .Basic => {
+            f.push_times(mut out)
+            out.push_u32_le(f.attributes())
+        }
+        .Standard => {
+            out.push_u64_le(f.allocated)
+            out.push_u64_le(f.size)
+            out.push_u32_le(f.links)
+            out.push(if f.doomed { 1 } else { 0 })
+            out.push(if f.directory { 1 } else { 0 })
+        }
+        .AttributeTag => {
+            out.push_u32_le(f.attributes())
+            out.push_u32_le(0) // not a link
+        }
+    }
+    out
+}
+
+priv fn encode_entry(layout: ListLayout, name: str, f: FileFacts) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let wide: Vec<u8> = []
+    push_utf16(mut wide, name)
+    out.push_u32_le(0) // no entry follows
+    out.push_u32_le(0) // its place, which has no meaning here
+    if layout != .Names {
+        f.push_times(mut out)
+        out.push_u64_le(f.size)
+        out.push_u64_le(f.allocated)
+        out.push_u32_le(f.attributes())
+    }
+    out.push_u32_le(wide.len().to_u32())
+    if layout == .FullDirectory || layout == .BothDirectory { out.push_u32_le(0) } // extended attributes
+    if layout == .BothDirectory { out.resize_u8(out.len() + 25, 0) } // no short name
+    out.push_bytes(wide)
+    out
+}
+
+priv fn VolumeFacts.encode(v: VolumeFacts, what: VolumeQuery) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let unit = (SECTOR * SECTORS_PER_UNIT).to_u64()
+    match what {
+        .Volume => {
+            let label: Vec<u8> = []
+            push_utf16(mut label, v.label)
+            label.push_u16_le(0)
+            out.push_u64_le(v.created)
+            out.push_u32_le(v.serial)
+            out.push_u32_le(label.len().to_u32())
+            out.push(0) // no object identifiers
+            out.push_bytes(label)
+        }
+        .Size => {
+            out.push_u64_le(v.total / unit)
+            out.push_u64_le(v.free / unit)
+            out.push_u32_le(SECTORS_PER_UNIT)
+            out.push_u32_le(SECTOR)
+        }
+        .FullSize => {
+            out.push_u64_le(v.total / unit)
+            out.push_u64_le(v.free / unit)
+            out.push_u64_le(v.free / unit)
+            out.push_u32_le(SECTORS_PER_UNIT)
+            out.push_u32_le(SECTOR)
+        }
+        .Device => {
+            out.push_u32_le(7) // a disk
+            out.push_u32_le(0)
+        }
+        .Attribute => {
+            let system: Vec<u8> = []
+            push_utf16(mut system, "FAT32")
+            system.push_u16_le(0)
+            out.push_u32_le(VOLUME_FLAGS | (if v.read_only { VOLUME_READ_ONLY } else { 0 }))
+            out.push_u32_le(LONGEST_NAME)
+            out.push_u32_le(system.len().to_u32())
+            out.push_bytes(system)
+        }
+    }
+    out
+}

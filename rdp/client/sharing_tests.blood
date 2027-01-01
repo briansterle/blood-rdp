@@ -1,0 +1,115 @@
+namespace rdp.client
+
+const DRIVES: rdp.ChannelId = rdp.ChannelId { raw: 1007 }
+
+/// Hands a whole message to the folders in chunks, as it comes from the network.
+priv fn hear(mut s: Sharing, message: [u8]) {
+    let at: u64 = 0
+    while at < message.len() {
+        let end = std.num.min(message.len(), at + rdp.MAX_CHUNK)
+        let chunk: Vec<u8> = []
+        chunk.push_u32_le(message.len().to_u32())
+        chunk.push_u32_le((if at == 0 { 1u32 } else { 0 }) | (if end == message.len() { 2 } else { 0 }))
+        chunk.push_bytes(message[at..end])
+        s.receive(chunk)
+        at = end
+    }
+}
+
+/// A request to close file `number`.
+priv fn question(number: u32) -> Vec<u8> {
+    let out = b"rDRI\x01\0\0\0".to_vec()
+    for word in [number, number, 2, 0] { out.push_u32_le(word) }
+    out
+}
+
+/// The whole messages in `wire`, which holds only what was sent for the folders.
+priv fn messages(wire: [u8]) -> Vec<Vec<u8>> fails { rdp.Error } {
+    let joiner = rdp.Joiner.new(rdp.MAX_DRIVE_MESSAGE)
+    let got: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while rdp.Frame.peek(wire[from..])? is .Slow { len } {
+        let .Data { channel, payload } = rdp.Mcs.decode(rdp.data_payload(wire[from..from + len])?)? else { fail rdp.Error.Malformed { part: .Mcs } }
+        assert channel == DRIVES
+        if joiner.take(payload)? is .Some(message) { got.push(message) }
+        from += len
+    }
+    got
+}
+
+priv fn sharing() -> Sharing { Sharing.new(.Some(DRIVES), ["work"], "pc") }
+priv fn sender() -> rdp.Sender { rdp.Sender { side: .Client, user: 1008 } }
+
+test "requests wait until the last answer has left" {
+    let s = sharing()
+    for i in 0..3u32 { hear(mut s, question(i)) }
+    assert s.has_errand()
+    assert s.next() == .Some(.Ask { message: question(0) })
+    s.leaving.push_back(Vec.filled(100_000, 7))
+    assert !s.has_errand()
+    assert s.next() == .None
+
+    let wire: Vec<u8> = []
+    let pieces: u64 = 0
+    while !s.leaving.is_empty() {
+        let before = wire.len()
+        s.push_piece(sender(), mut wire)
+        assert wire.len() - before < PIECE_BYTES + 2000
+        pieces += 1
+    }
+    assert pieces > 5
+    assert messages(wire)? == [Vec.filled(100_000, 7)]
+    assert s.next() == .Some(.Ask { message: question(1) })
+}
+
+test "a server that starts over gets no old answers, but the end of a half sent one" {
+    let announce = b"rDnI\x01\0\x0D\0\x07\0\0\0"
+    let s = sharing()
+    hear(mut s, question(1))
+    hear(mut s, question(2))
+    let _ = s.next()
+    s.leaving.push_back(Vec.filled(50_000, 7))
+    let wire: Vec<u8> = []
+    s.push_piece(sender(), mut wire)
+    hear(mut s, announce)
+    assert s.next() == .Some(.Forget)
+    while !s.leaving.is_empty() { s.push_piece(sender(), mut wire) }
+    let sent = messages(wire)?
+    assert sent.len() == 3 && sent[0].len() == 50_000
+    assert sent[1][0..4] == b"rDCC"
+    assert s.next() == .None
+
+    // What had not begun to leave is dropped.
+    hear(mut s, question(3))
+    let _ = s.next()
+    s.leaving.push_back(Vec.filled(10, 7))
+    hear(mut s, announce)
+    assert s.leaving.len() == 2
+}
+
+test "a server that asks too much or nonsense loses the folders and nothing else" {
+    let greedy = sharing()
+    for i in 0..MAX_ASKED { hear(mut greedy, question(i.to_u32())) }
+    assert greedy.channel is .Some(_)
+    hear(mut greedy, question(0))
+    assert greedy.channel is .None
+    assert greedy.next() == .Some(.Forget)
+    assert !greedy.has_errand()
+
+    let heavy = sharing()
+    let load = question(1)
+    load.resize_u8(rdp.MAX_DRIVE_MESSAGE, 0)
+    for _ in 0..4 { hear(mut heavy, load) }
+    assert heavy.channel is .Some(_)
+    hear(mut heavy, question(0))
+    assert heavy.channel is .None && heavy.asked.is_empty()
+
+    let broken = sharing()
+    hear(mut broken, b"rDnI\x01")
+    assert broken.channel is .None
+    let restless = sharing()
+    for _ in 0..MAX_LEAVING { hear(mut restless, b"rDPS\0\0\0\0") }
+    assert restless.channel is .Some(_)
+    hear(mut restless, b"rDPS\0\0\0\0")
+    assert restless.channel is .None
+}

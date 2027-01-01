@@ -1,0 +1,226 @@
+/// Folders that the client shares with the server, over the static channel `rdpdr` ([MS-RDPEFS]).
+///
+/// This is the client's side of the handshake. What the server then asks about files is a
+/// `DriveRequest`.
+namespace rdp
+
+pub const DRIVE_CHANNEL: str = "rdpdr"
+
+/// Most bytes that one read or write may move.
+pub const MAX_DRIVE_IO: u64 = 16 * 1024 * 1024
+
+/// Largest `rdpdr` message a `Joiner` should accept: a full write with its headers.
+pub const MAX_DRIVE_MESSAGE: u64 = MAX_DRIVE_IO + 64
+
+const CORE: u16 = 0x4472
+const SERVER_ANNOUNCE: u16 = 0x496E
+const CLIENT_ID_CONFIRM: u16 = 0x4343
+const CLIENT_NAME: u16 = 0x434E
+const DEVICE_LIST: u16 = 0x4441
+const IO_REQUEST: u16 = 0x4952
+const IO_COMPLETION: u16 = 0x4943
+const SERVER_CAPABILITY: u16 = 0x5350
+const CLIENT_CAPABILITY: u16 = 0x4350
+const USER_LOGGED_ON: u16 = 0x554C
+
+const VERSION_MAJOR: u16 = 1
+const VERSION_MINOR: u16 = 0x000D
+/// Servers up to this version do not say when the user has logged on.
+const VERSION_MINOR_XP: u16 = 0x0005
+const VERSION_MINOR_VISTA: u16 = 0x000C
+
+const GENERAL_SET: u16 = 1
+const DRIVE_SET: u16 = 4
+const SET_VERSION: u32 = 2
+/// Every kind of request up to locks. The ones about security descriptors are optional and left out.
+const IO_KINDS: u32 = 0x3FFF
+const SAYS_LOGGED_ON: u32 = 4
+const EXTENDED_PDUS: u32 = 1 | 2 | SAYS_LOGGED_ON
+const ASYNC_IO: u32 = 1
+
+const FILE_SYSTEM_DEVICE: u32 = 8
+
+/// What a message on the channel means to the one who does the file work.
+@derive(Copy, Eq, Show)
+pub enum DriveNews {
+    Nothing,
+    /// The server starts from the beginning and has forgotten its open files.
+    Restarted,
+    /// The message is a request for `DriveRequest.decode`.
+    Asked,
+}
+
+/// The handshake of one client, which offers a folder for each of its `names`.
+pub struct Drives {
+    priv names: Vec<str>
+    priv computer: str
+    priv minor: u16
+    priv confirmed: bool
+    priv capable: bool
+    priv logged_on: bool
+    /// Whether the server will tell when the user has logged on.
+    priv tells: bool
+}
+
+/// Requests name a folder by its place in `names`, counted from 1.
+pub fn Drives.new(move names: Vec<str>, computer: str) -> Drives {
+    Drives { names, computer: computer.clone(), minor: 0, confirmed: false, capable: false, logged_on: false, tells: false }
+}
+
+/// Handles one whole `rdpdr` message and appends the replies of the handshake to `out`.
+pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> DriveNews fails { Error } {
+    let r = Reader.new(message)
+    if r.u16_le()? != CORE { return .Nothing } // about printers
+    match r.u16_le()? {
+        SERVER_ANNOUNCE => {
+            r.skip(2)?
+            let minor = r.u16_le()?
+            let id = r.u32_le()?
+            d.minor = std.num.min(minor, VERSION_MINOR)
+            d.confirmed = false
+            d.capable = false
+            out.push(encode_id(d.minor, if minor < VERSION_MINOR_VISTA { other_id(id) } else { id }))
+            out.push(encode_name(d.computer))
+            return .Restarted
+        }
+        SERVER_CAPABILITY => {
+            let offer = ServerOffer.decode(r.rest())?
+            d.tells = offer.extended & SAYS_LOGGED_ON != 0
+            d.capable = true
+            out.push(encode_capabilities(d.minor, offer))
+            if d.confirmed { d.announce(mut out) }
+        }
+        CLIENT_ID_CONFIRM => {
+            d.confirmed = true
+            if d.capable { d.announce(mut out) }
+        }
+        USER_LOGGED_ON => {
+            d.logged_on = true
+            // Windows can say so in the middle of a new handshake, whose end then announces the folders.
+            if d.capable { d.announce(mut out) }
+        }
+        IO_REQUEST => {
+            r.skip(20)?
+            return .Asked
+        }
+        _ => {} // such as the server's answer about each folder
+    }
+    .Nothing
+}
+
+/// Offers the folders, once the user has logged on.
+priv fn Drives.announce(d: Drives, mut out: Vec<Vec<u8>>) {
+    if d.names.is_empty() || !(d.logged_on || !d.tells || d.minor <= VERSION_MINOR_XP) { return }
+    let list = begin_drive_message(DEVICE_LIST)
+    list.push_u32_le(d.names.len().to_u32())
+    for i in 0..d.names.len() {
+        let safe = device_name(d.names[i])
+        list.push_u32_le(FILE_SYSTEM_DEVICE)
+        list.push_u32_le(i.to_u32() + 1)
+        for at in 0..8 { list.push(if at < safe.len() { safe[at] } else { 0 }) }
+        list.push_u32_le(safe.len().to_u32() + 1)
+        list.push_bytes(safe)
+        list.push(0)
+    }
+    out.push(list)
+}
+
+/// Windows turns down names with these characters, and reads the others as ASCII.
+priv fn device_name(name: str) -> Vec<u8> {
+    let safe: Vec<u8> = []
+    for c in name.chars() {
+        let scalar: u32 = c
+        let fine = match scalar {
+            ':' | '<' | '>' | '"' | '/' | '\\' | '|' | '*' | '?' => false,
+            _ => scalar > 0x20 && scalar < 0x7F,
+        }
+        safe.push(if fine { scalar.to_u8() } else { '_' })
+    }
+    safe
+}
+
+/// XP breaks off if its own number comes back, so it gets another one. 0 and the largest mean "none".
+priv fn other_id(id: u32) -> u32 {
+    let other = id ^ 0x5A5A_5A5A
+    if other == 0 || other == 0xFFFF_FFFF { 0x5A5A_5A5A } else { other }
+}
+
+@derive(Copy)
+struct ServerOffer { kinds: u32 = IO_KINDS, extended: u32 = 0, drives: bool = false }
+
+priv fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
+    let r = Reader.new(body)
+    let count = r.u16_le()?
+    r.skip(2)?
+    let offer = ServerOffer {}
+    for _ in 0..count.to_u64() {
+        let kind = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        if len < 8 { fail Error.Malformed { part: .Channel } }
+        r.skip(4)? // version
+        let set = Reader.new(r.take(len - 8)?)
+        match kind {
+            GENERAL_SET => {
+                set.skip(12)? // system and version
+                offer.kinds = set.u32_le()?
+                set.skip(4)?
+                offer.extended = set.u32_le()?
+            }
+            DRIVE_SET => offer.drives = true,
+            _ => {}
+        }
+    }
+    offer
+}
+
+priv fn encode_capabilities(minor: u16, offer: ServerOffer) -> Vec<u8> {
+    let out = begin_drive_message(CLIENT_CAPABILITY)
+    out.push_u16_le(if offer.drives { 2 } else { 1 })
+    out.push_u16_le(0)
+    out.push_u16_le(GENERAL_SET)
+    out.push_u16_le(44)
+    out.push_u32_le(SET_VERSION)
+    out.push_u32_le(0) // system
+    out.push_u32_le(0) // its version
+    out.push_u16_le(VERSION_MAJOR)
+    out.push_u16_le(minor)
+    out.push_u32_le(IO_KINDS & offer.kinds)
+    out.push_u32_le(0)
+    out.push_u32_le(EXTENDED_PDUS)
+    out.push_u32_le(ASYNC_IO)
+    out.push_u32_le(0)
+    out.push_u32_le(0) // devices needed before the user logs on
+    if offer.drives {
+        out.push_u16_le(DRIVE_SET)
+        out.push_u16_le(8)
+        out.push_u32_le(SET_VERSION)
+    }
+    out
+}
+
+priv fn encode_id(minor: u16, id: u32) -> Vec<u8> {
+    let out = begin_drive_message(CLIENT_ID_CONFIRM)
+    out.push_u16_le(VERSION_MAJOR)
+    out.push_u16_le(minor)
+    out.push_u32_le(id)
+    out
+}
+
+priv fn encode_name(computer: str) -> Vec<u8> {
+    let name: Vec<u8> = []
+    push_utf16(mut name, computer)
+    name.push_u16_le(0)
+    let out = begin_drive_message(CLIENT_NAME)
+    out.push_u32_le(1) // UTF-16
+    out.push_u32_le(0)
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(name)
+    out
+}
+
+priv fn begin_drive_message(kind: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(CORE)
+    out.push_u16_le(kind)
+    out
+}

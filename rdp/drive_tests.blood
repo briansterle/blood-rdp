@@ -1,0 +1,284 @@
+namespace rdp
+
+const ANNOUNCE: [u8; 12] = b"rDnI\x01\x00\x0D\x00\x07\x00\x00\x00"
+const CONFIRM: [u8; 12] = b"rDCC\x01\x00\x0D\x00\x07\x00\x00\x00"
+const LOGGED_ON: [u8; 4] = b"rDLU"
+
+/// The capabilities of a server that tells when the user has logged on, if `extended` has bit 2.
+priv fn offer(extended: u8) -> Vec<u8> {
+    let out: Vec<u8> = b"rDPS\x03\x00\x00\x00".to_vec()
+    out.push_bytes(b"\x01\x00\x2C\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x0D\x00\xFF\xFF\x00\x00\x00\x00\x00\x00")
+    out.push(extended)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    out.push_bytes(b"\x02\x00\x08\x00\x01\x00\x00\x00") // printers
+    out.push_bytes(b"\x04\x00\x08\x00\x02\x00\x00\x00") // drives
+    out
+}
+
+priv fn hear(mut d: Drives, message: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let _ = d.receive(message, mut out)?
+    out
+}
+
+test "the handshake ends with the list of folders once the user has logged on" {
+    let d = Drives.new(["work", "Ünsafe: name"], "pc")
+    let out: Vec<Vec<u8>> = []
+    assert d.receive(ANNOUNCE, mut out)? == .Restarted
+    assert out.len() == 2
+    assert out[0] == CONFIRM
+    assert out[1] == b"rDNC\x01\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00p\x00c\x00\x00\x00"
+
+    let answer = hear(mut d, offer(7))?
+    assert answer.len() == 1
+    // Two sets: the general one, without security descriptors, and drives.
+    assert answer[0].len() == 8 + 44 + 8
+    assert answer[0][0..12] == b"rDPC\x02\x00\x00\x00\x01\x00\x2C\x00"
+    assert answer[0][24..40] == b"\x01\x00\x0D\x00\xFF\x3F\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00"
+    assert answer[0][52..60] == b"\x04\x00\x08\x00\x02\x00\x00\x00"
+
+    assert hear(mut d, CONFIRM)?.is_empty()
+    let list = hear(mut d, LOGGED_ON)?
+    assert list.len() == 1
+    let expected: Vec<u8> = b"rDAD\x02\x00\x00\x00".to_vec()
+    expected.push_bytes(b"\x08\x00\x00\x00\x01\x00\x00\x00work\x00\x00\x00\x00\x05\x00\x00\x00work\x00")
+    expected.push_bytes(b"\x08\x00\x00\x00\x02\x00\x00\x00_nsafe__\x0D\x00\x00\x00_nsafe__name\x00")
+    assert list[0] == expected
+}
+
+test "xrdp announces a logon in place of a client number, and Windows before its capabilities" {
+    let xrdp = Drives.new(["work"], "pc")
+    let _ = hear(mut xrdp, ANNOUNCE)?
+    let _ = hear(mut xrdp, offer(4))?
+    assert hear(mut xrdp, LOGGED_ON)?.len() == 1
+
+    let windows = Drives.new(["work"], "pc")
+    let _ = hear(mut windows, ANNOUNCE)?
+    assert hear(mut windows, LOGGED_ON)?.is_empty()
+    assert hear(mut windows, CONFIRM)?.is_empty()
+    assert hear(mut windows, offer(4))?.len() == 2 // capabilities and folders
+}
+
+test "a server that starts over hears of the folders again" {
+    let d = Drives.new(["work"], "pc")
+    for _ in 0..2 {
+        assert hear(mut d, ANNOUNCE)?.len() == 2
+        assert hear(mut d, offer(4))?.len() == 1
+        let last = hear(mut d, CONFIRM)?
+        assert last.len() + hear(mut d, LOGGED_ON)?.len() > 0
+    }
+}
+
+test "servers that never tell of a logon get the folders right away" {
+    let silent = Drives.new(["work"], "pc")
+    let _ = hear(mut silent, ANNOUNCE)?
+    let _ = hear(mut silent, offer(3))?
+    assert hear(mut silent, CONFIRM)?.len() == 1
+
+    let xp = Drives.new(["work"], "pc")
+    let hello = hear(mut xp, b"rDnI\x01\x00\x05\x00\x07\x00\x00\x00")?
+    assert hello[0][0..8] == b"rDCC\x01\x00\x05\x00"
+    assert hello[0][8..12] != b"\x07\x00\x00\x00"
+    let _ = hear(mut xp, offer(4))?
+    assert hear(mut xp, CONFIRM)?.len() == 1
+}
+
+test "a server without drives is not told of the capability, and printers are not our business" {
+    let d = Drives.new(["work"], "pc")
+    let _ = hear(mut d, ANNOUNCE)?
+    let plain = offer(4)
+    plain.truncate(8 + 44)
+    plain[4] = 1
+    let answer = hear(mut d, plain)?
+    assert answer[0].len() == 8 + 44
+    assert answer[0][4] == 1
+    assert d.receive(b"RP\x00\x00", mut answer)? == .Nothing
+    assert answer.len() == 1
+}
+
+/// A request with number 9 about file 3 of the first folder.
+priv fn request(major: u32, minor: u32, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"rDRI\x01\x00\x00\x00\x03\x00\x00\x00\x09\x00\x00\x00".to_vec()
+    out.push_u32_le(major)
+    out.push_u32_le(minor)
+    out.push_bytes(body)
+    out
+}
+
+/// The start of a request for information: its kind, a length and the padding.
+priv fn class(kind: u32, length: u32, rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(kind)
+    out.push_u32_le(length)
+    out.resize_u8(32, 0)
+    out.push_bytes(rest)
+    out
+}
+
+priv fn open_body(access: u32, how: u32, options: u32, path: str) -> Vec<u8> {
+    let name: Vec<u8> = []
+    push_utf16(mut name, path)
+    name.push_u16_le(0)
+    let out: Vec<u8> = []
+    out.push_u32_le(access)
+    out.resize_u8(20, 0)
+    out.push_u32_le(how)
+    out.push_u32_le(options)
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(name)
+    out
+}
+
+/// The answer after its 16 bytes of header, which must be about the right request.
+priv fn body_of(message: [u8], reply: DriveReply, status: u32) -> Vec<u8> fails { Error } {
+    let out = DriveRequest.decode(message)?.answer(reply)
+    let r = Reader.new(out)
+    assert r.take(12)? == b"rDCI\x01\x00\x00\x00\x09\x00\x00\x00"
+    assert r.u32_le()? == status
+    r.rest().to_vec()
+}
+
+test "a request to open says what it wants" {
+    let d = Drives.new(["work"], "pc")
+    let out: Vec<Vec<u8>> = []
+    let message = request(0, 0, open_body(0x8000_0000, 1, 0x40, "\\dir\\ä 🩸.txt"))
+    assert d.receive(message, mut out)? == .Asked
+    let q = DriveRequest.decode(message)?
+    assert q.device == 1 && q.file == 3
+    assert q.action == .Open(DriveOpen { path: "\\dir\\ä 🩸.txt", reads: true, writes: false, probes: false, how: .Open, kind: .File, delete_on_close: false })
+    let folder = DriveRequest.decode(request(0, 0, open_body(0x0200_0000, 3, 0x1001, "")))?
+    assert folder.action == .Open(DriveOpen { path: "", reads: false, writes: false, probes: true, how: .OpenOrCreate, kind: .Directory, delete_on_close: true })
+    let writer = DriveRequest.decode(request(0, 0, open_body(0x2, 5, 0, "a")))?
+    assert writer.action == .Open(DriveOpen { path: "a", reads: false, writes: true, probes: false, how: .OverwriteOrCreate, kind: .Any, delete_on_close: false })
+
+    assert body_of(message, .Opened { file: 5 }, 0)? == b"\x05\x00\x00\x00\x00"
+    assert body_of(request(0, 0, open_body(1, 3, 0, "a")), .Opened { file: 5 }, 0)? == b"\x05\x00\x00\x00\x01"
+    assert body_of(request(0, 0, open_body(1, 5, 0, "a")), .Opened { file: 5 }, 0)? == b"\x05\x00\x00\x00\x03"
+    assert body_of(message, .Failed(.NoSuchFile), 0xC000_000F)? == b"\x00\x00\x00\x00\x00"
+}
+
+test "reads, writes and closes carry their bytes and lengths" {
+    let read = request(3, 0, b"\x04\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert DriveRequest.decode(read)?.action == .Read { offset: 0x1_0000_0001, length: 4 }
+    assert body_of(read, .Data { bytes: b"blood".to_vec() }, 0)? == b"\x05\x00\x00\x00blood"
+    assert body_of(read, .Data { bytes: [] }, 0)? == b"\x00\x00\x00\x00"
+    assert body_of(read, .Failed(.BadHandle), 0xC000_0008)? == b"\x00\x00\x00\x00"
+
+    let write = request(4, 0, b"\x03\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00abc")
+    assert DriveRequest.decode(write)?.action == .Write { offset: 5, data: b"abc" }
+    assert body_of(write, .Written { length: 3 }, 0)? == b"\x03\x00\x00\x00\x00"
+    // One byte less than promised.
+    assert DriveRequest.decode(write[0..write.len() - 1])?.action == .Broken
+
+    let close = request(2, 0, [])
+    assert DriveRequest.decode(close)?.action == .Close
+    assert body_of(close, .Done, 0)? == b"\x00\x00\x00\x00"
+}
+
+test "facts about a file have the sizes that servers check" {
+    let facts = FileFacts { size: 5, allocated: 4096, links: 2, created: 1, accessed: 2, written: 3, changed: 4, read_only: true, hidden: true, doomed: true }
+    let basic = body_of(request(5, 0, class(4, 0, [])), .Facts(facts), 0)?
+    assert basic == b"\x24\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x23\x00\x00\x00"
+    let standard = body_of(request(5, 0, class(5, 0, [])), .Facts(facts), 0)?
+    assert standard == b"\x16\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x00"
+    let tag = body_of(request(5, 0, class(35, 0, [])), .Facts(FileFacts { directory: true }), 0)?
+    assert tag == b"\x08\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00"
+    assert DriveRequest.decode(request(5, 0, class(6, 0, [])))?.action == .Unknown
+}
+
+test "changes are read, and their answers repeat the length" {
+    let times = request(6, 0, class(4, 36, b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00"))
+    assert DriveRequest.decode(times)?.action == .Change(.Basic { accessed: .None, written: .Some(9), read_only: .Some(true) })
+    assert body_of(times, .Done, 0)? == b"\x24\x00\x00\x00"
+    let nothing: [u8; 36] = [0xFF; 36]
+    nothing[32] = 0
+    nothing[33] = 0
+    nothing[34] = 0
+    nothing[35] = 0
+    assert DriveRequest.decode(request(6, 0, class(4, 36, nothing)))?.action == .Change(.Basic { accessed: .None, written: .None, read_only: .None })
+    let rename = request(6, 0, class(10, 12, b"\x01\x00\x06\x00\x00\x00\\\x00b\x00\x00\x00"))
+    assert DriveRequest.decode(rename)?.action == .Change(.Rename { path: "\\b", replace: true })
+    assert DriveRequest.decode(request(6, 0, class(13, 0, [])))?.action == .Change(.Delete { yes: true })
+    assert DriveRequest.decode(request(6, 0, class(13, 1, b"\x00")))?.action == .Change(.Delete { yes: false })
+    assert DriveRequest.decode(request(6, 0, class(13, 1, b"\x01")))?.action == .Change(.Delete { yes: true })
+    assert DriveRequest.decode(request(6, 0, class(19, 8, b"\x00\x10\x00\x00\x00\x00\x00\x00")))?.action == .Change(.Allocation { bytes: 4096 })
+    assert DriveRequest.decode(request(6, 0, class(20, 8, b"\x07\x00\x00\x00\x00\x00\x00\x00")))?.action == .Change(.Size { bytes: 7 })
+}
+
+priv fn volume_answer(kind: u32) -> Vec<u8> fails { Error } {
+    let volume = VolumeFacts { label: "ab", serial: 7, created: 1, total: 40960, free: 8192, read_only: true }
+    body_of(request(0xA, 0, class(kind, 0, [])), .Volume(volume), 0)?
+}
+
+test "a volume is described in units of 4096 bytes" {
+    assert volume_answer(1)? == b"\x17\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x06\x00\x00\x00\x00a\x00b\x00\x00\x00"
+    assert volume_answer(3)? == b"\x18\x00\x00\x00\x0A\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x02\x00\x00"
+    assert volume_answer(4)? == b"\x08\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00"
+    assert volume_answer(5)? == b"\x18\x00\x00\x00\x07\x00\x08\x00\xFF\x00\x00\x00\x0C\x00\x00\x00F\x00A\x00T\x003\x002\x00\x00\x00"
+    assert volume_answer(7)?.len() == 4 + 32
+    assert DriveRequest.decode(request(0xA, 0, class(2, 0, [])))?.action == .Unknown
+}
+
+test "lists give one entry at a time in each layout" {
+    let facts = FileFacts { size: 5, allocated: 4096, directory: true }
+    for (kind, fixed) in [(1u32, 64u64), (2, 68), (3, 93), (12, 12)] {
+        let ask: Vec<u8> = []
+        ask.push_u32_le(kind)
+        ask.push_bytes(b"\x01\x08\x00\x00\x00")
+        ask.resize_u8(32, 0)
+        ask.push_bytes(b"\\\x00d\x00\\\x00*\x00")
+        let message = request(0xC, 1, ask)
+        let .List { pattern, .. } = DriveRequest.decode(message)?.action else { fail Error.Truncated { at: 0 } }
+        assert pattern == .Some("\\d\\*")
+        let entry = body_of(message, .Entry { name: "x", facts }, 0)?
+        assert entry.len() == 4 + fixed + 2
+        assert entry[0..4] == [(fixed + 2).to_u8(), 0, 0, 0]
+        assert entry[entry.len() - 2..] == b"x\x00"
+        ask[4] = 0
+        let .List { pattern: none, .. } = DriveRequest.decode(request(0xC, 1, ask))?.action else { fail Error.Truncated { at: 0 } }
+        assert none == .None
+        assert body_of(message, .Failed(.NoMoreFiles), 0x8000_0006)? == b"\x00\x00\x00\x00\x00"
+    }
+}
+
+test "the other requests are told apart" {
+    assert DriveRequest.decode(request(0xC, 2, []))?.action == .Watch
+    assert DriveRequest.decode(request(0x11, 0, []))?.action == .Lock
+    assert DriveRequest.decode(request(0xE, 0, []))?.action == .Control
+    assert DriveRequest.decode(request(0xB, 0, []))?.action == .Unknown
+    assert DriveRequest.decode(request(0xC, 3, []))?.action == .Unknown
+    assert DriveRequest.decode(request(0, 0, []))?.action == .Broken
+    assert body_of(request(0xE, 0, []), .Done, 0)? == b"\x00\x00\x00\x00"
+    assert body_of(request(0xC, 2, []), .Failed(.NotSupported), 0xC000_00BB)? == b"\x00\x00\x00\x00\x00"
+}
+
+test "times go to Windows and back, and absurd ones stay in range" {
+    assert windows_time(0, 0) == 116_444_736_000_000_000
+    let (seconds, nanos) = unix_time(windows_time(1_700_000_000, 123_456_700))
+    assert seconds == 1_700_000_000 && nanos == 123_456_700
+    assert windows_time(-9_000_000_000_000_000_000, 0) == 0
+    assert windows_time(9_000_000_000_000_000_000, 5) < 0x8000_0000_0000_0000
+    let (last, _) = unix_time(0xFFFF_FFFF_FFFF_FFFF)
+    assert last > 0
+}
+
+test "no drive decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = []
+    for i in 0..tape.pick(200) {
+        bytes.push(if i < 60 && tape.pick(4) > 0 { tape.pick(20).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    let d = Drives.new(["work"], "pc")
+    let out: Vec<Vec<u8>> = []
+    for kind in [SERVER_ANNOUNCE, SERVER_CAPABILITY, CLIENT_ID_CONFIRM, USER_LOGGED_ON, IO_REQUEST] {
+        let message = begin_drive_message(kind)
+        message.push_bytes(bytes)
+        let _ = try d.receive(message, mut out)
+    }
+    for major in 0..20u32 {
+        let q = DriveRequest.decode(request(major, tape.pick(3).to_u32(), bytes))?
+        // Even an answer that does not fit the question is a whole message.
+        for reply in [DriveReply.Done, .Facts(FileFacts {}), .Entry { name: "x", facts: FileFacts {} }, .Volume(VolumeFacts { label: "x" }), .Failed(.Other)] {
+            assert q.answer(reply).len() >= 20
+        }
+    }
+}

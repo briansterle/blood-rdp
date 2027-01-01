@@ -1,0 +1,40 @@
+namespace rdp.drive
+
+test "paths are split at both kinds of slashes" {
+    assert split_path("\\dir\\a.txt")? == ["dir", "a.txt"]
+    assert split_path("/dir//a.txt/")? == ["dir", "a.txt"]
+    assert split_path("")?.is_empty()
+    assert split_path("\\")?.is_empty()
+    assert split_path("..a\\b..\\...")? == ["..a", "b..", "..."]
+}
+
+test "no path leads up or is out of proportion" {
+    for bad in ["..", "\\..", "a\\..\\b", "a/../..", "/a/..", ".", "a\\.\\b", "a\0b", "\\..\\..\\etc\\passwd", "x".repeat(256), "a\\".repeat(129)] {
+        assert (try split_path(bad)) == .Err(.BadName)
+    }
+    assert split_path("a\\".repeat(128))?.len() == 128
+}
+
+test "patterns fit names as on Windows" {
+    for (pattern, name) in [
+        ("*", "a"), ("*.*", "readme"), ("*.txt", "a.TXT"), ("a?c", "abc"), ("*a*b*", "xxaxxbxx"), ("READme", "readme"),
+        ("<.txt", "a.b.txt"), ("a>>", "a"), ("a>>", "abc"), ("a\"", "a"), ("a\"txt", "a.txt"), ("ä*", "Äpfel"), ("**", ""),
+    ] {
+        assert fits(pattern, name)
+    }
+    for (pattern, name) in [("*.txt", "a.doc"), ("a?c", "ac"), ("a", "ab"), ("ab", "a"), ("", "a"), ("*b", "abc"), ("a\"txt", "axtxt")] {
+        assert !fits(pattern, name)
+    }
+    assert last_part("\\dir\\*.txt")? == "*.txt"
+    assert last_part("\\dir\\")? == "*"
+    assert last_part("")? == "*"
+}
+
+test "no pattern traps or takes forever" (seed: u64, mut tape: std.Tape) {
+    let signs = ["*", "?", "<", ">", "\"", ".", "a", "b"]
+    let (pattern, name) = ("", "")
+    for _ in 0..tape.pick(200) { pattern.push(signs[tape.pick(8)]) }
+    for _ in 0..tape.pick(200) { name.push(signs[5 + tape.pick(3)]) }
+    // What fits stays so behind a star.
+    assert !fits(pattern, name) || fits("*$pattern", "a$name")
+}
