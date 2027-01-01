@@ -117,6 +117,7 @@ priv fn Header.decode(src: [u8], at: u64) -> Header fails { Error } {
 pub fn decode_interleaved(src: [u8], d: Depth, width: u64, height: u64, mut raw: Vec<u32>, mut image: Image) fails { Error } {
     let total = width * height
     raw.truncate(total)
+    raw.reserve(total - raw.len())
     while raw.len() < total { raw.push(0) }
     let px = raw.slice_mut(0, total)
     let size = d.bytes()

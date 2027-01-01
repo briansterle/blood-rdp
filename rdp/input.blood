@@ -83,10 +83,22 @@ priv fn push_fast_event(mut out: Vec<u8>, event: Input) {
     }
 }
 
-/// Appends one fast-path PDU holding all `events`. Batching is what keeps input off the slow path.
-pub fn push_input(mut out: Vec<u8>, events: [Input]) requires events.len() <= 255 {
-    if events.len() == 0 { return }
+/// Most events one fast-path PDU can hold.
+const MAX_EVENTS: u64 = 255
+
+/// Appends `events` in as few fast-path PDUs as they fit in.
+pub fn push_input(mut out: Vec<u8>, events: [Input]) {
+    let from: u64 = 0
+    while from < events.len() {
+        let count = std.num.min(events.len() - from, MAX_EVENTS)
+        push_event_batch(mut out, events[from..from + count])
+        from += count
+    }
+}
+
+priv fn push_event_batch(mut out: Vec<u8>, events: [Input]) requires events.len() <= MAX_EVENTS {
     let at = out.len()
+    // Up to 15 events are counted in the header byte; more take a byte of their own.
     let inline_count = events.len() < 16
     out.push_byte(if inline_count { events.len().to_u8() << 2 } else { 0 })
     out.push_u16_be(0)

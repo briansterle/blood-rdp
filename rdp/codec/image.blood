@@ -21,6 +21,7 @@ pub fn Image.reset(mut image: Image, width: u64, height: u64) {
     image.width = width
     image.height = height
     image.pixels.truncate(count)
+    image.pixels.reserve(count - image.pixels.len())
     while image.pixels.len() < count { image.pixels.push(OPAQUE) }
 }
 

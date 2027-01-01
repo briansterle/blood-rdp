@@ -32,24 +32,79 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
     image.png_encode(image.Image { w: source.width.to_u32(), h: source.height.to_u32(), pixels })?
 }
 
-priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error } {
+/// Connects, unless the server's certificate changed since it was first seen.
+priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
     let options = rdp.ClientOptions {
         data: rdp.ClientData { width: size.width, height: size.height, name: "blood-rdp" }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
+    let server = "${args.host}:${args.port}"
+    let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
+    let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
+    let known = pinned(pins, server)
     let started = std.time.Timer.start()
-    let client = rdp.client.Client.connect(args.host, args.port, options) { _ => true }?
-    defer client.close()
+    let client = rdp.client.Client.connect(args.host, args.port, options) { fingerprint =>
+        match known {
+            .Some(pin) => pin == std.enc.hex_str(fingerprint),
+            .None => true,
+        }
+    }?
+    errdefer client.close()
     std.sys.Stdio.eprintln("connected in ${started.elapsed_ms()} ms, ${client.session.desktop.width}x${client.session.desktop.height}")
-    let limit = args.settle_ms
-    let drawing = std.time.Timer.start()
-    while drawing.elapsed_ms() < limit {
-        let _ = client.pump_for(std.time.millis(50))?
+    if known is .None {
+        let fingerprint = std.enc.hex_str(client.fingerprint()?)
+        std.sys.Stdio.eprintln("first connection to $server: remembering its certificate $fingerprint")
+        add_pin(folder, server, fingerprint) catch { _ => fail Stop { message: "cannot write $folder/known_hosts" } }
     }
-    let png = to_png(client.screen.image) catch { e => fail Stop { message: "cannot encode: $e" } }
-    std.sys.Fs.write(path, png) catch { e => fail Stop { message: "cannot save: $e" } }
+    client
+}
+
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error } {
+    let client = connect(args)?
+    defer client.close()
+    let drawing = std.time.Timer.start()
+    while drawing.elapsed_ms() < args.settle_ms { let _ = client.pump_for(std.time.millis(50))? }
+    let png = to_png(client.screen.image) catch { _ => fail Stop { message: "cannot encode the picture" } }
+    std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
+}
+
+/// Runs the session in a window until the user closes it or the server ends it.
+priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+    let client = connect(args)?
+    defer client.close()
+    let size = client.session.desktop
+    let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
+    defer window.close()
+    let events: Vec<rdp.window.Event> = []
+    let input: Vec<rdp.Input> = []
+    client.drain()?
+    while true {
+        if client.session.desktop != size {
+            size = client.session.desktop
+            window.resize(size)?
+        }
+        let damage = client.screen.take_damage()
+        let exposed = events.contains(.Exposed)
+        if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
+        events.clear()
+        input.clear()
+        window.wait(mut events)
+        for event in events {
+            match event {
+                .Quit => return,
+                .Input(one) => input.push(one),
+                .Readable | .Exposed => {} // handled below and on the next turn
+            }
+        }
+        // Input leaves before pictures are decoded: it is what the user is waiting on.
+        if input.len() > 0 { client.send(input)? }
+        if events.contains(.Readable) {
+            client.pump_ready()?
+            window.listen_again()
+        }
+    }
 }
 
 /// Prints why the program stops, and gives its exit status.
@@ -59,26 +114,27 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys } {
+    provide { rdp.tls.Sys, rdp.window.Sys } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
-        let .Some(path) = args.screenshot.clone() else {
-            std.sys.Stdio.eprintln("blood-rdp: only --screenshot works so far")
-            return 2
-        }
         try {
-            screenshot(args, path)?
+            match args.screenshot {
+                .Some(path) => screenshot(args, path)?,
+                .None => interactive(args)?,
+            }
             0
         } catch {
             Stop { message } => complain(message),
-            rdp.link.Error.Closed => complain("the server closed the connection"),
+            rdp.link.Error.Closed => complain("the server ended the session"),
             rdp.link.Error.Unreachable { host } => complain("cannot reach $host"),
-            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate changed to $fingerprint"),
+            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, remove its line from known_hosts. New one: $fingerprint"),
             rdp.link.Error.Network(e) => complain("network error: $e"),
             rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
             rdp.Error.Refused(refusal) => complain("the server refused: $refusal"),
             rdp.Error.Truncated { at } => complain("the server sent a PDU cut short at byte $at"),
             rdp.Error.Malformed { part } => complain("the server broke the protocol in $part"),
             rdp.Error.Unsupported { part } => complain("the server needs an unsupported feature of $part"),
+            rdp.window.Error.NoDisplay => complain("cannot open a window"),
+            rdp.window.Error.Lost => complain("the window was lost"),
             rdp.codec.Error.Malformed => complain("the server sent a broken picture"),
             rdp.codec.Error.Unsupported => complain("the server sent a picture in an unknown format"),
         }

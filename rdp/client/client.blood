@@ -11,7 +11,7 @@ pub linear struct Client {
 }
 
 /// Connects over `link`, which must already be secured, and answers until the session is active.
-priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -> rdp.Session needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -> rdp.Session needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let state = handshake.secured(mut link.tx)
     while true {
         link.flush()?
@@ -37,7 +37,7 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -
 }
 
 /// Connects to `host`. `trust` sees the certificate's SHA-256 before anything secret is sent.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let fd = rdp.link.dial(host, port)?
     let hello: Vec<u8> = []
     let handshake = rdp.ClientHandshake.start(options, mut hello)
@@ -83,7 +83,7 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, rdp.tls.Sys } {
 }
 
 /// Sends input now. Batch events that happen together in one call.
-pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
     rdp.push_input(mut c.link.tx, events)
     c.link.flush()?
 }
@@ -120,7 +120,7 @@ priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails {
     c.link.flush()?
 }
 
-priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { rdp.Error, rdp.codec.Error } {
     let at = head
     while c.assembler.next(pdu, mut at)? is .Some((kind, body)) {
         match kind {
@@ -170,3 +170,27 @@ pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { 
     c.process()?
     true
 }
+
+/// Handles what has arrived on a socket known to be readable, without waiting for more.
+pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+    c.link.receive()?
+    c.drain()?
+}
+
+/// Handles what is already in memory, such as pictures that came with the end of the handshake.
+pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+    // A batch may end with the server's goodbye: handle what came before it first.
+    let ended = false
+    while !ended && (c.link.take_buffered() catch {
+        rdp.link.Error.Closed => {
+            ended = true
+            false
+        }
+        e => fail e,
+    }) {}
+    c.process()?
+    if ended { fail rdp.link.Error.Closed }
+}
+
+/// SHA-256 of the server's certificate.
+pub fn Client.fingerprint(c: Client) -> [u8; 32] needs { rdp.tls.Sys } fails { rdp.link.Error } { c.link.fingerprint()? }

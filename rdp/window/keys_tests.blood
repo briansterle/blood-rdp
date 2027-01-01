@@ -1,0 +1,17 @@
+namespace rdp.window
+
+test "physical keys map to their PC scan codes" {
+    assert key_input(4, .Down) == .Some(.Scancode { code: 0x1E, extended: false, key: .Down }) // A
+    assert key_input(40, .Up) == .Some(.Scancode { code: 0x1C, extended: false, key: .Up }) // Enter
+    assert key_input(69, .Down) == .Some(.Scancode { code: 0x58, extended: false, key: .Down }) // F12
+    assert key_input(82, .Down) == .Some(.Scancode { code: 0x48, extended: true, key: .Down }) // Up arrow
+    assert key_input(97, .Down) == .Some(.Scancode { code: 0x49, extended: false, key: .Down }) // keypad 9
+    assert key_input(137, .Down) == .Some(.Scancode { code: 0x7D, extended: false, key: .Down }) // Yen
+    assert key_input(224, .Down) == .Some(.Scancode { code: 0x1D, extended: false, key: .Down }) // left Ctrl
+    assert key_input(231, .Down) == .Some(.Scancode { code: 0x5C, extended: true, key: .Down }) // right Windows
+}
+
+test "unknown keys send nothing" {
+    assert key_input(0, .Down) == .None
+    assert key_input(9999, .Down) == .None
+}

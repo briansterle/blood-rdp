@@ -10,7 +10,7 @@ priv struct Cli {
 priv struct Stop { message: str }
 
 /// Serves one client until it leaves. Returns frames sent and bytes used.
-priv fn serve(move fd: std.os.Fd, identity: rdp.tls.Identity) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn serve(move fd: std.os.Fd, identity: rdp.tls.Identity) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let peer = rdp.server.Peer.accept(move fd, identity, rdp.ServerOptions { require_nla: false })?
     defer peer.close()
     let size = peer.session.desktop
@@ -38,7 +38,7 @@ priv fn gave_up(reason: str) -> (u64, u64) needs { std.sys.Stdio } {
     (0, 0)
 }
 
-priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, rdp.tls.Sys } fails { Stop } {
+priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, rdp.tls.Sys } fails { Stop } {
     let identity = rdp.tls.Identity.selfsigned("blood-rdp") catch { e => fail Stop { message: "cannot make a certificate: $e" } }
     let ip = std.sys.IpAddr.parse(args.bind) catch { _ => fail Stop { message: "--bind must be an IP address" } }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, args.port), std.sys.ListenOptions {}) catch { e => fail Stop { message: "cannot listen: $e" } }

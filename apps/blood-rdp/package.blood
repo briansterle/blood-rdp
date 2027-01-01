@@ -8,6 +8,7 @@ Package {
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
         Dep { name: "rdp.link", caps: [.Net, .Random] },
         Dep { name: "rdp.client", caps: [.Net, .Random] },
+        Dep { name: "rdp.window", allow_ffi: true, caps: [.Tty] },
         Dep { name: "image", source: .Blood, caps: [] },
     ]
 }

@@ -1,0 +1,128 @@
+namespace rdp.window
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct RawEvent { priv kind: u32, priv code: i32, priv down: i32, priv x: i32, priv y: i32, priv locks: u32 }
+
+/// SDL, which must be used from the program's first thread.
+pub extern service Sys {
+    priv fn open(title: [u8], width: u32, height: u32, fd: i32) -> Option<Handle> = "rw_open"
+    priv fn close(w: Handle) = "rw_close"
+    priv fn resize(w: Handle, width: u32, height: u32) -> i32 = "rw_resize"
+    priv fn upload(w: Handle, pixels: [u32], x: u32, y: u32, width: u32, height: u32) -> i32 = "rw_upload"
+    priv fn present(w: Handle) = "rw_present"
+    priv fn rearm(w: Handle) = "rw_rearm"
+    priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { NoDisplay, Lost }
+
+/// What woke the window.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Quit,
+    /// The session's socket can be read. Call `listen_again` once it has been.
+    Readable,
+    Input(rdp.Input),
+    /// The window must be drawn again.
+    Exposed,
+}
+
+pub linear struct Window {
+    priv handle: Handle
+    /// Keys held down, to let go of when the window loses focus.
+    priv held: Vec<u32>
+    priv x: u16
+    priv y: u16
+}
+
+/// Opens a window for a desktop of `size`, woken by `fd` as well as by input.
+pub fn Window.open(title: str, size: rdp.Desktop, fd: std.os.BorrowedFd) -> Window needs { Sys } fails { Error } {
+    let .Some(handle) = Sys.open(std.bytes.of_str(title), size.width.to_u32(), size.height.to_u32(), fd.raw_fd()) else { fail .NoDisplay }
+    Window { handle, held: [], x: 0, y: 0 }
+}
+
+pub fn Window.close(move w: Window) needs { Sys } {
+    let Window { handle, .. } = move w
+    Sys.close(handle)
+}
+
+/// Changes the desktop's size. Show the whole picture afterwards.
+pub fn Window.resize(w: Window, size: rdp.Desktop) needs { Sys } fails { Error } {
+    if Sys.resize(w.handle, size.width.to_u32(), size.height.to_u32()) != 0 { fail .Lost }
+}
+
+/// Uploads `area` of `image` and shows it at once.
+pub fn Window.show(w: Window, image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } fails { Error } {
+    if !area.is_empty() {
+        let result = Sys.upload(w.handle, image.pixels, area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())
+        if result != 0 { fail .Lost }
+    }
+    Sys.present(w.handle)
+}
+
+pub fn Window.listen_again(w: Window) needs { Sys } { Sys.rearm(w.handle) }
+
+/// Sleeps until something happens, then appends everything that has.
+pub fn Window.wait(mut w: Window, mut events: Vec<Event>) needs { Sys } {
+    let timeout: i32 = -1
+    let raw = RawEvent { kind: 0, code: 0, down: 0, x: 0, y: 0, locks: 0 }
+    while Sys.next(w.handle, timeout, mut raw) != 0 {
+        timeout = 0
+        w.translate(raw, mut events)
+    }
+}
+
+priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) {
+    let key: rdp.Key = if raw.down != 0 { .Down } else { .Up }
+    match raw.kind {
+        1 => events.push(.Quit),
+        2 => events.push(.Readable),
+        3 => {
+            let usage = raw.code.to_u32()
+            w.held.retain { other => other != usage }
+            if key == .Down { w.held.push(usage) }
+            if key_input(usage, key) is .Some(input) { events.push(.Input(input)) }
+        }
+        4 => {
+            w.x = raw.x.to_u16()
+            w.y = raw.y.to_u16()
+            // Only the newest position matters, so a burst of motion costs one event.
+            let last = events.len()
+            if last > 0 && events[last - 1] is .Input(.Move { .. }) { events.truncate(last - 1) }
+            events.push(.Input(.Move { x: w.x, y: w.y }))
+        }
+        5 => {
+            w.x = raw.x.to_u16()
+            w.y = raw.y.to_u16()
+            let button: rdp.Button = match raw.code {
+                1 => .Left,
+                2 => .Middle,
+                3 => .Right,
+                4 => .Back,
+                5 => .Forward,
+                _ => return,
+            }
+            events.push(.Input(.Press { button, key, x: w.x, y: w.y }))
+        }
+        6 => {
+            if raw.y != 0 { events.push(.Input(.Wheel { delta: step(raw.y), horizontal: false, x: w.x, y: w.y })) }
+            if raw.x != 0 { events.push(.Input(.Wheel { delta: step(raw.x), horizontal: true, x: w.x, y: w.y })) }
+        }
+        7 => {
+            if key == .Up {
+                for usage in w.held { if key_input(usage, .Up) is .Some(input) { events.push(.Input(input)) } }
+                w.held.clear()
+            } else { events.push(.Input(.Locks { bits: raw.locks.to_u8() })) }
+        }
+        8 => events.push(.Exposed),
+        _ => {} // events SDL sends that nothing here uses
+    }
+}
+
+priv fn step(v: i32) -> i16 { std.num.clamp(v, -255, 255).to_i16() }

@@ -72,7 +72,8 @@ priv fn Link.send_sealed(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fail
     if link.outgoing.len() > 0 { std.sys.Net.send(link.fd, link.outgoing) catch { e => fail Error.Network(e) } }
 }
 
-priv fn Link.receive(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+/// Reads the socket once. Does not block if `wait` or a poll said it is readable.
+pub fn Link.receive(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.sealed.clear()
     let count = std.sys.Net.recv_upto(link.fd, mut link.sealed, READ_SIZE) catch { e => fail Error.Network(e) }
     if count == 0 { fail Error.Closed }

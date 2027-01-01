@@ -1,0 +1,17 @@
+namespace blood_rdp
+
+test "a server is pinned by host and port" {
+    let text = "a:3389 11\nb:3389 22\nb:3390 33\n"
+    assert pinned(text, "b:3389") == .Some("22")
+    assert pinned(text, "b:3390") == .Some("33")
+    assert pinned(text, "c:3389") == .None
+}
+
+test "adding a pin keeps the earlier ones" {
+    provide { std.sys.MemFs } {
+        assert read_pins("/home/me/blood-rdp")? == ""
+        add_pin("/home/me/blood-rdp", "a:3389", "11")?
+        add_pin("/home/me/blood-rdp", "b:3389", "22")?
+        assert read_pins("/home/me/blood-rdp")? == "a:3389 11\nb:3389 22\n"
+    }
+}
