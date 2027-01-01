@@ -6,7 +6,12 @@ namespace rdp.desktop
 const ANSWER_MS: u64 = 15_000
 const END_MS: u64 = 8_000
 
-priv struct Running { priv keeper: std.sys.IoChild, priv place: Place }
+/// How long a change of the keyboard's layout may take, and the one that Xvfb begins with.
+const LAYOUT_MS: u64 = 2_000
+const DEFAULT_LAYOUT: str = "us"
+
+/// A desktop, and the layout that its keyboard was last given.
+priv struct Running { priv keeper: std.sys.IoChild, priv place: Place, priv layout: str }
 
 /// Where the desktop comes from, for all tasks. It has to be closed, as a `Shared` has to, but tasks could not
 /// borrow it if it were called linear.
@@ -30,18 +35,21 @@ pub fn Host.close(move h: Host) needs { std.sys.Process } {
     running.release_mutex_with { move slot => if move slot is .Some(one) { one.stop() } }
 }
 
-/// The desktop, in this size: the one that runs, or a new one.
-pub fn Host.enter(h: Host, size: rdp.Desktop) -> Place needs { Sys, std.sys.Process } fails { Failed } {
+/// The desktop, in this size and with this keyboard: the one that runs, or a new one.
+pub fn Host.enter(h: Host, size: rdp.Desktop, keyboard: u32) -> Place needs { Sys, std.sys.Process } fails { Failed } {
     h.running.with_mutex { mut slot =>
         if std.mem.take(mut slot) is .Some(one) {
             if one.is_alive() {
+                one.set_layout(keyboard, h.env)
                 let place = put(mut slot, move one)
                 resize(place, size)?
                 return place
             }
             one.stop() // first, as the next one may want the same display
         }
-        put(mut slot, start(Order { command: h.command.clone(), size, display: h.display.clone() }, h.env)?)
+        let fresh = start(Order { command: h.command.clone(), size, display: h.display.clone() }, h.env)?
+        fresh.set_layout(keyboard, h.env)
+        put(mut slot, move fresh)
     }
 }
 
@@ -65,7 +73,7 @@ priv fn start(order: Order, env: Vec<str>) -> Running needs { std.sys.Process } 
         if (keeper.read_stdout_within(mut said, ANSWER_MS * NS_PER_MS) ?? 0) == 0 { break }
     }
     match Place.from_line(std.text.from_utf8_lossy(said.view_of())) {
-        .Some(place) => Running { keeper, place },
+        .Some(place) => Running { keeper, place, layout: DEFAULT_LAYOUT.clone() },
         .None => {
             stop(move keeper)
             fail Failed { reason: "there is no desktop" }
@@ -77,6 +85,21 @@ priv fn start(order: Order, env: Vec<str>) -> Running needs { std.sys.Process } 
 priv fn Running.is_alive(mut r: Running) -> bool {
     let word = std.bytes.Bytes.new()
     (try r.keeper.read_stdout_within(mut word, 0)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+}
+
+/// Gives the keyboard the layout that the client has. Without setxkbmap, or if nothing like it exists here,
+/// it stays as it is.
+priv fn Running.set_layout(mut r: Running, keyboard: u32, env: [str]) needs { std.sys.Process } {
+    let .Some(layout) = rdp.xkb_layout(keyboard) else { return }
+    if layout == r.layout { return }
+    let command = std.sys.command("setxkbmap")
+    command.args = ["-display", r.place.display.clone(), "-layout", layout.clone()]
+    let vars = [one.clone() for one in env if !one.starts_with("XAUTHORITY=")]
+    vars.push("XAUTHORITY=${r.place.authority}")
+    command.env = .Some(vars)
+    let .Ok(child) = try std.sys.spawn_io(command, background(.Null, .Null)) else { return }
+    if (child.wait_within(LAYOUT_MS * NS_PER_MS) ?? .None) is .Some(_) { r.layout = layout }
+    child.abort()
 }
 
 priv fn Running.stop(move r: Running) needs { std.sys.Process } {

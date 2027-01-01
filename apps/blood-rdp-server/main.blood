@@ -49,7 +49,7 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tl
         // The client comes first, as the desktop takes its size.
         let peer = accept(arrivals, identity, account, rdp.ServerOptions { resizable: true })?
         defer peer.close()
-        let place = own.enter(peer.session.desktop)?
+        let place = own.enter(peer.session.desktop, peer.keyboard)?
         let screen = rdp.screen.Screen.open(place.display, place.cookie)?
         defer screen.close()
         // Another client may have asked for its own size by now.
@@ -70,7 +70,7 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tl
     defer screen.close()
     let peer = accept(arrivals, identity, account, rdp.ServerOptions { desktop: .Some(screen.size()) })?
     defer peer.close()
-    attach(mut peer, mut screen, rdp.desktop.Place { display: args.display.clone(), cookie: [] }, false, sound_hub, mut totals)?
+    attach(mut peer, mut screen, rdp.desktop.Place { display: args.display.clone(), cookie: [], authority: "" }, false, sound_hub, mut totals)?
 }
 
 /// Adds the clipboard and the sound at `place`, and shares its screen. Only one of our `own` follows the client's window.
@@ -106,12 +106,15 @@ priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, identity: rdp.tls.Identity
 priv fn gave_up(reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("client failed: $reason") }
 
 /// Where desktops come from, if clients shall have one of their own.
-priv fn own_host(args: Cli) -> Option<rdp.desktop.Host> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+priv fn own_host(args: Cli) -> Option<rdp.desktop.Host> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let .Some(command) = args.start else { return .None }
     if command.trim().is_empty() { fail Stop { message: "--start needs a command, such as openbox-session" } }
     if args.demo { fail Stop { message: "--start and --demo do not go together" } }
     if !args.display.is_empty() && rdp.desktop.display_number(args.display) is .None { fail Stop { message: "with --start, --display must be a number such as :7" } }
     if std.sys.which("Xvfb", .BinaryOnly) is .None { fail Stop { message: "--start needs Xvfb. It is in the package xorg-x11-server-Xvfb on Fedora, and xvfb on Debian" } }
+    if std.sys.which("setxkbmap", .BinaryOnly) is .None {
+        std.sys.Stdio.eprintln("setxkbmap is missing, so the desktop has a US keyboard. It is in the package setxkbmap on Fedora, and x11-xkb-utils on Debian")
+    }
     .Some(rdp.desktop.Host.new(command, args.display))
 }
 

@@ -1,0 +1,118 @@
+/// Keyboard layouts. RDP sends the places of keys, and the server needs to know what is printed on them.
+namespace rdp
+
+/// A layout by the number Windows has for it and by the name X11 has for it.
+priv struct Layout {
+    code: u32
+    xkb: str
+    /// What the keys at `LAYOUT_PROBES` type, as xkeyboard-config 2.48 has it. A space stands for an
+    /// accent that waits for a letter.
+    keys: str
+}
+
+/// Which keys tell layouts apart, by USB HID usage: 18 alone, then 4 with Shift, then 4 with AltGr.
+pub const LAYOUT_PROBES: [u32; 26] = [
+    53, 45, 46, 20, 26, 28, 47, 48, 49, 4, 51, 52, 29, 16, 54, 55, 56, 100, // ` - = Q W Y [ ] \\ A ; ' Z M , . / and the one beside Shift
+    31, 32, 45, 46, // 2 3 - =
+    4, 8, 15, 22, // A E L S
+]
+
+pub const PROBES_ALONE: u64 = 18
+pub const PROBES_SHIFTED: u64 = 4
+
+const US: u32 = 0x409
+
+const LAYOUTS: [Layout; 39] = [
+    Layout { code: 0x409, xkb: "us", keys: "`-=qwy[]\\a;'zm,./<@#_+aels" }, // US
+    Layout { code: 0x20409, xkb: "us(intl)", keys: " -=qwy[]\\a; zm,./\\@#_+áéøß" }, // US international
+    Layout { code: 0x10409, xkb: "us(dvorak)", keys: "`[]',f/=\\as-;mwvz<@#{}a no" }, // Dvorak
+    Layout { code: 0x809, xkb: "gb", keys: "`-=qwy[]#a;'zm,./\\\"£_+æełß" }, // British
+    Layout { code: 0x407, xkb: "de", keys: " ß qwzü+#aöäym,.-<\"§? æ€łſ" }, // German and Austrian
+    Layout { code: 0x807, xkb: "ch", keys: "§' qwzü $$aöäym,.-<\"*? æ€łß" }, // Swiss German
+    Layout { code: 0x100C, xkb: "ch(fr)", keys: "§' qwzè $$aéàym,.-<\"*? æ€łß" }, // Swiss French
+    Layout { code: 0x40C, xkb: "fr", keys: "²)=azy $$*qmùw,;:!<23°+@€łß" }, // French
+    Layout { code: 0x80C, xkb: "be", keys: "²)-azy $$µqmùw,;:=<23°_æ€łß" }, // Belgian
+    Layout { code: 0x40A, xkb: "es", keys: "º'¡qwy +çañ zm,.-<\"·?¿æ€łß" }, // Spanish
+    Layout { code: 0x80A, xkb: "latam", keys: "|'¿qwy +}añ{zm,.-<\"#?¡æ€łß" }, // Latin American
+    Layout { code: 0x816, xkb: "pt", keys: "\\'«qwy+  açºzm,.-<\"#?»æ€łß" }, // Portuguese
+    Layout { code: 0x416, xkb: "br", keys: "'-=qwy []aç zm,.;\\@#_+æ°łß" }, // Brazilian
+    Layout { code: 0x410, xkb: "it", keys: "\\'ìqwyè+ùaòàzm,.-<\"£?^æ€łß" }, // Italian
+    Layout { code: 0x406, xkb: "dk", keys: "½+ qwyå 'aæøzm,.-<\"#? ª€łß" }, // Danish
+    Layout { code: 0x414, xkb: "no", keys: "|+\\qwyå 'aøæzm,.-<\"#? ª€łß" }, // Norwegian
+    Layout { code: 0x41D, xkb: "se", keys: "§+ qwyå 'aöäzm,.-<\"#? ª€łß" }, // Swedish and Finnish
+    Layout { code: 0x413, xkb: "nl", keys: "@/°qwy *<a+ zm,.-]\"#? á€łß" }, // Dutch
+    Layout { code: 0x415, xkb: "pl", keys: "`-=qwy[]\\a;'zm,./<@#_+ąęłś" }, // Polish
+    Layout { code: 0x405, xkb: "cz", keys: ";= qwzú) aů§ym,.-\\23% ~€Łđ" }, // Czech
+    Layout { code: 0x41B, xkb: "sk", keys: ";= qwzúäňaô§ym,.-\\23% ~€Łđ" }, // Slovak
+    Layout { code: 0x40E, xkb: "hu", keys: "0üóqwzőúűaéáym,.-í\"+ÜÓäÄŁđ" }, // Hungarian
+    Layout { code: 0x41A, xkb: "hr", keys: "`'+qwzšđžačćym,.-<\"#?*æ€ł„" }, // Croatian, Slovenian and Serbian in Latin letters
+    Layout { code: 0x20418, xkb: "ro", keys: "`-=qwy[]\\a;'zm,./\\@#_+ă€łș" }, // Romanian
+    Layout { code: 0x41F, xkb: "tr", keys: "\"*-qwyğü,aşizmöç.<'^?_â€ ß" }, // Turkish
+    Layout { code: 0x408, xkb: "gr", keys: "`-=;ςυ[]\\α 'ζμ,./«@#_+α€ϲ§" }, // Greek
+    Layout { code: 0x419, xkb: "ru", keys: "ё-=йцнхъ\\фжэяьбю./\"№_+фуды" }, // Russian
+    Layout { code: 0x422, xkb: "ua", keys: "'-=йцнхїґфжєяьбю./\"№_+фўђы" }, // Ukrainian
+    Layout { code: 0x423, xkb: "by", keys: "ё-=йцнх'\\фжэяьбю./\"№_+фуды" }, // Belarusian
+    Layout { code: 0x30402, xkb: "bg", keys: "(-.,ущц;„ьмчюпрлбѝ?+$$€ыэвѣ" }, // Bulgarian
+    Layout { code: 0x40D, xkb: "il", keys: ";-=/'ט][\\שף,זצתץ.<@#_+  ” " }, // Hebrew
+    Layout { code: 0x401, xkb: "ara", keys: "ذ-=ضصغجد\\شكطئةوزظ|@#_+شثمس" }, // Arabic
+    Layout { code: 0x411, xkb: "jp", keys: " -^qwy@[]a;:zm,./<\"#=~aels" }, // Japanese
+    Layout { code: 0x40F, xkb: "is", keys: " ö-qwyð'+aæ zm,.þ<\"#Ö_æ€łß" }, // Icelandic
+    Layout { code: 0x425, xkb: "ee", keys: " + qwyüõ'aöäzm,.-<\"#? æ€łš" }, // Estonian
+    Layout { code: 0x20426, xkb: "lv", keys: "`-=qwy[]\\a;'zm,./<@#_+āēļš" }, // Latvian
+    Layout { code: 0x10427, xkb: "lt", keys: "`-žqwy[]\\a;'zm,./–ČĘ_Žæ€łß" }, // Lithuanian
+    Layout { code: 0x1009, xkb: "ca", keys: "#-=qwy  <a; zm,.é«\"/_+a€ls" }, // Canadian French
+    Layout { code: 0x11009, xkb: "ca(multix)", keys: "/-=qwy çàa;èzm,.éù@#_+a€ls" }, // Canadian
+]
+
+const SPACE: u32 = 0x20
+
+/// What the keys type, with 0 for accents.
+priv fn Layout.key_codes(layout: Layout) -> Vec<u32> { [if key == SPACE { 0 } else { key } for key: u32 in layout.keys.chars()] }
+
+/// How many of the `keys` are as this layout has them.
+priv fn Layout.count_fitting(layout: Layout, keys: [u32]) -> u64 {
+    let known: Vec<u32> = layout.key_codes()
+    let places: Vec<u64> = [i for i in 0..std.num.min(known.len(), keys.len()) if known[i] != 0 && known[i] == keys[i]]
+    places.len()
+}
+
+/// The Windows number of the layout whose keys type `keys`, in the order of `LAYOUT_PROBES`. It is the one
+/// for the US if no layout comes near.
+pub fn layout_of(keys: [u32]) -> u32 {
+    let (best, most) = (US, LAYOUT_PROBES.len() / 2)
+    for layout in LAYOUTS {
+        let fitting = layout.count_fitting(keys)
+        if fitting > most {
+            best = layout.code
+            most = fitting
+        }
+    }
+    best
+}
+
+/// What X11 calls the layout with this Windows number, or else one of the same language.
+pub fn xkb_layout(code: u32) -> Option<str> {
+    for layout in LAYOUTS { if layout.code == code { return .Some(layout.xkb.clone()) } }
+    for layout in LAYOUTS { if layout.code & 0x3FF == code & 0x3FF { return .Some(layout.xkb.clone()) } }
+    .None
+}
+
+test "every layout is recognized by its keys" {
+    for layout in LAYOUTS {
+        let keys = layout.key_codes()
+        assert keys.len() == LAYOUT_PROBES.len()
+        assert layout_of(keys) == layout.code
+    }
+}
+
+test "keys that fit no layout count as the US one" {
+    assert layout_of(Vec.filled<u32>(LAYOUT_PROBES.len(), 0)) == US
+    assert layout_of([]) == US
+}
+
+test "a layout has a name on X11, if only that of its language" {
+    assert xkb_layout(0x407) == .Some("de")
+    assert xkb_layout(0xC07) == .Some("de")
+    assert xkb_layout(0x100C) == .Some("ch(fr)")
+    assert xkb_layout(0x7F) == .None
+}

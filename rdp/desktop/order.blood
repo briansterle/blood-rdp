@@ -14,9 +14,10 @@ pub struct Order {
     pub display: str
 }
 
-/// How to reach a display. An empty cookie leaves the login to the X library.
+/// How to reach a display. An empty cookie leaves the login to the X library. The `authority` is a file
+/// with the cookie, for other programs.
 @derive(Eq)
-pub struct Place { pub display: str, pub cookie: Vec<u8> }
+pub struct Place { pub display: str, pub cookie: Vec<u8>, pub authority: str }
 
 fn Order.to_args(o: Order) -> Vec<str> { [KEEPER.clone(), "${o.size.width}x${o.size.height}", o.display.clone(), o.command.clone()] }
 
@@ -30,13 +31,16 @@ fn Order.from_args(args: [str]) -> Option<Order> {
 }
 
 /// The line that tells the server where its new desktop is.
-fn Place.to_line(p: Place) -> str { "${p.display} ${std.enc.hex_str(p.cookie)}\n" }
+fn Place.to_line(p: Place) -> str { "${p.display} ${std.enc.hex_str(p.cookie)} ${p.authority}\n" }
 
 fn Place.from_line(line: str) -> Option<Place> {
-    let parts = line.trim().split(" ")
-    if parts.len() != 2 || display_number(parts[0]) is .None { return .None }
-    let cookie: Option<Vec<u8>> = try std.enc.hex_decode_vec(parts[1])
-    .Some(Place { display: parts[0].clone(), cookie: cookie? })
+    let head: Option<std.text.Pair> = try line.trim().split_once(" ")
+    let .Some(std.text.Pair { before: display, after: rest }) = head else { return .None }
+    let tail: Option<std.text.Pair> = try rest.split_once(" ")
+    let .Some(std.text.Pair { before: hex, after: authority }) = tail else { return .None }
+    if display_number(display) is .None { return .None }
+    let cookie: Option<Vec<u8>> = try std.enc.hex_decode_vec(hex)
+    .Some(Place { display: display.clone(), cookie: cookie?, authority: authority.clone() })
 }
 
 /// The number in a name like `:7`.

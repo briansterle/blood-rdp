@@ -82,6 +82,8 @@ pub linear struct Peer {
     priv reactivating: bool
     pub session: rdp.Session
     pub info: rdp.ClientInfo
+    /// The layout of the client's keyboard, by the number that Windows has for it.
+    pub keyboard: u32
     /// Whether the client wants pictures. False while its window is hidden.
     pub visible: bool
 }
@@ -106,6 +108,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     }
     link.stop_waiting()?
     let (width, height) = (session.desktop.width.to_u64(), session.desktop.height.to_u64())
+    let keyboard = client.keyboard_layout
     let pipeline = Pipeline.start(session, client, options.resizable, mut link.tx)
     let sound_channel: Option<rdp.ChannelId> = .None
     for channel in session.channels {
@@ -116,6 +119,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     link.flush()?
     Peer {
         link
+        keyboard
         tracker: rdp.codec.Tracker.new(width, height)
         clock: std.time.Timer.start()
         pipeline

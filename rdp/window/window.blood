@@ -25,6 +25,7 @@ pub extern service Sys {
     priv fn follow(w: Handle, fd: i32) = "rw_follow"
     priv fn rename(w: Handle, title: [u8]) = "rw_rename"
     priv fn hide(w: Handle) = "rw_hide"
+    priv fn typed(usages: [u32], alone: u64, shifted: u64, mut out: [u32]) -> i32 = "rw_typed"
 }
 
 @derive(Copy, Eq, Show)
@@ -51,6 +52,13 @@ pub linear struct Window {
     priv held: Vec<u32>
     priv x: u16
     priv y: u16
+}
+
+/// The Windows number of the local keyboard layout.
+pub fn keyboard_layout() -> u32 needs { Sys } fails { Error } {
+    let keys: Vec<u32> = Vec.filled(rdp.LAYOUT_PROBES.len(), 0)
+    if Sys.typed(rdp.LAYOUT_PROBES, rdp.PROBES_ALONE, rdp.PROBES_SHIFTED, mut keys) != 0 { fail .NoDisplay }
+    rdp.layout_of(keys)
 }
 
 /// Opens a window for a desktop of `size`, woken by `fd` as well as by input.

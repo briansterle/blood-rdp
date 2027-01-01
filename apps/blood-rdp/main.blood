@@ -52,6 +52,8 @@ priv struct Surroundings {
     password: str
     /// Where the certificates of known servers are kept.
     folder: str
+    /// The keyboard's layout, by the number that Windows has for it.
+    keyboard: u32
 }
 
 /// The password from the environment, or else from the terminal. It is empty if the user gives none.
@@ -65,9 +67,9 @@ priv fn find_password(args: Cli) -> str needs { std.sys.Env, std.sys.Stdio, std.
 /// Longest password to type, in bytes. Windows takes 127 characters.
 const MAX_PASSWORD: u64 = 512
 
-priv fn surroundings(args: Cli) -> Surroundings needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+priv fn surroundings(args: Cli, keyboard: u32) -> Surroundings needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
     let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
-    Surroundings { password: find_password(args)?, folder }
+    Surroundings { password: find_password(args)?, folder, keyboard }
 }
 
 /// How long connecting may take, in milliseconds.
@@ -75,7 +77,7 @@ priv fn limit_of(args: Cli) -> u64 { args.timeout.saturating_mul(1000) }
 
 /// Connects, unless the server's certificate changed since it was first seen.
 priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let Surroundings { password, folder } = around.clone()
+    let Surroundings { password, folder, keyboard } = around.clone()
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
@@ -83,6 +85,7 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
             width: size.width
             height: size.height
             name: "blood-rdp"
+            keyboard_layout: keyboard
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
             channels: channels(args)
         }
@@ -115,8 +118,11 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
     client
 }
 
+/// Nobody types into a screenshot.
+const US_KEYBOARD: u32 = 0x409
+
 priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
-    let client = connect(args, surroundings(args)?, parse_size(args.size)?, limit_of(args))?
+    let client = connect(args, surroundings(args, US_KEYBOARD)?, parse_size(args.size)?, limit_of(args))?
     defer client.close()
     let drawing = std.time.Timer.start()
     client.drain()?
@@ -183,7 +189,7 @@ priv fn interactive(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
-    let around = surroundings(args)?
+    let around = surroundings(args, rdp.window.keyboard_layout()?)?
     let connecting = std.time.Timer.start()
     let client = connect(args, around, parse_size(args.size)?, limit_of(args))?
     // What was quick once should be so again. A way that is still broken is better tried anew than waited for.

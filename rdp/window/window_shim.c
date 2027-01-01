@@ -198,13 +198,17 @@ static void leave_bus_alone(void) {
     SDL_setenv_unsafe("DBUS_SESSION_BUS_ADDRESS", "disabled:", 0); /* an address that is set already stays */
 }
 
-rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
-    char name[MAX_TITLE];
-    copy_title(name, title, n);
+static bool start_video(void) {
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     leave_bus_alone();
-    if (!SDL_Init(SDL_INIT_VIDEO)) return NULL;
+    return SDL_Init(SDL_INIT_VIDEO);
+}
+
+rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
+    char name[MAX_TITLE];
+    copy_title(name, title, n);
+    if (!start_video()) return NULL;
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
     SDL_SetAtomicInt(&w->fd, fd);
@@ -358,6 +362,18 @@ static void locate(rw_window *w, float x, float y, rw_event *out) {
 static uint32_t locks(void) {
     SDL_Keymod m = SDL_GetModState();
     return ((m & SDL_KMOD_SCROLL) ? 1u : 0u) | ((m & SDL_KMOD_NUM) ? 2u : 0u) | ((m & SDL_KMOD_CAPS) ? 4u : 0u);
+}
+
+/* Tells which characters keys type, given as HID usages: `alone` keys without a modifier, then `shifted`
+ * ones, and the rest with AltGr. Zero stands for none. Returns 0, or -1 if there is no display. */
+int32_t rw_typed(const uint32_t *usages, size_t n, size_t alone, size_t shifted, uint32_t *typed, size_t cap) {
+    if (cap < n || !start_video()) return -1;
+    for (size_t i = 0; i < n; i++) {
+        SDL_Keymod mod = i < alone ? SDL_KMOD_NONE : i < alone + shifted ? SDL_KMOD_LSHIFT : SDL_KMOD_MODE;
+        SDL_Keycode key = SDL_GetKeyFromScancode((SDL_Scancode)usages[i], mod, false);
+        typed[i] = key < SDLK_SCANCODE_MASK ? key : 0;
+    }
+    return 0;
 }
 
 /* Waits up to `timeout_ms` (-1 = forever, 0 = not at all). Returns 1 if `out` holds an event. */

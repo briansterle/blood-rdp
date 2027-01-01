@@ -35,13 +35,15 @@ Client
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
 password it logs in with network level authentication, without one over plain TLS,
-where some servers ask on their own screen. It remembers the certificate of each server on the first
-connection and refuses to connect if it changes. The certificates are kept in
-~/.config/blood-rdp/known_hosts.
+where some servers ask on their own screen. It remembers the certificate of each
+server on the first connection and refuses to connect if it changes. The
+certificates are kept in ~/.config/blood-rdp/known_hosts.
 
 If the network fails, the window stays, with a darker picture, and the client
 connects again until you close it. A gap of some seconds does not end the session
 at all.
+
+The server hears which layout your keyboard has when you connect.
 
 It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
 progressive), ClearCodec and planar pictures, and plain bitmaps from older
@@ -74,7 +76,8 @@ With --start the server shares a desktop of its own instead, which runs COMMAND,
 such as startxfce4 or openbox-session. It needs Xvfb, which is in the package
 xorg-x11-server-Xvfb on Fedora. The desktop starts at the first login, and its
 size follows the window of the client that last asked for one. It stays when the
-clients leave, and ends with COMMAND or with the server.
+clients leave, and ends with COMMAND or with the server. Its keyboard gets the
+layout of the client that came last, if setxkbmap is installed.
 
 Its certificate and key are made on the first start and kept in
 ~/.config/blood-rdp/server.pem. Remove the file to get new ones.

@@ -63,7 +63,7 @@ priv fn write_authority(path: str, cookie: [u8]) needs { std.sys.Fs } fails { st
 priv fn host(order: Order, authority: str, cookie: [u8]) needs { Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { Failed } {
     let _ = Sys.adopt()
     let (server, display) = start_server(order, authority)?
-    let place = Place { display, cookie: cookie.to_vec() }
+    let place = Place { display, cookie: cookie.to_vec(), authority: authority.clone() }
     let started = try {
         // Programs look at the size when they start.
         resize(place, order.size)?
