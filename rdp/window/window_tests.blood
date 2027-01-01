@@ -20,3 +20,11 @@ test "monitors of different scales touch, and none covers another" {
     // One above the other.
     assert in_pixels([spot(0, 0, 1920, 1080, 2), spot(0, 1080, 1920, 1080, 1)]) == [(0, 0), (0, 2160)]
 }
+
+test "a fast turn of the wheel keeps its whole length" {
+    assert turns(0).is_empty()
+    assert turns(-120) == [-120i16]
+    assert turns(600) == [255i16, 255, 90]
+    assert turns(-256) == [-255i16, -1]
+    assert turns(2_000_000_000).len() == 40 && turns(-2_000_000_000).len() == 40
+}

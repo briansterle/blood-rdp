@@ -36,10 +36,10 @@ const GUIS: [u32; 2] = [LGUI, RGUI]
 priv fn is_gui(usage: u32) -> bool { usage == LGUI || usage == RGUI }
 priv fn is_ctrl(usage: u32) -> bool { usage == LCTRL || usage == RCTRL }
 priv fn is_mod(usage: u32) -> bool { usage >= LCTRL && usage <= RGUI }
-/// Cmd+A, C, F, V, X, Z reach the server as Ctrl with the same letter on macOS.
-priv fn is_mac_ctrl(usage: u32) -> bool { usage is 4 | 6 | 9 | 25 | 27 | 29 }
-/// Cmd+H, M, Q, W are taken by SDL's own menu on macOS.
-priv fn is_mac_menu(usage: u32) -> bool { usage is 11 | 16 | 20 | 26 }
+/// Cmd+A, C, F, V, W, X, Z reach the server as Ctrl with the same letter on macOS.
+priv fn is_mac_ctrl(usage: u32) -> bool { usage is 4 | 6 | 9 | 25 | 26 | 27 | 29 }
+/// Cmd+H, M, Q are for SDL's own menu on macOS: hide, minimize, quit.
+priv fn is_mac_menu(usage: u32) -> bool { usage is 11 | 16 | 20 }
 
 /// What to do about a key.
 @derive(Copy, Eq, Show)
@@ -109,8 +109,8 @@ pub fn Keys.mac_flush_gui(mut k: Keys, mut out: Vec<(u32, rdp.Key)>) {
     for gui in pending { k.emit(gui, .Down, mut out) }
 }
 
-/// Handles a key event on macOS, translating Cmd+C/X/V/A/Z/F to Ctrl+<letter>, dropping
-/// Cmd+Q/W/H/M (taken by SDL's menu), and leaving Cmd alone as the Windows key. Returns whether
+/// Handles a key event on macOS, translating Cmd+C/X/V/A/Z/F/W to Ctrl+<letter>, dropping
+/// Cmd+Q/H/M (taken by SDL's menu), and leaving Cmd alone as the Windows key. Returns whether
 /// Ctrl+Alt+Enter toggled full screen.
 pub fn Keys.mac_step(mut k: Keys, usage: u32, key: rdp.Key, mut out: Vec<(u32, rdp.Key)>) -> bool {
     if usage == ENTER && k.taken {

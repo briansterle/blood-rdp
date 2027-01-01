@@ -372,8 +372,8 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
             events.push(.Input(.Press { button, key, x: w.x, y: w.y }))
         }
         6 => {
-            if raw.y != 0 { events.push(.Input(.Wheel { delta: step(raw.y), horizontal: false, x: w.x, y: w.y })) }
-            if raw.x != 0 { events.push(.Input(.Wheel { delta: step(raw.x), horizontal: true, x: w.x, y: w.y })) }
+            for delta in turns(raw.y) { events.push(.Input(.Wheel { delta, horizontal: false, x: w.x, y: w.y })) }
+            for delta in turns(raw.x) { events.push(.Input(.Wheel { delta, horizontal: true, x: w.x, y: w.y })) }
         }
         7 => {
             if key == .Up {
@@ -399,4 +399,18 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
     false
 }
 
-priv fn step(v: i32) -> i16 { std.num.clamp(v, -255, 255).to_i16() }
+/// Most that one message can turn the wheel, where 120 is a notch, and most that one event is worth.
+const MAX_TURN: i32 = 255
+const MAX_TURNS: i32 = 40
+
+/// A turn of the wheel in parts that fit into a message each. The flick of a trackpad can be many notches.
+fn turns(v: i32) -> Vec<i16> {
+    let left = std.num.clamp(v, -MAX_TURN * MAX_TURNS, MAX_TURN * MAX_TURNS)
+    let parts: Vec<i16> = []
+    while left != 0 {
+        let part = std.num.clamp(left, -MAX_TURN, MAX_TURN)
+        parts.push(part.to_i16())
+        left -= part
+    }
+    parts
+}

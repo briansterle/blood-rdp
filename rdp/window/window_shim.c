@@ -81,6 +81,7 @@ typedef struct rw_window {
     int framed_w, framed_h;  /* of the window outside of full screen */
     char title[MAX_TITLE];
     uint32_t socket_event, raise_event, watched_event, mic_event;
+    uint64_t cmd_w;          /* when Cmd+W was last pressed on a Mac */
     SDL_Cursor *cursor;
 #if !defined(_WIN32)
     SDL_Thread *watcher;
@@ -426,6 +427,7 @@ static bool start_video(void) {
     SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"); /* in full screen it is for the server */
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0"); /* the other monitors stay in use */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0"); /* rw_next decides about that */
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1"); /* a flick on the trackpad rolls on, as everywhere on a Mac */
     SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");  /* a key held down repeats */
@@ -787,12 +789,19 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         return 1;
     }
     switch (e.type) {
-    case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        /* SDL's menu on a Mac closes the window with Cmd+W, which is meant for the remote program. */
+        if (w->cmd_w && e.window.timestamp - w->cmd_w < SDL_NS_PER_SECOND / 2) break;
+        out->kind = EV_QUIT;
+        break;
+    case SDL_EVENT_QUIT:
         out->kind = EV_QUIT;
         break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
+#if defined(__APPLE__)
+        if (e.key.down && e.key.scancode == SDL_SCANCODE_W && (e.key.mod & SDL_KMOD_GUI)) w->cmd_w = e.key.timestamp;
+#endif
         out->kind = EV_KEY;
         out->code = (int32_t)e.key.scancode;
         out->down = e.key.down;

@@ -91,8 +91,8 @@ priv fn check_all_orders(usages: [u32], state: Vec<u8>, mut seq: Vec<(u32, rdp.K
     }
 }
 
-test "macOS Cmd shortcuts map C, X, V, A, Z, F to Ctrl" {
-    for letter in [4u32, 6, 9, 25, 27, 29] { // A, C, F, V, X, Z
+test "macOS Cmd shortcuts map C, X, V, A, Z, F, W to Ctrl" {
+    for letter in [4u32, 6, 9, 25, 26, 27, 29] { // A, C, F, V, W, X, Z
         assert mac_play([(LGUI, .Down), (letter, .Down), (letter, .Up), (LGUI, .Up)])
             == [(LCTRL, .Down), (letter, .Down), (letter, .Up), (LCTRL, .Up)]
         assert mac_play([(RGUI, .Down), (letter, .Down), (RGUI, .Up), (letter, .Up)])
@@ -106,8 +106,8 @@ test "macOS Cmd shortcuts map C, X, V, A, Z, F to Ctrl" {
         == [(LCTRL, .Down), (6, .Down), (6, .Up), (25, .Down), (25, .Up), (LCTRL, .Up)]
 }
 
-test "macOS Cmd+Q, W, H, M are dropped for SDL's menu" {
-    for letter in [11u32, 16, 20, 26] { // H, M, Q, W
+test "macOS Cmd+Q, H, M are dropped for SDL's menu" {
+    for letter in [11u32, 16, 20] { // H, M, Q
         assert mac_play([(LGUI, .Down), (letter, .Down), (letter, .Up), (LGUI, .Up)]).is_empty()
         assert mac_play([(LGUI, .Down), (letter, .Down), (LGUI, .Up), (letter, .Up)]).is_empty()
         assert mac_play([(LGUI, .Down), (letter, .Down), (LGUI, .Up)]).is_empty()

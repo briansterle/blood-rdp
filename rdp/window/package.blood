@@ -19,7 +19,7 @@ Package {
             c_sources: ["window_shim.c", "audio_shim.c", "mic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include"]
             libs: ["SDL3"]
-            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            ld_flags: ["-L/opt/homebrew/lib"]
         }
         windows: Link {
             c_sources: ["window_shim.c", "audio_shim.c", "mic_shim.c"]
