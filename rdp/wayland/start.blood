@@ -146,5 +146,13 @@ priv fn Line.start_portal(mut l: Line, token: str) -> Begun needs { rdp.bus.Sys,
     let size = cast.size()
     let (width, height) = extent(stream[1].find("size") ?? .Bool(false)) ?? (size.width.to_f64(), size.height.to_f64())
     l.route = .Portal { session, node, width, height }
-    Begun { cast, place: spot(stream[1]), token: (result.find("restore_token") ?? .Bool(false)).text() ?? "" }
+    Begun { cast, place: spot(stream[1]), token: token_to_keep(result) }
+}
+
+/// The token for the next session, or nothing if the user did not allow keyboard and mouse. GNOME's dialog has them off
+/// at first, and with that token nobody would ever be asked about them again.
+fn token_to_keep(result: rdp.bus.Value) -> str {
+    let devices = (result.find("devices") ?? .Bool(false)).u32() ?? 0
+    if devices & DEVICES != DEVICES { return "" }
+    (result.find("restore_token") ?? .Bool(false)).text() ?? ""
 }

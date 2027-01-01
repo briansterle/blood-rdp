@@ -12,3 +12,9 @@ test "a monitor of another size or at another place is another place" {
     assert spot(parameters(0, 1280, "one")) != spot(parameters(0, 1600, "one"))
     assert spot(parameters(0, 1280, "one")) != spot(parameters(1600, 1280, "one"))
 }
+
+test "consent is remembered only if it covers keyboard and mouse" {
+    assert token_to_keep(.options([("devices", .U32(3)), ("restore_token", .Text("t"))])) == "t"
+    assert token_to_keep(.options([("devices", .U32(0)), ("restore_token", .Text("t"))])) == ""
+    assert token_to_keep(.options([("restore_token", .Text("t"))])) == ""
+}
