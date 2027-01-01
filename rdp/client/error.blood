@@ -1,0 +1,15 @@
+namespace rdp.client
+
+@derive(Eq, Show)
+pub enum Error {
+    /// No address of `host` accepted the connection.
+    Unreachable { host: str },
+    /// The server closed the connection.
+    Closed,
+    Network(std.sys.IoError),
+    Tls(rdp.tls.TlsError),
+    Protocol(rdp.Error),
+    Picture(rdp.codec.Error),
+    /// The server's certificate is not the one pinned for it.
+    Untrusted { fingerprint: str },
+}

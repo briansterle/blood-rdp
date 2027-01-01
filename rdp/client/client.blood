@@ -1,0 +1,183 @@
+/// A session with a server: connect, then `pump` for pictures and `send` input.
+namespace rdp.client
+
+pub linear struct Client {
+    priv link: Link
+    priv assembler: rdp.Assembler
+    pub session: rdp.Session
+    pub screen: Screen
+    /// The server's stated reason for closing, if it gave one.
+    pub reason: u32
+}
+
+/// Connects over `link`, which must already be secured, and answers until the session is active.
+priv fn activate(mut link: Link, move handshake: rdp.ClientHandshake) -> rdp.Session needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    let state = handshake.secured(mut link.tx)
+    while true {
+        link.flush()?
+        match rdp.Frame.peek(link.rx) catch { e => fail Error.Protocol(e) } {
+            .Incomplete => link.fill()?,
+            // Some servers start drawing before the session is fully active.
+            .Fast { len, .. } => link.rx.consume(len),
+            .Slow { len } => {
+                let pdu = link.rx.view_range(0, len).to_vec()
+                link.rx.consume(len)
+                match state.step(pdu, mut link.tx) catch { e => fail Error.Protocol(e) } {
+                    .Continue(next) => state = next,
+                    .Active(session) => {
+                        link.flush()?
+                        return session
+                    }
+                    .Secure { .. } => fail Error.Protocol(.Malformed { part: .Negotiation }),
+                }
+            }
+        }
+    }
+    fail Error.Closed
+}
+
+/// Connects to `host`. `trust` sees the certificate's SHA-256 before anything secret is sent.
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { Error } {
+    let fd = dial(host, port)?
+    let hello: Vec<u8> = []
+    let handshake = rdp.ClientHandshake.start(options, mut hello)
+    let (secured, _) = negotiate(fd, move handshake, hello) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let tls = rdp.tls.Tls.client(host) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Tls(e)
+        }
+    }
+    let link = Link.secure(move fd, move tls)?
+    errdefer link.close()
+    let fingerprint = link.fingerprint()?
+    if !trust(fingerprint) { fail Error.Untrusted { fingerprint: std.enc.hex_str(fingerprint) } }
+    let session = activate(mut link, move secured)?
+    let screen = Screen.new(session.desktop)
+    Client { link, assembler: rdp.Assembler.new(0x100_0000), session, screen, reason: 0 }
+}
+
+priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8]) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(fd, hello) catch { e => fail Error.Network(e) }
+    let rx = std.bytes.Bytes.new()
+    let len = read_plain_pdu(fd, mut rx)?
+    // Nothing may follow the confirm in plaintext: it would be read as if it came after TLS.
+    if len != rx.len() { fail Error.Protocol(.Malformed { part: .Negotiation }) }
+    let unused: Vec<u8> = []
+    match handshake.step(rx.view_of(), mut unused) catch { e => fail Error.Protocol(e) } {
+        .Secure { handshake: next, security } => (next, security),
+        .Continue | .Active => fail Error.Protocol(.Malformed { part: .Negotiation }),
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, rdp.tls.Sys } {
+    let Client { link, .. } = move c
+    rdp.Mcs.Disconnect.encode(mut link.tx)
+    link.flush() ?? ()
+    link.close()
+}
+
+/// Sends input now. Batch events that happen together in one call.
+pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    rdp.push_input(mut c.link.tx, events)
+    c.link.flush()?
+}
+
+/// The socket, to wait on before `pump`.
+pub fn Client.fd(c: Client) -> std.os.BorrowedFd { c.link.fd() }
+
+/// Waits for the server, then handles everything that has arrived. Fails `Closed` at the end.
+pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    c.link.fill()?
+    c.process()?
+}
+
+/// Handles every whole PDU received, then sends the replies.
+priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    let rx = std.mem.take(mut c.link.rx)
+    let at: u64 = 0
+    while true {
+        let rest = rx.view_of()[at..]
+        match rdp.Frame.peek(rest) catch { e => fail Error.Protocol(e) } {
+            .Incomplete => break,
+            .Slow { len } => {
+                c.slow(rest[0..len])?
+                at += len
+            }
+            .Fast { len, head } => {
+                c.fast(rest[0..len], head)?
+                at += len
+            }
+        }
+    }
+    rx.consume(at)
+    c.link.rx = rx
+    c.link.flush()?
+}
+
+priv fn protocol(e: rdp.Error) -> Error { Error.Protocol(e) }
+
+priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { Error } {
+    let at = head
+    while (c.assembler.next(pdu, mut at) catch { e => fail protocol(e) }) is .Some((kind, body)) {
+        match kind {
+            .Bitmap => c.screen.draw_all(body)?,
+            .Orders | .Palette | .Synchronize | .Surface => {} // not advertised
+            .PointerHidden | .PointerDefault | .PointerPosition | .PointerColor | .PointerCached | .PointerNew | .PointerLarge => {}
+        }
+    }
+}
+
+priv fn Client.slow(mut c: Client, pdu: [u8]) fails { Error } {
+    let body = rdp.data_payload(pdu) catch { e => fail protocol(e) }
+    match rdp.Mcs.decode(body) catch { e => fail protocol(e) } {
+        .Disconnect => fail Error.Closed,
+        .Data { channel, payload } if channel == c.session.sender.channel => {
+            let .Some(share) = rdp.Share.decode(payload) catch { e => fail protocol(e) } else { return }
+            match share {
+                .Update(update) => if update.len() >= 2 && update[0] == 1 { c.screen.draw_all(update)? },
+                .ErrorInfo { code } => c.reason = code,
+                .DemandActive { share: id, capabilities } => c.restart(id, capabilities),
+                _ => {} // session control that needs no answer
+            }
+        }
+        _ => {} // virtual channels not yet handled
+    }
+}
+
+/// Answers a server that restarts the session, usually at a new size.
+priv fn Client.restart(mut c: Client, share: u32, peer: rdp.Capabilities) {
+    let desktop = rdp.Desktop { width: peer.width, height: peer.height }
+    c.session.sender.share = share
+    c.session.peer = peer
+    if desktop != c.session.desktop {
+        c.session.desktop = desktop
+        c.screen = Screen.new(desktop)
+    }
+    let answer = rdp.Capabilities { width: desktop.width, height: desktop.height }
+    rdp.push_activation(mut c.link.tx, c.session.sender, answer)
+}
+
+/// Like `pump`, but gives up after `limit`. Returns whether anything arrived.
+pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    if !c.link.take_buffered()? {
+        if !readable(c.fd(), limit)? { return false }
+        c.link.fill()?
+    }
+    c.process()?
+    true
+}
+
+priv fn readable(fd: std.os.BorrowedFd, limit: std.time.Duration) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail Error.Network(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { e => fail Error.Network(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(limit.ns.to_u64())) catch { e => fail Error.Network(e) }
+    count > 0
+}

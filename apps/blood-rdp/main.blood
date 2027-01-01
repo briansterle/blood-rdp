@@ -1,0 +1,74 @@
+namespace blood_rdp
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(positional: true, value_name: "HOST", help: "server to connect to") host: str
+    @cli.Command(last_wins: true, default: "3389", value_name: "PORT", help: "server port") port: u16
+    @cli.Command(short: "u", last_wins: true, default: "", value_name: "NAME", help: "user to log on as") user: str
+    @cli.Command(short: "d", last_wins: true, default: "", value_name: "DOMAIN", help: "the user's domain") domain: str
+    @cli.Command(last_wins: true, default: "1280x720", value_name: "WxH", help: "desktop size") size: str
+    @cli.Command(last_wins: true, value_name: "FILE", help: "save the screen as PNG and exit") screenshot: Option<str>
+    @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") settle_ms: u64
+}
+
+/// A problem to report to the user.
+priv struct Stop { message: str }
+
+priv fn parse_size(text: str) -> rdp.Desktop fails { Stop } {
+    let parts = text.split("x")
+    let sides = [(std.num.parse_u64(part) ?? 0).to_u32() for part in parts]
+    if sides.len() != 2 || sides[0] < 200 || sides[1] < 200 || sides[0] > 8192 || sides[1] > 8192 {
+        fail Stop { message: "--size must be WIDTHxHEIGHT, each 200 to 8192" }
+    }
+    rdp.Desktop { width: sides[0].to_u16(), height: sides[1].to_u16() }
+}
+
+/// The screen as a PNG file.
+priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(source.pixels.len() * 4)
+    for p in source.pixels {
+        pixels.push_u32_be((p << 8) | 0xFF)
+    }
+    image.png_encode(image.Image { w: source.width.to_u32(), h: source.height.to_u32(), pixels })?
+}
+
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop } {
+    let size = parse_size(args.size)?
+    let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
+    let options = rdp.ClientOptions {
+        data: rdp.ClientData { width: size.width, height: size.height, name: "blood-rdp" }
+        info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
+    }
+    let started = std.time.Timer.start()
+    let client = rdp.client.Client.connect(args.host, args.port, options) { _ => true } catch {
+        e => fail Stop { message: "cannot connect: $e" }
+    }
+    defer client.close()
+    std.sys.Stdio.eprintln("connected in ${started.elapsed_ms()} ms, ${client.session.desktop.width}x${client.session.desktop.height}")
+    let limit = args.settle_ms
+    let drawing = std.time.Timer.start()
+    while drawing.elapsed_ms() < limit {
+        let _ = client.pump_for(std.time.millis(50)) catch { e => fail Stop { message: "session ended: $e (reason ${client.reason})" } }
+    }
+    let png = to_png(client.screen.image) catch { e => fail Stop { message: "cannot encode: $e" } }
+    std.sys.Fs.write(path, png) catch { e => fail Stop { message: "cannot save: $e" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { rdp.tls.Sys } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
+        let .Some(path) = args.screenshot.clone() else {
+            std.sys.Stdio.eprintln("blood-rdp: only --screenshot works so far")
+            return 2
+        }
+        try {
+            screenshot(args, path)?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("blood-rdp: $message")
+                1
+            }
+        }
+    }
+}

@@ -60,11 +60,11 @@ pub fn Tls.feed(t: Tls, data: [u8]) needs { Sys } fails { TlsError } {
 }
 
 /// Appends all ciphertext waiting for the peer to `out`.
-pub fn Tls.drain(t: Tls, mut out: std.bytes.Bytes) needs { Sys } {
+pub fn Tls.drain(t: Tls, mut out: Vec<u8>) needs { Sys } {
     let n = Sys.pending(t.h)
     if n == 0 { return }
     let at = out.len()
-    out.resize(at + n, 0)
+    out.resize_u8(at + n, 0)
     let got = Sys.drain(t.h, mut out.slice_mut(at, at + n))
     out.truncate(at + got)
 }
@@ -77,9 +77,9 @@ pub fn Tls.handshake(t: Tls) -> bool needs { Sys } fails { TlsError } {
 }
 
 /// Appends up to `max` bytes of plaintext; 0 means more ciphertext is needed.
-pub fn Tls.open(t: Tls, mut out: std.bytes.Bytes, max: u64) -> u64 needs { Sys } fails { TlsError } {
+pub fn Tls.open(t: Tls, mut out: Vec<u8>, max: u64) -> u64 needs { Sys } fails { TlsError } {
     let at = out.len()
-    out.resize(at + max, 0)
+    out.resize_u8(at + max, 0)
     let r = Sys.read(t.h, mut out.slice_mut(at, at + max))
     if r < 0 {
         out.truncate(at)

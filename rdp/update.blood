@@ -60,42 +60,41 @@ pub enum Fragment { Single, Last, First, Next }
 pub const MAX_FAST_PAYLOAD: u64 = 16_000
 
 /// Rejoins fragmented updates. Whole updates pass through without a copy.
-pub struct Assembler { priv pending: Vec<u8>, priv limit: u64 }
+pub struct Assembler { priv pending: Vec<u8>, priv limit: u64, priv finished: bool }
 
-pub fn Assembler.new(limit: u64) -> Assembler { Assembler { pending: [], limit } }
+/// `limit` bounds a rejoined update, in bytes.
+pub fn Assembler.new(limit: u64) -> Assembler { Assembler { pending: [], limit, finished: false } }
 
-/// Calls `each` with every update `pdu` completes. `head` comes from `Frame.Fast`.
-pub fn Assembler.feed(mut a: Assembler, pdu: [u8], head: u64, each: (UpdateKind, [u8]) -> () fails E) fails { Error, E } {
+/// The next update `pdu` completes, or `.None` at its end. Start `at` at the `head` of `Frame.Fast`.
+pub fn Assembler.next(mut a: Assembler, pdu: [u8], mut at: u64) -> Option<(UpdateKind, [u8])> fails { Error } {
     if pdu[0] >> 6 != 0 { fail Error.Unsupported { part: .Security } }
+    if a.finished {
+        a.pending.clear()
+        a.finished = false
+    }
     let r = Reader.new(pdu)
-    r.skip(head)?
+    r.skip(at)?
     while r.remaining() > 0 {
         let first = r.u8()?
-        if first & 0x80 != 0 {
-            // Bulk compression is never advertised, so only the flag byte may be present.
-            if r.u8()? & 0x20 != 0 { fail Error.Unsupported { part: .Update } }
-        }
+        // Bulk compression is never advertised, so only its flag byte may be present.
+        if first & 0x80 != 0 && r.u8()? & 0x20 != 0 { fail Error.Unsupported { part: .Update } }
         let size = r.u16_le()?.to_u64()
-        let at = r.pos()
+        let from = r.pos()
         r.skip(size)?
+        at = r.pos()
         let kind = UpdateKind.from_code(first & 0x0F)?
-        let body = pdu[at..at + size]
-        match (first >> 4) & 3 {
-            0 => each(kind, body)?,
-            2 => {
-                a.pending.clear()
-                a.pending.push_bytes(body)
-            }
-            part => {
-                if a.pending.len() + size > a.limit { fail Error.Malformed { part: .Update } }
-                a.pending.push_bytes(body)
-                if part == 1 {
-                    each(kind, a.pending)?
-                    a.pending.clear()
-                }
-            }
+        let body = pdu[from..from + size]
+        let fragment = (first >> 4) & 3
+        if fragment == 0 { return .Some((kind, body)) }
+        if fragment == 2 { a.pending.clear() }
+        if a.pending.len() + size > a.limit { fail Error.Malformed { part: .Update } }
+        a.pending.push_bytes(body)
+        if fragment == 1 {
+            a.finished = true
+            return .Some((kind, a.pending.view_of()))
         }
     }
+    .None
 }
 
 /// Appends `body` as one update, split over as many fast-path PDUs as it needs.
@@ -133,29 +132,35 @@ pub struct BitmapPart {
     pub data: [u8]
 }
 
-/// Calls `each` with every rectangle of a bitmap update's body.
-pub fn decode_bitmaps(body: [u8], each: BitmapPart -> () fails E) fails { Error, E } {
+/// How many rectangles a bitmap update's body holds. They start at `BITMAPS_HEAD`.
+pub fn bitmap_count(body: [u8]) -> u64 fails { Error } {
     let r = Reader.new(body)
     if r.u16_le()? != 1 { fail Error.Malformed { part: .Update } }
-    let count = r.u16_le()?
-    for _ in 0..count {
-        let bounds = Bounds { left: r.u16_le()?, top: r.u16_le()?, right: r.u16_le()?, bottom: r.u16_le()? }
-        let width = r.u16_le()?
-        let height = r.u16_le()?
-        let bits_per_pixel = r.u16_le()?
-        let flags = r.u16_le()?
-        let len = r.u16_le()?.to_u64()
-        let compressed = flags & 1 != 0
-        if compressed && flags & 0x0400 == 0 {
-            if len < 8 { fail Error.Malformed { part: .Update } }
-            r.skip(8)?
-            len -= 8
-        }
-        if bounds.right < bounds.left || bounds.bottom < bounds.top { fail Error.Malformed { part: .Update } }
-        let at = r.pos()
-        r.skip(len)?
-        each(BitmapPart { bounds, width, height, bits_per_pixel, compressed, data: body[at..at + len] })?
+    r.u16_le()?.to_u64()
+}
+pub const BITMAPS_HEAD: u64 = 4
+
+/// Decodes the rectangle at `at` and moves `at` past it.
+pub fn BitmapPart.decode(body: [u8], mut at: u64) -> BitmapPart from { body } fails { Error } {
+    let r = Reader.new(body)
+    r.skip(at)?
+    let bounds = Bounds { left: r.u16_le()?, top: r.u16_le()?, right: r.u16_le()?, bottom: r.u16_le()? }
+    if bounds.right < bounds.left || bounds.bottom < bounds.top { fail Error.Malformed { part: .Update } }
+    let width = r.u16_le()?
+    let height = r.u16_le()?
+    let bits_per_pixel = r.u16_le()?
+    let flags = r.u16_le()?
+    let len = r.u16_le()?.to_u64()
+    let compressed = flags & 1 != 0
+    if compressed && flags & 0x0400 == 0 {
+        if len < 8 { fail Error.Malformed { part: .Update } }
+        r.skip(8)?
+        len -= 8
     }
+    let from = r.pos()
+    r.skip(len)?
+    at = r.pos()
+    BitmapPart { bounds, width, height, bits_per_pixel, compressed, data: body[from..from + len] }
 }
 
 /// Opens a bitmap update body. Add rectangles with `push_bitmap`, then patch in how many.

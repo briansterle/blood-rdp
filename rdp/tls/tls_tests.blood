@@ -1,7 +1,7 @@
 namespace rdp.tls
 
 priv fn pump(from: Tls, to: Tls) needs { Sys } fails { TlsError } {
-    let b = std.bytes.Bytes.new()
+    let b = Vec.new<u8>()
     from.drain(mut b)
     to.feed(b)?
 }
@@ -25,9 +25,9 @@ test "self-signed TLS loopback exposes one public key to both ends" {
         assert rounds < 10
         c.seal(b"hello")?
         pump(c, s)?
-        let got = std.bytes.Bytes.new()
+        let got = Vec.new<u8>()
         assert s.open(mut got, 100)? == 5
-        assert got.to_str()? == "hello"
+        assert std.text.from_utf8_lossy(got) == "hello"
         assert s.open(mut got, 100)? == 0
         assert c.server_key()? == s.server_key()?
         let fp = c.fingerprint()?

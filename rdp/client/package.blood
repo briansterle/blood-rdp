@@ -1,0 +1,10 @@
+/// `rdp.client`: a live connection to any RDP server, and the screen it draws.
+Package {
+    name: "rdp.client"
+    caps: [.Net, .Random]
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+        Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
+    ]
+}

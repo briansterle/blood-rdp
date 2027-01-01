@@ -1,0 +1,43 @@
+namespace rdp
+
+/// Feeds `wire` PDU by PDU and returns each update as its kind and length.
+priv fn updates(wire: [u8]) -> Vec<(UpdateKind, u64)> fails { Error } {
+    let assembler = Assembler.new(1_000_000)
+    let got: Vec<(UpdateKind, u64)> = []
+    let from: u64 = 0
+    while Frame.peek(wire[from..])? is .Fast { len, head } {
+        let at = head
+        while assembler.next(wire[from..from + len], mut at)? is .Some((kind, body)) { got.push((kind, body.len())) }
+        from += len
+    }
+    got
+}
+
+test "updates of any size survive fragmentation" {
+    let wire: Vec<u8> = []
+    for size in [0u64, 1, MAX_FAST_PAYLOAD, MAX_FAST_PAYLOAD + 1, 100_000] {
+        let body: Vec<u8> = Vec.filled(size, 7)
+        push_update(mut wire, .Bitmap, body)
+    }
+    push_update(mut wire, .PointerHidden, [])
+    assert updates(wire)? == [
+        (.Bitmap, 0), (.Bitmap, 1), (.Bitmap, MAX_FAST_PAYLOAD), (.Bitmap, MAX_FAST_PAYLOAD + 1), (.Bitmap, 100_000),
+        (.PointerHidden, 0),
+    ]
+}
+
+test "bitmap rectangles survive the wire" {
+    let sent = BitmapPart {
+        bounds: Bounds { left: 64, top: 128, right: 126, bottom: 191 }
+        width: 64, height: 64, bits_per_pixel: 32, compressed: true, data: b"planar"
+    }
+    let body: Vec<u8> = []
+    begin_bitmaps(mut body)
+    push_bitmap(mut body, sent)
+    push_bitmap(mut body, BitmapPart { compressed: false, ..sent })
+    assert bitmap_count(body)? == 2
+    let at = BITMAPS_HEAD
+    assert BitmapPart.decode(body, mut at)? == sent
+    assert BitmapPart.decode(body, mut at)? == BitmapPart { compressed: false, ..sent }
+    assert at == body.len()
+}

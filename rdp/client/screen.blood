@@ -1,0 +1,59 @@
+/// The desktop as the server has drawn it so far.
+namespace rdp.client
+
+pub struct Screen {
+    pub image: rdp.codec.Image
+    /// What changed since `take_damage`.
+    priv damage: rdp.codec.Rect
+    priv tile: rdp.codec.Image
+    priv raw: Vec<u32>
+    priv planar: rdp.codec.Planar
+}
+
+const NOTHING: rdp.codec.Rect = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
+
+pub fn Screen.new(desktop: rdp.Desktop) -> Screen {
+    Screen {
+        image: rdp.codec.Image.new(desktop.width.to_u64(), desktop.height.to_u64())
+        damage: NOTHING
+        tile: rdp.codec.Image.new(0, 0)
+        raw: []
+        planar: rdp.codec.Planar.new()
+    }
+}
+
+/// The smallest rectangle around every change since the last call.
+pub fn Screen.take_damage(mut s: Screen) -> rdp.codec.Rect { std.mem.replace(mut s.damage, NOTHING) }
+
+/// Draws one rectangle of a bitmap update.
+pub fn Screen.draw(mut s: Screen, part: rdp.BitmapPart) fails { rdp.codec.Error } {
+    let width = part.width.to_u64()
+    let height = part.height.to_u64()
+    if width == 0 || height == 0 { return }
+    if !part.compressed {
+        rdp.codec.decode_raw(part.data, part.bits_per_pixel, width, height, mut s.tile)?
+    } else if part.bits_per_pixel == 32 {
+        s.planar.decode(part.data, width, height, .BottomUp, mut s.tile)?
+    } else {
+        rdp.codec.decode_interleaved(part.data, rdp.codec.Depth.from_bits(part.bits_per_pixel)?, width, height, mut s.raw, mut s.tile)?
+    }
+    let b = part.bounds
+    let to = rdp.codec.Rect {
+        x: b.left.to_u64()
+        y: b.top.to_u64()
+        width: (b.right - b.left).to_u64() + 1
+        height: (b.bottom - b.top).to_u64() + 1
+    }
+    let changed = s.image.blit(to, s.tile)
+    s.damage = s.damage.union(changed)
+}
+
+/// Draws the body of a bitmap update.
+pub fn Screen.draw_all(mut s: Screen, body: [u8]) fails { Error } {
+    let count = rdp.bitmap_count(body) catch { e => fail Error.Protocol(e) }
+    let at = rdp.BITMAPS_HEAD
+    for _ in 0..count {
+        let part = rdp.BitmapPart.decode(body, mut at) catch { e => fail Error.Protocol(e) }
+        s.draw(part) catch { e => fail Error.Picture(e) }
+    }
+}

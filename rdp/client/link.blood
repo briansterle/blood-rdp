@@ -1,0 +1,105 @@
+/// A TLS connection that carries whole RDP PDUs.
+namespace rdp.client
+
+/// Most plaintext taken from TLS in one read.
+const READ_SIZE: u64 = 256 * 1024
+
+pub linear struct Link {
+    priv fd: std.os.Fd
+    priv tls: rdp.tls.Tls
+    priv sealed: std.bytes.Bytes
+    priv outgoing: Vec<u8>
+    /// Received plaintext, from the first PDU not yet consumed.
+    pub rx: Vec<u8>
+    /// Plaintext to send with `flush`.
+    pub tx: Vec<u8>
+}
+
+/// Opens a TCP connection to the first address of `host` that answers.
+pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let addresses = std.sys.Dns.resolve(host) catch { _ => fail Error.Unreachable { host: host.clone() } }
+    for address in addresses {
+        let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => continue }
+        let limit = std.os.Timespec { sec: 10, nsec: 0 }
+        if (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(limit))) is .Ok(fd) { return fd }
+    }
+    fail Error.Unreachable { host: host.clone() }
+}
+
+/// Reads plaintext until `rx` starts with a whole TPKT, and returns its length.
+pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Error } {
+    while true {
+        match rdp.Frame.peek(rx.view_of()) catch { e => fail Error.Protocol(e) } {
+            .Slow { len } => return len,
+            .Fast { .. } => fail Error.Protocol(.Malformed { part: .Framing }),
+            .Incomplete => {}
+        }
+        let count = std.sys.Net.recv(fd, mut rx) catch { e => fail Error.Network(e) }
+        if count == 0 { fail Error.Closed }
+    }
+    0
+}
+
+/// Runs the TLS handshake over `fd`, as either end.
+pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls) -> Link needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    let link = Link { fd, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], rx: [], tx: [] }
+    errdefer link.close()
+    while true {
+        let result = try link.tls.handshake()
+        link.send_sealed()?
+        match result {
+            .Ok(true) => break,
+            .Ok(false) => link.receive()?,
+            .Err(e) => fail Error.Tls(e),
+        }
+    }
+    link
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net, rdp.tls.Sys } {
+    let Link { fd, tls, .. } = move link
+    tls.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Link.fingerprint(link: Link) -> [u8; 32] needs { rdp.tls.Sys } fails { Error } {
+    link.tls.fingerprint() catch { e => fail Error.Tls(e) }
+}
+
+priv fn Link.send_sealed(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    link.outgoing.clear()
+    link.tls.drain(mut link.outgoing)
+    if link.outgoing.len() > 0 { std.sys.Net.send(link.fd, link.outgoing) catch { e => fail Error.Network(e) } }
+}
+
+priv fn Link.receive(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    link.sealed.clear()
+    let count = std.sys.Net.recv_upto(link.fd, mut link.sealed, READ_SIZE) catch { e => fail Error.Network(e) }
+    if count == 0 { fail Error.Closed }
+    link.tls.feed(link.sealed.view_of()) catch { e => fail Error.Tls(e) }
+}
+
+/// Seals and sends everything in `tx`.
+pub fn Link.flush(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    if link.tx.len() == 0 { return }
+    link.tls.seal(link.tx) catch { e => fail Error.Tls(e) }
+    link.tx.clear()
+    link.send_sealed()?
+}
+
+/// Blocks until more plaintext arrives, and appends it to `rx`.
+pub fn Link.fill(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    while !link.take_buffered()? { link.receive()? }
+}
+
+/// Appends plaintext that needs no further reads. Returns whether there was any.
+pub fn Link.take_buffered(mut link: Link) -> bool needs { rdp.tls.Sys } fails { Error } {
+    let count = link.tls.open(mut link.rx, READ_SIZE) catch {
+        rdp.tls.TlsError.Closed => fail Error.Closed,
+        e => fail Error.Tls(e),
+    }
+    count > 0
+}
+
+/// The socket, to wait on before `fill`.
+pub fn Link.fd(link: Link) -> std.os.BorrowedFd { link.fd.borrow() }
