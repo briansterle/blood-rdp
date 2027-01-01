@@ -243,7 +243,7 @@ static int32_t next_picture(rh_decoders *d, uint32_t id, const uint8_t *data, si
 }
 
 static inline uint32_t clamp_u8(int32_t v) {
-    v >>= 8;
+    v = (v + 128) >> 8;
     return (uint32_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
@@ -257,20 +257,23 @@ static inline uint32_t clamp_u8(int32_t v) {
 WIDE static void draw_luma(const uint32_t *restrict from, uint8_t *restrict to, size_t width) {
     for (size_t x = 0; x < width; x++) {
         uint32_t p = from[x];
-        to[x] = (uint8_t)((54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 18 * (p & 255)) >> 8);
+        to[x] = (uint8_t)((54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 19 * (p & 255) + 128) >> 8);
     }
 }
+
+/* Rounding can lead one past the largest value. */
+static inline uint8_t in_byte(int32_t v) { return (uint8_t)(v > 255 ? 255 : v); }
 
 /* One chroma sample for each square of four pixels from two rows. */
 WIDE static void draw_chroma(const uint32_t *restrict above, const uint32_t *restrict below, uint8_t *restrict u,
                              uint8_t *restrict v, size_t pairs) {
     for (size_t i = 0; i < pairs; i++) {
         uint32_t a = above[2 * i], b = above[2 * i + 1], c = below[2 * i], d = below[2 * i + 1];
-        int32_t red = (int32_t)(((a >> 16 & 255) + (b >> 16 & 255) + (c >> 16 & 255) + (d >> 16 & 255)) >> 2);
-        int32_t green = (int32_t)(((a >> 8 & 255) + (b >> 8 & 255) + (c >> 8 & 255) + (d >> 8 & 255)) >> 2);
-        int32_t blue = (int32_t)(((a & 255) + (b & 255) + (c & 255) + (d & 255)) >> 2);
-        u[i] = (uint8_t)(((-29 * red - 99 * green + 128 * blue) >> 8) + 128);
-        v[i] = (uint8_t)(((128 * red - 116 * green - 12 * blue) >> 8) + 128);
+        int32_t red = (int32_t)(((a >> 16 & 255) + (b >> 16 & 255) + (c >> 16 & 255) + (d >> 16 & 255) + 2) >> 2);
+        int32_t green = (int32_t)(((a >> 8 & 255) + (b >> 8 & 255) + (c >> 8 & 255) + (d >> 8 & 255) + 2) >> 2);
+        int32_t blue = (int32_t)(((a & 255) + (b & 255) + (c & 255) + (d & 255) + 2) >> 2);
+        u[i] = in_byte(((-29 * red - 99 * green + 128 * blue + 128) >> 8) + 128);
+        v[i] = in_byte(((128 * red - 116 * green - 12 * blue + 128) >> 8) + 128);
     }
 }
 

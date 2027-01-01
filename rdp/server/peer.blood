@@ -11,7 +11,7 @@ const PATIENCE_MS: u64 = 1000
 
 /// How coarse video is, from 0 to 51: as fine as makes sense, and as coarse as is bearable on a slow
 /// link. What stops moving is sent again without loss.
-const QUANTIZER: u8 = 26
+const QUANTIZER: u8 = 18
 const COARSEST: u8 = 44
 
 /// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.

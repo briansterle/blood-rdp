@@ -10,8 +10,8 @@ test "grays keep their brightness and have no color" {
             let image = plain(32, 16, level * 0x01_0101)
             let p = Planes.new(32, 16)
             p.draw(image, rdp.codec.Rect { x: 0, y: 0, width: 32, height: 16 })
-            for i in 0..32 * 16 { assert p.bytes[i].to_u32() + 1 >= level && p.bytes[i].to_u32() <= level }
-            for i in 32 * 16..p.bytes.len() { assert p.bytes[i] == 128 || p.bytes[i] == 127 }
+            for i in 0..32 * 16 { assert p.bytes[i].to_u32() == level }
+            for i in 32 * 16..p.bytes.len() { assert p.bytes[i] == 128 }
         }
     }
 }
@@ -36,7 +36,7 @@ test "colors come back close to what they were" {
             p.show(mut back, whole)
             for shift in [0u32, 8, 16] {
                 let (a, b) = ((back.pixels[100] >> shift & 255).to_i32(), (color >> shift & 255).to_i32())
-                assert a - b <= 4 && b - a <= 4
+                assert a - b <= 2 && b - a <= 2
             }
         }
     }
