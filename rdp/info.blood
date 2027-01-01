@@ -1,0 +1,100 @@
+/// The client info PDU and licensing ([MS-RDPBCGR] 2.2.1.11, 2.2.1.12).
+namespace rdp
+
+const SEC_INFO: u16 = 0x0040
+const SEC_LICENSE: u16 = 0x0080
+
+/// Logon details, sent inside TLS. With NLA the server already has them and ignores the password.
+@derive(Eq)
+pub struct ClientInfo {
+    pub domain: str = ""
+    pub user: str = ""
+    pub password: str = ""
+    /// Log on without showing the login screen.
+    pub auto_logon: bool = false
+    /// Program to start instead of the desktop.
+    pub shell: str = ""
+    pub directory: str = ""
+}
+
+priv fn push_terminated(mut out: Vec<u8>, s: str) {
+    push_utf16(mut out, s)
+    out.push_u16_le(0)
+}
+priv fn utf16_len(s: str) -> u64 {
+    let out: Vec<u8> = []
+    push_utf16(mut out, s)
+    out.len()
+}
+
+/// Appends the payload of the info PDU, security header included.
+pub fn ClientInfo.encode(info: ClientInfo, mut out: Vec<u8>) {
+    out.push_u16_le(SEC_INFO)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    // Mouse, no Ctrl+Alt+Del, Unicode, maximized shell, Windows key, logon errors, mouse wheel,
+    // no legacy audio or video.
+    out.push_u32_le(0x0043_0133 | (if info.auto_logon { 8u32 } else { 0 }))
+    let fields: [view str; 5] = [info.domain, info.user, info.password, info.shell, info.directory]
+    for field in fields { out.push_u16_le(utf16_len(field).to_u16()) }
+    for field in fields { push_terminated(mut out, field) }
+    out.push_u16_le(2) // IPv4
+    out.push_u16_le(2)
+    push_terminated(mut out, "")
+    out.push_u16_le(2)
+    push_terminated(mut out, "")
+    out.resize_u8(out.len() + 172, 0) // time zone: UTC
+    out.push_u32_le(0)
+    out.push_u32_le(0x80) // performance flags: font smoothing
+    out.push_u16_le(0) // no automatic reconnection cookie
+}
+
+pub fn ClientInfo.decode(payload: [u8]) -> ClientInfo fails { Error } {
+    let r = Reader.new(payload)
+    if r.u16_le()? & SEC_INFO == 0 { fail Error.Malformed { part: .Security } }
+    r.skip(6)?
+    let flags = r.u32_le()?
+    if flags & 0x10 == 0 { fail Error.Unsupported { part: .Security } } // only Unicode clients
+    let sizes: [u64; 5] = [0; 5]
+    for i in 0..5u64 { sizes[i] = r.u16_le()?.to_u64() }
+    let domain = utf16_to_str(r.take(sizes[0] + 2)?)
+    let user = utf16_to_str(r.take(sizes[1] + 2)?)
+    let password = utf16_to_str(r.take(sizes[2] + 2)?)
+    let shell = utf16_to_str(r.take(sizes[3] + 2)?)
+    let directory = utf16_to_str(r.take(sizes[4] + 2)?)
+    ClientInfo { domain, user, password, auto_logon: flags & 8 != 0, shell, directory }
+}
+
+/// What a server's licensing PDU asks of the client.
+@derive(Copy, Eq, Show)
+pub enum License {
+    /// No license is needed: the connection goes on.
+    Granted,
+    /// A Remote Desktop Services host wants a client access license.
+    Requested,
+}
+
+pub fn License.decode(payload: [u8]) -> License fails { Error } {
+    let r = Reader.new(payload)
+    if r.u16_le()? & SEC_LICENSE == 0 { fail Error.Malformed { part: .License } }
+    r.skip(2)?
+    let kind = r.u8()?
+    r.skip(3)?
+    match kind {
+        0xFF => if r.u32_le()? == 7 { .Granted } else { fail Error.Refused(.Unknown { code: 7 }) },
+        3 | 4 => .Granted,
+        1 | 2 => .Requested,
+        _ => fail Error.Malformed { part: .License },
+    }
+}
+
+/// Appends the payload that tells a client it needs no license.
+pub fn push_license_granted(mut out: Vec<u8>) {
+    out.push_u16_le(SEC_LICENSE)
+    out.push_u16_le(0)
+    out.push_bytes(b"\xFF\x03\x10\x00")
+    out.push_u32_le(7)
+    out.push_u32_le(2)
+    out.push_u16_le(4)
+    out.push_u16_le(0)
+}

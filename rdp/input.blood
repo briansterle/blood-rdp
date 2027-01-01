@@ -1,0 +1,141 @@
+/// Keyboard and mouse events, fast path and slow path ([MS-RDPBCGR] 2.2.8.1).
+namespace rdp
+
+@derive(Copy, Eq, Show)
+pub enum Button { Left, Right, Middle, Back, Forward }
+
+@derive(Copy, Eq, Show)
+pub enum Key { Down, Up }
+
+@derive(Copy, Eq, Show)
+pub enum Input {
+    /// A PC/AT set 1 scan code. `extended` is the E0 prefix.
+    Scancode { code: u8, extended: bool, key: Key },
+    /// One UTF-16 unit, for text no key produces.
+    Unicode { unit: u16, key: Key },
+    Move { x: u16, y: u16 },
+    Press { button: Button, key: Key, x: u16, y: u16 },
+    /// 120 is one notch up or right. Limited to -256..=255 by the wire.
+    Wheel { delta: i16, horizontal: bool, x: u16, y: u16 },
+    /// Lock keys: 1 scroll, 2 num, 4 caps, 8 kana.
+    Locks { bits: u8 },
+}
+
+/// The fast-path event code, flags and the mouse words of an event.
+priv fn pointer_words(event: Input) -> Option<(u8, u16, u16, u16)> {
+    match event {
+        .Move { x, y } => .Some((1, 0x0800, x, y)),
+        .Press { button, key, x, y } => {
+            let down: u16 = if key == .Down { 0x8000 } else { 0 }
+            match button {
+                .Left => .Some((1, 0x1000 | down, x, y)),
+                .Right => .Some((1, 0x2000 | down, x, y)),
+                .Middle => .Some((1, 0x4000 | down, x, y)),
+                .Back => .Some((2, 1 | down, x, y)),
+                .Forward => .Some((2, 2 | down, x, y)),
+            }
+        }
+        .Wheel { delta, horizontal, x, y } => {
+            let clamped = std.num.clamp(delta, -256, 255)
+            let axis: u16 = if horizontal { 0x0400 } else { 0x0200 }
+            .Some((1, axis | (clamped.to_u16() & 0x01FF), x, y))
+        }
+        .Scancode { .. } | .Unicode { .. } | .Locks { .. } => .None,
+    }
+}
+
+priv fn Input.from_mouse(flags: u16, x: u16, y: u16) -> Input {
+    if flags & 0x0600 != 0 {
+        let raw = (flags & 0x01FF).to_i16()
+        let delta = if raw >= 0x100 { raw - 0x200 } else { raw }
+        return .Wheel { delta, horizontal: flags & 0x0400 != 0, x, y }
+    }
+    let key: Key = if flags & 0x8000 != 0 { .Down } else { .Up }
+    if flags & 0x1000 != 0 { .Press { button: .Left, key, x, y } }
+    else if flags & 0x2000 != 0 { .Press { button: .Right, key, x, y } }
+    else if flags & 0x4000 != 0 { .Press { button: .Middle, key, x, y } }
+    else { .Move { x, y } }
+}
+priv fn Input.from_extended_mouse(flags: u16, x: u16, y: u16) -> Input {
+    let key: Key = if flags & 0x8000 != 0 { .Down } else { .Up }
+    .Press { button: if flags & 1 != 0 { .Back } else { .Forward }, key, x, y }
+}
+
+priv fn push_fast_event(mut out: Vec<u8>, event: Input) {
+    if pointer_words(event) is .Some((code, flags, x, y)) {
+        out.push_byte(code << 5)
+        out.push_u16_le(flags)
+        out.push_u16_le(x)
+        out.push_u16_le(y)
+        return
+    }
+    match event {
+        .Scancode { code, extended, key } => {
+            out.push_byte((if key == .Up { 1u8 } else { 0 }) | (if extended { 2u8 } else { 0 }))
+            out.push_byte(code)
+        }
+        .Unicode { unit, key } => {
+            out.push_byte(0x80 | (if key == .Up { 1u8 } else { 0 }))
+            out.push_u16_le(unit)
+        }
+        .Locks { bits } => out.push_byte(0x60 | (bits & 0x0F)),
+        .Move { .. } | .Press { .. } | .Wheel { .. } => {} // handled above
+    }
+}
+
+/// Appends one fast-path PDU holding all `events`. Batching is what keeps input off the slow path.
+pub fn push_input(mut out: Vec<u8>, events: [Input]) requires events.len() <= 255 {
+    if events.len() == 0 { return }
+    let at = out.len()
+    let inline_count = events.len() < 16
+    out.push_byte(if inline_count { events.len().to_u8() << 2 } else { 0 })
+    out.push_u16_be(0)
+    if !inline_count { out.push_byte(events.len().to_u8()) }
+    for event in events { push_fast_event(mut out, event) }
+    out.put_u16_be(at + 1, (0x8000 | (out.len() - at)).to_u16())
+}
+
+/// Decodes a whole fast-path input PDU; `head` comes from `Frame.Fast`.
+pub fn decode_input(pdu: [u8], head: u64, mut events: Vec<Input>) fails { Error } {
+    if pdu[0] >> 6 != 0 { fail Error.Unsupported { part: .Security } }
+    let r = Reader.new(pdu)
+    r.skip(head)?
+    let inline_count = (pdu[0] >> 2) & 0x0F
+    let count = if inline_count == 0 { r.u8()? } else { inline_count }
+    for _ in 0..count {
+        let first = r.u8()?
+        let key: Key = if first & 1 != 0 { .Up } else { .Down }
+        match first >> 5 {
+            0 => events.push(.Scancode { code: r.u8()?, extended: first & 2 != 0, key }),
+            1 => events.push(Input.from_mouse(r.u16_le()?, r.u16_le()?, r.u16_le()?)),
+            2 => events.push(Input.from_extended_mouse(r.u16_le()?, r.u16_le()?, r.u16_le()?)),
+            3 => events.push(.Locks { bits: first & 0x0F }),
+            4 => events.push(.Unicode { unit: r.u16_le()?, key }),
+            6 => r.skip(4)?, // quality-of-experience timestamp
+            _ => fail Error.Malformed { part: .Input },
+        }
+    }
+}
+
+/// Decodes the body of `Share.Input`, for clients that do not use the fast path.
+pub fn decode_slow_input(body: [u8], mut events: Vec<Input>) fails { Error } {
+    let r = Reader.new(body)
+    let count = r.u16_le()?
+    r.skip(2)?
+    for _ in 0..count {
+        r.skip(4)?
+        let kind = r.u16_le()?
+        let a = r.u16_le()?
+        let b = r.u16_le()?
+        let c = r.u16_le()?
+        let key: Key = if a & 0x8000 != 0 { .Up } else { .Down }
+        match kind {
+            0 => events.push(.Locks { bits: (b & 0x0F).to_u8() }),
+            4 => events.push(.Scancode { code: (b & 0xFF).to_u8(), extended: a & 0x0100 != 0, key }),
+            5 => events.push(.Unicode { unit: b, key }),
+            0x8001 => events.push(Input.from_mouse(a, b, c)),
+            0x8002 => events.push(Input.from_extended_mouse(a, b, c)),
+            _ => {} // unused keyboard and relative mouse events
+        }
+    }
+}

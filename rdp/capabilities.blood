@@ -1,0 +1,139 @@
+/// Capability sets, which both sides exchange before a session starts ([MS-RDPBCGR] 2.2.7).
+namespace rdp
+
+/// What one side can do, reduced to what the other acts on.
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    pub width: u16
+    pub height: u16
+    pub bits_per_pixel: u16 = 32
+    /// Accepts fast-path output (from a client) or input (from a server).
+    pub fast_path: bool = true
+    /// Largest reassembled fast-path update the sender accepts.
+    pub max_update: u32 = 0x3F_0000
+    /// Accepts surface commands and frame markers.
+    pub surface_commands: bool = false
+    pub keyboard_layout: u32 = 0x409
+}
+
+priv fn push_zero_bytes(mut out: Vec<u8>, count: u64) { out.resize_u8(out.len() + count, 0) }
+
+priv fn push_set(mut out: Vec<u8>, kind: u16, body: [u8]) {
+    out.push_u16_le(kind)
+    out.push_u16_le((body.len() + 4).to_u16())
+    out.push_bytes(body)
+}
+
+priv fn general_set() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u16_le(1) // Windows
+    b.push_u16_le(3)
+    b.push_u16_le(0x0200)
+    push_zero_bytes(mut b, 4)
+    b.push_u16_le(0x0405) // fast-path output, long credentials, no bitmap compression header
+    push_zero_bytes(mut b, 6)
+    b.push_bytes(b"\x01\x01") // refresh rect, suppress output
+    b
+}
+
+priv fn bitmap_set(c: Capabilities) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in [c.bits_per_pixel, 1, 1, 1, c.width, c.height, 0, 1, 1] { b.push_u16_le(v) }
+    b.push_byte(0)
+    b.push_byte(0x0E) // may subsample color and skip alpha in planar bitmaps
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b
+}
+
+/// Drawing orders are declared but none is supported, so servers send bitmaps.
+priv fn order_set() -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_zero_bytes(mut b, 20)
+    for v in [1u16, 20, 0, 1, 0, 0x002A] { b.push_u16_le(v) }
+    push_zero_bytes(mut b, 40)
+    push_zero_bytes(mut b, 4)
+    for v in [0u16, 0, 0, 0] { b.push_u16_le(v) }
+    b
+}
+
+priv fn input_set(c: Capabilities) -> Vec<u8> {
+    let b: Vec<u8> = []
+    // Scan codes, extended mouse buttons, Unicode, fast path, horizontal wheel.
+    b.push_u16_le(0x0115 | (if c.fast_path { 0x0020u16 } else { 0 }))
+    b.push_u16_le(0)
+    b.push_u32_le(c.keyboard_layout)
+    b.push_u32_le(4)
+    b.push_u32_le(0)
+    b.push_u32_le(12)
+    push_zero_bytes(mut b, 64)
+    b
+}
+
+priv fn le32(v: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(v)
+    b
+}
+
+/// Appends the sets `side` advertises, and the count that precedes them.
+pub fn Capabilities.encode(c: Capabilities, side: Side, mut out: Vec<u8>) {
+    let sets: Vec<(u16, Vec<u8>)> = [
+        (1, general_set()),
+        (2, bitmap_set(c)),
+        (3, order_set()),
+        (8, [1, 0, 25, 0, 25, 0]),
+        (9, [0, 0, 0, 0]),
+        (13, input_set(c)),
+        (20, [0, 0, 0, 0, 0x40, 0x06, 0, 0]),
+        (26, le32(c.max_update)),
+        (27, [3, 0]),
+    ]
+    if c.surface_commands { sets.push((28, [0x52, 0, 0, 0, 0, 0, 0, 0])) }
+    if side == .Client {
+        sets.push((4, Vec.filled(36, 0)))
+        sets.push((5, [0, 0, 0, 0, 2, 0, 2, 0]))
+        sets.push((7, [0, 0, 0, 0, 0, 0, 0, 0]))
+        sets.push((12, [1, 0, 0, 0]))
+        sets.push((14, [1, 0, 0, 0]))
+        sets.push((15, [0, 0, 0, 0]))
+        sets.push((16, Vec.filled(48, 0)))
+        sets.push((17, [0, 0, 0, 0, 0, 0, 0, 0]))
+    } else {
+        sets.push((14, [1, 0, 0, 0]))
+    }
+    out.push_u16_le(sets.len().to_u16())
+    out.push_u16_le(0)
+    for (kind, body) in sets { push_set(mut out, kind, body) }
+}
+
+pub fn Capabilities.decode(bytes: [u8]) -> Capabilities fails { Error } {
+    let r = Reader.new(bytes)
+    let count = r.u16_le()?
+    r.skip(2)?
+    let c = Capabilities { width: 0, height: 0, bits_per_pixel: 16, fast_path: false, max_update: 0 }
+    for _ in 0..count {
+        let kind = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        if len < 4 { fail Error.Malformed { part: .Capabilities } }
+        let b = Reader.new(r.take(len - 4)?)
+        match kind {
+            2 => {
+                c.bits_per_pixel = b.u16_le()?
+                b.skip(6)?
+                c.width = b.u16_le()?
+                c.height = b.u16_le()?
+            }
+            13 => {
+                let flags = b.u16_le()?
+                c.fast_path = flags & 0x0028 != 0
+                b.skip(2)?
+                c.keyboard_layout = b.u32_le()?
+            }
+            26 => c.max_update = b.u32_le()?,
+            28 => c.surface_commands = b.u32_le()? & 0x42 != 0,
+            _ => {} // sets that change nothing here
+        }
+    }
+    c
+}

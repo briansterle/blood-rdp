@@ -1,0 +1,82 @@
+namespace rdp
+
+const CLIENT: Sender = Sender { side: .Client, user: 1007, share: 0x103EA }
+const SERVER: Sender = Sender { side: .Server, user: 1002, share: 0x103EA }
+
+/// Encodes `pdu`, unwraps the transport and decodes it again.
+priv fn carried(pdu: Share, from: Sender, mut wire: Vec<u8>) -> Option<Share> fails { Error } {
+    wire.clear()
+    pdu.encode(from, mut wire)
+    match Mcs.decode(data_payload(wire)?)? {
+        .Data { payload, .. } => Share.decode(payload)?,
+        _ => .None,
+    }
+}
+
+test "session control PDUs survive the wire from both sides" {
+    let all: Vec<Share> = [
+        .Deactivate, .Synchronize, .Control(.Cooperate), .Control(.RequestControl), .Control(.GrantedControl),
+        .FontList, .FontMap, .ErrorInfo { code: 12 }, .ShutdownDenied, .SuppressOutput { visible: false },
+        .SuppressOutput { visible: true }, .Refresh,
+    ]
+    let wire: Vec<u8> = []
+    for sent in all {
+        assert carried(sent, CLIENT, mut wire)? == .Some(sent)
+        assert carried(sent, SERVER, mut wire)? == .Some(sent)
+    }
+}
+
+test "capabilities survive the demand and confirm exchange" {
+    let capabilities = Capabilities { width: 2560, height: 1440, surface_commands: true }
+    let wire: Vec<u8> = []
+    assert carried(.DemandActive { share: 7, capabilities }, SERVER, mut wire)? == .Some(.DemandActive { share: 7, capabilities })
+    assert carried(.ConfirmActive { share: 7, capabilities }, CLIENT, mut wire)? == .Some(.ConfirmActive { share: 7, capabilities })
+}
+
+test "logon details survive the wire" {
+    let sent = ClientInfo { domain: "CORP", user: "brian", password: "pä🩸", auto_logon: true }
+    let wire: Vec<u8> = []
+    sent.encode(mut wire)
+    assert ClientInfo.decode(wire)? == sent
+}
+
+test "a granted license is recognized" {
+    let wire: Vec<u8> = []
+    push_license_granted(mut wire)
+    assert License.decode(wire)? == .Granted
+}
+
+test "input events survive the fast path in any batch size" {
+    let kinds: [Input; 9] = [
+        .Scancode { code: 0x1E, extended: false, key: .Down }, .Scancode { code: 0x48, extended: true, key: .Up },
+        .Unicode { unit: 0x6F22, key: .Down }, .Move { x: 3839, y: 2159 },
+        .Press { button: .Left, key: .Down, x: 1, y: 2 }, .Press { button: .Forward, key: .Up, x: 1, y: 2 },
+        .Wheel { delta: 120, horizontal: false, x: 5, y: 6 }, .Wheel { delta: -120, horizontal: true, x: 5, y: 6 },
+        .Locks { bits: 2 },
+    ]
+    for count in [1u64, 15, 16, 255] {
+        let sent = [kinds[i % 9] for i in 0..count]
+        let wire: Vec<u8> = []
+        push_input(mut wire, sent)
+        let got: Vec<Input> = []
+        match Frame.peek(wire)? {
+            .Fast { len, head } => {
+                assert len == wire.len()
+                decode_input(wire, head, mut got)?
+            }
+            .Incomplete | .Slow { .. } => { assert false }
+        }
+        assert got == sent
+    }
+}
+
+test "no session decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let wire = [tape.pick(256).to_u8() for _ in 0..tape.pick(200) + 1]
+    let events: Vec<Input> = []
+    let _ = try Share.decode(wire)
+    let _ = try Capabilities.decode(wire)
+    let _ = try ClientInfo.decode(wire)
+    let _ = try License.decode(wire)
+    let _ = try decode_slow_input(wire, mut events)
+    if (Frame.peek(wire) ?? .Incomplete) is .Fast { head, .. } { let _ = try decode_input(wire, head, mut events) }
+}

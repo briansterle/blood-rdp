@@ -1,0 +1,173 @@
+/// Share control and share data PDUs: session start, control and slow-path traffic
+/// ([MS-RDPBCGR] 2.2.1.13 to 2.2.1.22, 2.2.8.1.1).
+namespace rdp
+
+/// The source of PDUs the server itself sends.
+const SERVER_SOURCE: u16 = 1002
+
+@derive(Copy, Eq, Show)
+pub enum ControlAction { RequestControl, GrantedControl, Detach, Cooperate }
+
+@derive(Copy, Eq)
+pub enum Share {
+    DemandActive { share: u32, capabilities: Capabilities },
+    ConfirmActive { share: u32, capabilities: Capabilities },
+    /// The server is about to restart the session, at a new size for example.
+    Deactivate,
+    Synchronize,
+    Control(ControlAction),
+    FontList,
+    FontMap,
+    /// Why the server will close the connection; 0 clears an earlier reason.
+    ErrorInfo { code: u32 },
+    ShutdownDenied,
+    /// A slow-path update, pointer or input PDU body.
+    Update([u8]),
+    Pointer([u8]),
+    Input([u8]),
+    /// The client asks for part of the screen again.
+    Refresh,
+    /// The client hides (`false`) or shows its window.
+    SuppressOutput { visible: bool },
+    /// Save-session info, keyboard indicators and others that need no answer.
+    Other { kind: u8 },
+}
+
+/// Decodes the payload of `Mcs.Data` on the I/O channel. `.None` is a flow-control PDU to skip.
+pub fn Share.decode(payload: [u8]) -> Option<Share> fails { Error } {
+    let r = Reader.new(payload)
+    if r.u16_le()? == 0x8000 { return .None }
+    let kind = r.u16_le()? & 0x0F
+    r.skip(2)?
+    match kind {
+        1 => {
+            let share = r.u32_le()?
+            let source = r.u16_le()?.to_u64()
+            r.skip(2)?
+            r.skip(source)?
+            .Some(.DemandActive { share, capabilities: Capabilities.decode(r.rest())? })
+        }
+        3 => {
+            let share = r.u32_le()?
+            r.skip(2)?
+            let source = r.u16_le()?.to_u64()
+            r.skip(2)?
+            r.skip(source)?
+            .Some(.ConfirmActive { share, capabilities: Capabilities.decode(r.rest())? })
+        }
+        6 => .Some(.Deactivate),
+        7 => {
+            r.skip(8)?
+            let data = r.u8()?
+            if r.u8()? & 0x20 != 0 { fail Error.Unsupported { part: .ShareControl } }
+            r.skip(2)?
+            let body = payload[r.pos()..]
+            .Some(match data {
+                0x02 => .Update(body),
+                0x14 => .Control(match r.u16_le()? {
+                    1 => .RequestControl,
+                    2 => .GrantedControl,
+                    3 => .Detach,
+                    4 => .Cooperate,
+                    _ => fail Error.Malformed { part: .ShareControl },
+                }),
+                0x1B => .Pointer(body),
+                0x1C => .Input(body),
+                0x1F => .Synchronize,
+                0x21 => .Refresh,
+                0x23 => .SuppressOutput { visible: r.u8()? != 0 },
+                0x25 => .ShutdownDenied,
+                0x27 => .FontList,
+                0x28 => .FontMap,
+                0x2F => .ErrorInfo { code: r.u32_le()? },
+                _ => .Other { kind: data },
+            })
+        }
+        _ => fail Error.Malformed { part: .ShareControl },
+    }
+}
+
+/// Who sends share PDUs, and to which share.
+@derive(Copy, Eq, Show)
+pub struct Sender { pub side: Side, pub user: UserId, pub channel: ChannelId = IO_CHANNEL, pub share: u32 = 0 }
+
+/// Opens channel data plus a share control header. Pass the result to `end_share`.
+priv fn begin_share(mut out: Vec<u8>, from: Sender, kind: u16) -> u64 {
+    let at = begin_send(mut out, from.side, from.user, from.channel)
+    out.push_u16_le(0)
+    out.push_u16_le(0x10 | kind)
+    out.push_u16_le(match from.side {
+        .Client => from.user,
+        .Server => SERVER_SOURCE,
+    })
+    at
+}
+priv fn end_share(mut out: Vec<u8>, at: u64) {
+    out.put_u16_le(at + 15, (out.len() - at - 15).to_u16())
+    end_send(mut out, at)
+}
+
+priv fn push_share_data(mut out: Vec<u8>, from: Sender, kind: u8, body: [u8]) {
+    let at = begin_share(mut out, from, 7)
+    out.push_u32_le(from.share)
+    out.push_bytes(b"\x00\x01")
+    out.push_u16_le((body.len() + 4).to_u16())
+    out.push_byte(kind)
+    out.push_bytes(b"\x00\x00\x00")
+    out.push_bytes(body)
+    end_share(mut out, at)
+}
+
+/// Appends a whole PDU from `from`.
+pub fn Share.encode(pdu: Share, from: Sender, mut out: Vec<u8>) {
+    match pdu {
+        .DemandActive { share, capabilities } | .ConfirmActive { share, capabilities } => {
+            let demand = from.side == .Server
+            let sets: Vec<u8> = []
+            capabilities.encode(from.side, mut sets)
+            let at = begin_share(mut out, from, if demand { 1 } else { 3 })
+            out.push_u32_le(share)
+            if !demand { out.push_u16_le(SERVER_SOURCE) }
+            out.push_u16_le(6)
+            out.push_u16_le(sets.len().to_u16())
+            out.push_bytes(b"BLOOD\x00")
+            out.push_bytes(sets)
+            if demand { out.push_u32_le(0) }
+            end_share(mut out, at)
+        }
+        .Deactivate => {
+            let at = begin_share(mut out, from, 6)
+            out.push_u32_le(from.share)
+            out.push_u16_le(1)
+            out.push_byte(0)
+            end_share(mut out, at)
+        }
+        .Synchronize => {
+            let target: u16 = match from.side {
+                .Client => SERVER_SOURCE,
+                .Server => from.user,
+            }
+            push_share_data(mut out, from, 0x1F, [1, 0, (target & 0xFF).to_u8(), (target >> 8).to_u8()])
+        }
+        .Control(action) => match action {
+            .RequestControl => push_share_data(mut out, from, 0x14, b"\x01\x00\x00\x00\x00\x00\x00\x00"),
+            .GrantedControl => {
+                let user: u16 = from.user
+                push_share_data(mut out, from, 0x14, [2, 0, (user & 0xFF).to_u8(), (user >> 8).to_u8(), 0xEA, 3, 0, 0])
+            }
+            .Detach => push_share_data(mut out, from, 0x14, b"\x03\x00\x00\x00\x00\x00\x00\x00"),
+            .Cooperate => push_share_data(mut out, from, 0x14, b"\x04\x00\x00\x00\x00\x00\x00\x00"),
+        },
+        .FontList => push_share_data(mut out, from, 0x27, b"\x00\x00\x00\x00\x03\x00\x32\x00"),
+        .FontMap => push_share_data(mut out, from, 0x28, b"\x00\x00\x00\x00\x03\x00\x04\x00"),
+        .ErrorInfo { code } => push_share_data(mut out, from, 0x2F, le32(code)),
+        .ShutdownDenied => push_share_data(mut out, from, 0x25, []),
+        .Update(body) => push_share_data(mut out, from, 0x02, body),
+        .Pointer(body) => push_share_data(mut out, from, 0x1B, body),
+        .Input(body) => push_share_data(mut out, from, 0x1C, body),
+        .Refresh => push_share_data(mut out, from, 0x21, b"\x00\x00\x00\x00"),
+        .SuppressOutput { visible: false } => push_share_data(mut out, from, 0x23, b"\x00\x00\x00\x00"),
+        .SuppressOutput { visible: true } => push_share_data(mut out, from, 0x23, b"\x01\x00\x00\x00\x00\x00\x00\x00\xFF\xFF\xFF\xFF"),
+        .Other { kind } => push_share_data(mut out, from, kind, []),
+    }
+}
