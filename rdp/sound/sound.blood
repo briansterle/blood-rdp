@@ -16,6 +16,8 @@ pub shareable extern service Sys {
     priv fn listen(h: HubHandle) -> Option<ListenerHandle> = "rp_listen"
     priv fn listener_close(l: ListenerHandle) = "rp_listener_close"
     priv fn listener_fd(l: ListenerHandle) -> i32 = "rp_listener_fd"
+    priv fn listener_wait(l: ListenerHandle, timeout_ms: i32) -> i32 = "rp_listener_wait"
+    priv fn listener_wake(l: ListenerHandle) = "rp_listener_wake"
     priv fn listener_read(l: ListenerHandle, mut out: [u8], mut closed: i32) -> u64 = "rp_listener_read"
 }
 
@@ -50,6 +52,17 @@ pub fn Listener.close(move l: Listener) needs { Sys } {
     let Listener { handle } = move l
     Sys.listener_close(handle)
 }
+
+/// Copyable handle allowing a waiter task to block on `Listener` audio without moving it.
+@derive(Copy)
+pub struct ListenerWait { priv handle: ListenerHandle }
+
+pub fn Listener.waiter(l: Listener) -> ListenerWait { ListenerWait { handle: l.handle } }
+
+/// Blocks until non-silent audio or a close notice waits, `wake` is called, or `timeout_ms` elapses.
+pub fn ListenerWait.wait(w: ListenerWait, timeout_ms: i32) -> i32 needs { Sys } { Sys.listener_wait(w.handle, timeout_ms) }
+
+pub fn ListenerWait.wake(w: ListenerWait) needs { Sys } { Sys.listener_wake(w.handle) }
 
 /// Readable whenever non-silent audio (or a stream-close notification) waits.
 pub fn Listener.fd(l: Listener) -> i32 needs { Sys } { Sys.listener_fd(l.handle) }

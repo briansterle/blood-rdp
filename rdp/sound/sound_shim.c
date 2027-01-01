@@ -422,6 +422,8 @@ void rp_listener_close(rs_listener *l) {
 }
 
 int32_t rp_listener_fd(rs_listener *l) { return l ? l->efd : -1; }
+int32_t rp_listener_wait(rs_listener *l, int32_t timeout_ms) { (void)l; (void)timeout_ms; return -1; }
+void rp_listener_wake(rs_listener *l) { (void)l; }
 
 uint64_t rp_listener_read(rs_listener *l, uint8_t *out, size_t cap, int32_t *closed) {
     if (closed) *closed = 0;
