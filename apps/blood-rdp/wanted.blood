@@ -8,6 +8,13 @@ struct Wanted {
     displays: Vec<rdp.window.Display>
 }
 
+/// A size that is `by` / `per` times as large.
+fn scaled(size: rdp.Desktop, by: u32, per: u32) -> rdp.Desktop {
+    rdp.Desktop { width: scaled_side(size.width, by, per), height: scaled_side(size.height, by, per) }
+}
+
+priv fn scaled_side(side: u16, by: u32, per: u32) -> u16 { std.num.min(side.to_u32() * by / per, std.u16.MAX.to_u32()).to_u16() }
+
 /// The monitors to ask the server for.
 fn Wanted.monitors(w: Wanted) -> Vec<rdp.MonitorLayout> {
     let all = [display.layout for display in w.displays]

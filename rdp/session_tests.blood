@@ -16,7 +16,7 @@ priv fn carried(pdu: Share, from: Sender, mut wire: Vec<u8>) -> Option<Share> fa
 test "session control PDUs survive the wire from both sides" {
     let all: Vec<Share> = [
         .Deactivate, .Synchronize, .Control(.Cooperate), .Control(.RequestControl), .Control(.GrantedControl),
-        .FontList, .FontMap, .ErrorInfo { code: 12 }, .ShutdownDenied, .SuppressOutput { visible: false },
+        .FontList, .FontMap, .ErrorInfo { code: 12 }, .ShutdownDenied, .LoggedOn, .SuppressOutput { visible: false },
         .SuppressOutput { visible: true }, .Refresh,
     ]
     let wire: Vec<u8> = []

@@ -24,6 +24,10 @@ pub linear struct Client {
     /// What this computer calls itself.
     priv computer: str
     pub session: rdp.Session
+    /// How large the server was told at the start to draw everything, in percent.
+    pub scale: u32
+    /// Since when the server is busy with the login.
+    priv busy: std.time.Timer
     pub screen: Screen
     /// The server's stated reason for closing, if it gave one.
     pub reason: u32
@@ -78,6 +82,7 @@ pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, m
 priv fn arrive(host: str, port: u16, gateway: Option<rdp.link.Gateway>, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: (str, str) -> rdp.link.Trust, newest_tls: bool) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let computer = options.data.name.clone()
+    let scale = options.data.scale
     let (handover, prepared) = (options.handover.clone(), info.sealed_password.clone())
     let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
     let wire = match gateway {
@@ -145,6 +150,8 @@ priv fn arrive(host: str, port: u16, gateway: Option<rdp.link.Gateway>, move opt
         sharing: Sharing.new(.None, [], "")
         computer
         session
+        scale
+        busy: std.time.Timer.start()
         screen
         reason: 0
         dismissed: false
@@ -359,15 +366,25 @@ priv fn Client.send_piece(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, std.s
     c.link.flush()?
 }
 
+/// How long a server is left alone after the login. Windows 11 may end the session with an error about its graphics
+/// if it has to change the size while it hands over a desktop that was open already.
+const SETTLE_MS: u64 = 1000
+
+/// In how many milliseconds the server can be asked for another size, unless it can be now.
+pub fn Client.settles_in(c: Client) -> Option<u64> needs { std.sys.Clock } {
+    let passed = c.busy.elapsed_ms()
+    if passed < SETTLE_MS { .Some(SETTLE_MS - passed) } else { .None }
+}
+
 /// Asks the server for a desktop around these monitors. `session.desktop` changes once it agrees. Returns false
 /// if it does not let clients do so, or not yet, or has no use for so many.
-pub fn Client.request(mut c: Client, monitors: [rdp.MonitorLayout]) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    if !c.pipeline.resize(monitors, mut c.link.tx) { return false }
+pub fn Client.request(mut c: Client, monitors: [rdp.MonitorLayout]) -> bool needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error } {
+    if c.settles_in() is .Some(_) || !c.pipeline.resize(monitors, mut c.link.tx) { return false }
     c.link.flush()?
     true
 }
 
-priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys, std.sys.Clock } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
     match rdp.Mcs.decode(body)? {
         .Disconnect => {
@@ -380,6 +397,7 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
                 .Update(update) => if update.len() >= 2 && update[0] == 1 { c.screen.draw_all(update)? },
                 .Pointer(body) => if rdp.PointerUpdate.decode_slow(body)? is .Some(update) { c.point(update) },
                 .ErrorInfo { code } => c.reason = code,
+                .LoggedOn => c.busy = std.time.Timer.start(),
                 .DemandActive { share: id, capabilities } => c.restart(id, capabilities),
                 .Redirect(order) => if rdp.Redirection.decode(order)? is .Some(to) {
                     c.redirection = .Some(to)

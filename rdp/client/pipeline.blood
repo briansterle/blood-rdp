@@ -26,8 +26,6 @@ linear struct Pipeline {
     priv disp_caps: Option<rdp.DisplayCaps>
     priv disp_parts: Vec<u8>
     priv disp_expected: u64
-    /// Latest resize asked before the server sent display control caps.
-    priv pending_resize: Option<Vec<rdp.MonitorLayout>>
     /// Dynamic audio playback channel (`AUDIO_PLAYBACK_DVC`), when enabled.
     sound_enabled: bool
     priv sound_channel: Option<u32>
@@ -63,7 +61,6 @@ fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
         disp_caps: .None
         disp_parts: []
         disp_expected: 0
-        pending_resize: .None
         sound_enabled
         sound_channel: .None
         sound_parts: []
@@ -129,7 +126,6 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
                 p.disp_caps = .None
                 p.disp_parts.clear()
                 p.disp_expected = 0
-                p.pending_resize = .None
             }
             if p.sound_channel == .Some(channel) {
                 p.sound_channel = .None
@@ -161,13 +157,13 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
             p.disp_parts.clear()
             p.disp_parts.push_bytes(data)
             p.disp_expected = total
-            p.finish_display_parts(mut tx)
+            p.finish_display_parts()
         }
         .Data { channel, data } if p.disp_channel == .Some(channel) => {
-            if p.disp_expected == 0 { return p.receive_display(data, mut tx) }
+            if p.disp_expected == 0 { return p.receive_display(data) }
             if p.disp_parts.len() + data.len() > p.disp_expected { fail rdp.Error.Malformed { part: .Channel } }
             p.disp_parts.push_bytes(data)
-            p.finish_display_parts(mut tx)
+            p.finish_display_parts()
         }
         .First { channel, total, data } if p.sound_channel == .Some(channel) => {
             if total > rdp.MAX_SOUND_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
@@ -236,14 +232,11 @@ fn Pipeline.take_mic_closed(mut p: Pipeline) -> bool {
     was
 }
 
-/// Asks the server for a desktop around these monitors, or does so when it says that it can have one.
-fn Pipeline.resize(mut p: Pipeline, monitors: [rdp.MonitorLayout], mut tx: Vec<u8>) -> bool {
+/// Asks the server for a desktop around these monitors, if it has said that it can have one.
+fn Pipeline.resize(p: Pipeline, monitors: [rdp.MonitorLayout], mut tx: Vec<u8>) -> bool {
     let .Some(via) = p.via else { return false }
     let .Some(channel) = p.disp_channel else { return false }
-    let .Some(caps) = p.disp_caps else {
-        p.pending_resize = .Some(monitors.to_vec())
-        return false
-    }
+    let .Some(caps) = p.disp_caps else { return false }
     if monitors.is_empty() || monitors.len() > caps.max_monitors.to_u64() { return false }
     let message: Vec<u8> = []
     rdp.encode_monitor_layout(monitors, mut message)
@@ -251,18 +244,17 @@ fn Pipeline.resize(mut p: Pipeline, monitors: [rdp.MonitorLayout], mut tx: Vec<u
     true
 }
 
-priv fn Pipeline.finish_display_parts(mut p: Pipeline, mut tx: Vec<u8>) {
+priv fn Pipeline.finish_display_parts(mut p: Pipeline) {
     if p.disp_parts.len() < p.disp_expected { return }
     let whole = std.mem.take(mut p.disp_parts)
     p.disp_expected = 0
-    p.receive_display(whole, mut tx)
+    p.receive_display(whole)
     p.disp_parts = whole
 }
 
-priv fn Pipeline.receive_display(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) {
+priv fn Pipeline.receive_display(mut p: Pipeline, message: [u8]) {
     let .Ok(caps) = (try rdp.DisplayCaps.decode(message)) else { return }
     p.disp_caps = .Some(caps)
-    if std.mem.take(mut p.pending_resize) is .Some(layouts) { let _ = p.resize(layouts, mut tx) }
 }
 
 priv fn Pipeline.answer(p: Pipeline, message: [u8], mut tx: Vec<u8>) { if p.via is .Some(via) { rdp.push_message(mut tx, p.from, via, message) } }

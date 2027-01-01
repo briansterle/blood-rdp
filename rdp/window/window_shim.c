@@ -480,6 +480,12 @@ int32_t rw_screen_size(uint32_t *width, uint32_t *height) {
     return 0;
 }
 
+/* How many pixels of the main screen are drawn for each unit in which the local desktop counts, in percent. */
+uint32_t rw_density(void) {
+    const SDL_DisplayMode *mode = start_video() ? SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()) : NULL;
+    return mode && mode->pixel_density > 1.0f ? (uint32_t)(mode->pixel_density * 100.0f + 0.5f) : 100;
+}
+
 /* Writes MONITOR_INTS numbers for each monitor: its name for SDL, the left, top, width and height that it has on
  * the local desktop, its width and height in pixels, how it is turned in degrees, its scale in percent, and
  * whether it is the main one. Returns how many there are, or -1 if there is no display. */

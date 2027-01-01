@@ -15,6 +15,7 @@ pub extern service Sys {
     priv fn set_monitors(w: Handle, layout: [i32], width: u32, height: u32) -> i32 = "rw_set_monitors"
     priv fn monitors(mut out: [i32]) -> i32 = "rw_monitors"
     priv fn screen_size(mut width: u32, mut height: u32) -> i32 = "rw_screen_size"
+    priv fn density() -> u32 = "rw_density"
     priv fn toggle_full_screen(w: Handle) = "rw_toggle_full_screen"
     priv fn close(w: Handle) = "rw_close"
     priv fn resize(w: Handle, width: u32, height: u32) -> i32 = "rw_resize"
@@ -233,6 +234,9 @@ pub fn screen_size() -> Option<rdp.Desktop> needs { Sys } {
     if Sys.screen_size(mut width, mut height) != 0 || width < 200 || height < 200 || width > 8192 || height > 8192 { return .None }
     .Some(rdp.Desktop { width: width.to_u16(), height: height.to_u16() })
 }
+
+/// How many pixels of the main screen are drawn for each unit in which the local desktop counts, in percent.
+pub fn density() -> u32 needs { Sys } { Sys.density() }
 
 pub fn Window.close(move w: Window) needs { Sys } {
     let Window { handle, .. } = move w
