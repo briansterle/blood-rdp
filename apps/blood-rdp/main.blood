@@ -731,7 +731,7 @@ priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.win
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
         events.clear()
         input.clear()
-        window.wait(mut events, shortest([client.pause(), if monitors != asked { client.settles_in() } else { .None }, if printers.needs_poll() { .Some(20) } else { .None }]))
+        window.wait(mut events, shortest([client.pause(), if printers.needs_poll() { .Some(20) } else { .None }]))
         for event in events {
             match event {
                 .Quit => return,

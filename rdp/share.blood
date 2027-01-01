@@ -21,8 +21,6 @@ pub enum Share {
     /// Why the server will close the connection; 0 clears an earlier reason.
     ErrorInfo { code: u32 },
     ShutdownDenied,
-    /// The server has let the user in, or tells more about that.
-    LoggedOn,
     /// Another server is to take the client. The body is for `Redirection.decode`.
     Redirect([u8]),
     /// A slow-path update, pointer or input PDU body.
@@ -33,7 +31,7 @@ pub enum Share {
     Refresh,
     /// The client hides (`false`) or shows its window.
     SuppressOutput { visible: bool },
-    /// Keyboard indicators and others that need no answer.
+    /// Save-session info, keyboard indicators and others that need no answer.
     Other { kind: u8 },
 }
 
@@ -81,7 +79,6 @@ pub fn Share.decode(payload: [u8]) -> Option<Share> fails { Error } {
                 0x21 => .Refresh,
                 0x23 => .SuppressOutput { visible: r.u8()? != 0 },
                 0x25 => .ShutdownDenied,
-                0x26 => .LoggedOn,
                 0x27 => .FontList,
                 0x28 => .FontMap,
                 0x2F => .ErrorInfo { code: r.u32_le()? },
@@ -177,7 +174,6 @@ pub fn Share.encode(pdu: Share, from: Sender, mut out: Vec<u8>) {
         .FontMap => push_share_data(mut out, from, 0x28, b"\x00\x00\x00\x00\x03\x00\x04\x00"),
         .ErrorInfo { code } => push_share_data(mut out, from, 0x2F, le32(code)),
         .ShutdownDenied => push_share_data(mut out, from, 0x25, []),
-        .LoggedOn => push_share_data(mut out, from, 0x26, le32(2)), // without a word on who it is
         .Update(body) => push_share_data(mut out, from, 0x02, body),
         .Pointer(body) => push_share_data(mut out, from, 0x1B, body),
         .Input(body) => push_share_data(mut out, from, 0x1C, body),
