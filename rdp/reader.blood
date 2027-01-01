@@ -1,0 +1,41 @@
+namespace rdp
+
+/// A cursor over one PDU whose reads fail `Error.Truncated`, where `std.bytes.Reader` gives `None`.
+@derive(Copy)
+pub struct Reader { priv inner: std.bytes.Reader }
+
+pub fn Reader.new(bytes: [u8]) -> Reader { Reader { inner: std.bytes.Reader.new(bytes) } }
+pub fn Reader.remaining(r: Reader) -> u64 { r.inner.remaining() }
+pub fn Reader.pos(r: Reader) -> u64 { r.inner.pos() }
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Error } {
+    let .Some(v) = r.inner.u8() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+pub fn Reader.u16_le(mut r: Reader) -> u16 fails { Error } {
+    let .Some(v) = r.inner.u16_le() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+pub fn Reader.u32_le(mut r: Reader) -> u32 fails { Error } {
+    let .Some(v) = r.inner.u32_le() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+pub fn Reader.u64_le(mut r: Reader) -> u64 fails { Error } {
+    let .Some(v) = r.inner.u64_le() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+pub fn Reader.u16_be(mut r: Reader) -> u16 fails { Error } {
+    let .Some(v) = r.inner.u16_be() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+pub fn Reader.skip(mut r: Reader, count: u64) fails { Error } {
+    let .Some(_) = r.inner.skip(count) else { fail Error.Truncated { at: r.pos() } }
+}
+pub fn Reader.take(mut r: Reader, count: u64) -> [u8] fails { Error } {
+    let .Some(v) = r.inner.take(count) else { fail Error.Truncated { at: r.pos() } }
+    v
+}
+/// Everything not read yet.
+pub fn Reader.rest(mut r: Reader) -> [u8] {
+    r.inner.take(r.remaining()) ?? []
+}

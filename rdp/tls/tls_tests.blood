@@ -1,0 +1,49 @@
+namespace rdp.tls
+
+priv fn pump(from: Tls, to: Tls) needs { Sys } fails { TlsError } {
+    let b = std.bytes.Bytes.new()
+    from.drain(mut b)
+    to.feed(b)?
+}
+
+test "self-signed TLS loopback exposes one public key to both ends" {
+    provide { Sys } {
+        let id = Identity.selfsigned("bloodrdp")?
+        let c = Tls.client("example")?
+        defer c.close()
+        let s = Tls.server(id.cert, id.key)?
+        defer s.close()
+        let rounds: u64 = 0
+        while rounds < 10 {
+            let a = c.handshake()?
+            pump(c, s)?
+            let b = s.handshake()?
+            pump(s, c)?
+            if a && b { break }
+            rounds += 1
+        }
+        assert rounds < 10
+        c.seal(b"hello")?
+        pump(c, s)?
+        let got = std.bytes.Bytes.new()
+        assert s.open(mut got, 100)? == 5
+        assert got.to_str()? == "hello"
+        assert s.open(mut got, 100)? == 0
+        assert c.server_key()? == s.server_key()?
+        let fp = c.fingerprint()?
+        assert fp != [0; 32]
+    }
+}
+
+test "legacy digests match RFC vectors" {
+    provide { Sys } {
+        assert std.enc.hex_str(md4(b"abc")) == "a448017aaf21d8525fc10ae87aa6729d"
+        assert std.enc.hex_str(md5(b"abc")) == "900150983cd24fb0d6963f7d28e17f72"
+        assert std.enc.hex_str(hmac_md5(b"Jefe", b"what do ya want for nothing?")) == "750c783e6ab0b503eaa86e310a5db738"
+        let d: Vec<u8> = std.bytes.of_str("Plaintext")
+        let r = Rc4.new(b"Key")?
+        r.xor(mut d)
+        r.free()
+        assert std.enc.hex_str(d) == "bbf316e8d940af0ad3"
+    }
+}

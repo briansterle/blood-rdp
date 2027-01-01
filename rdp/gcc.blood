@@ -1,0 +1,264 @@
+/// Conference data inside the MCS connect PDUs: what each side is and wants ([MS-RDPBCGR] 2.2.1.3, 2.2.1.4).
+namespace rdp
+
+/// A static virtual channel a client asks for. Names are at most 7 ASCII bytes.
+@derive(Eq, Show)
+pub struct ChannelRequest { pub name: str, pub options: u32 = 0xC080_0000 }
+
+/// Early capability bits of `ClientData.early`.
+pub const SUPPORTS_ERROR_INFO: u16 = 0x0001
+pub const WANTS_32BPP: u16 = 0x0002
+pub const HAS_CONNECTION_TYPE: u16 = 0x0020
+pub const SUPPORTS_GRAPHICS_PIPELINE: u16 = 0x0100
+pub const EARLY_DEFAULT: u16 = SUPPORTS_ERROR_INFO | WANTS_32BPP | HAS_CONNECTION_TYPE
+
+/// Most channels a client may request.
+pub const MAX_CHANNELS: u64 = 31
+
+@derive(Eq, Show)
+pub struct ClientData {
+    pub width: u16
+    pub height: u16
+    pub name: str
+    pub keyboard_layout: u32 = 0x409
+    pub early: u16 = EARLY_DEFAULT
+    pub security: u32 = 0
+    /// Desktop scale in percent, 100 to 500.
+    pub scale: u32 = 100
+    pub channels: Vec<ChannelRequest> = []
+}
+
+@derive(Eq, Show)
+pub struct ServerData {
+    pub io_channel: ChannelId = IO_CHANNEL
+    /// In the order the client requested them.
+    pub channels: Vec<ChannelId> = []
+}
+
+/// Opens a GCC user-data block; `end_block` patches its length.
+priv fn begin_block(mut out: Vec<u8>, kind: u16) -> u64 {
+    let at = out.len()
+    out.push_u16_le(kind)
+    out.push_u16_le(0)
+    at
+}
+priv fn end_block(mut out: Vec<u8>, at: u64) { out.put_u16_le(at + 2, (out.len() - at).to_u16()) }
+priv fn push_zeros(mut out: Vec<u8>, count: u64) { out.resize_u8(out.len() + count, 0) }
+
+priv fn push_domain_parameters(mut out: Vec<u8>, values: [u64; 8]) {
+    let body: Vec<u8> = []
+    for v in values { push_ber_uint(mut body, v) }
+    push_ber(mut out, 0x30, body)
+}
+
+/// Wraps `body` in the two-byte application tag of a connect PDU and its TPKT.
+priv fn push_connect(mut out: Vec<u8>, tag: u8, body: [u8]) {
+    let at = begin_data(mut out)
+    out.push_byte(0x7F)
+    push_ber(mut out, tag, body)
+    end_data(mut out, at)
+}
+
+/// Appends the MCS connect-initial PDU.
+pub fn ClientData.encode(data: ClientData, mut out: Vec<u8>) {
+    let blocks: Vec<u8> = []
+    let core = begin_block(mut blocks, 0xC001)
+    blocks.push_u32_le(0x0008_000C)
+    blocks.push_u16_le(data.width)
+    blocks.push_u16_le(data.height)
+    blocks.push_u16_le(0xCA01)
+    blocks.push_u16_le(0xAA03)
+    blocks.push_u32_le(data.keyboard_layout)
+    blocks.push_u32_le(22631)
+    push_utf16_field(mut blocks, data.name, 32)
+    blocks.push_u32_le(4) // enhanced 101/102-key keyboard
+    blocks.push_u32_le(0)
+    blocks.push_u32_le(12)
+    push_zeros(mut blocks, 64) // input method file name
+    blocks.push_u16_le(0xCA01)
+    blocks.push_u16_le(1)
+    blocks.push_u32_le(0)
+    blocks.push_u16_le(24)
+    blocks.push_u16_le(0x000F) // 15, 16, 24 and 32 bpp
+    blocks.push_u16_le(data.early)
+    push_zeros(mut blocks, 64) // product id
+    blocks.push_byte(6) // connection type: LAN
+    blocks.push_byte(0)
+    blocks.push_u32_le(data.security)
+    push_zeros(mut blocks, 10) // physical size and orientation
+    blocks.push_u32_le(data.scale)
+    blocks.push_u32_le(100)
+    end_block(mut blocks, core)
+
+    let cluster = begin_block(mut blocks, 0xC004)
+    blocks.push_u32_le(0x0D) // session redirection, version 4
+    blocks.push_u32_le(0)
+    end_block(mut blocks, cluster)
+
+    let legacy = begin_block(mut blocks, 0xC002)
+    blocks.push_u32_le(0)
+    blocks.push_u32_le(0)
+    end_block(mut blocks, legacy)
+
+    if data.channels.len() > 0 {
+        let net = begin_block(mut blocks, 0xC003)
+        blocks.push_u32_le(data.channels.len().to_u32())
+        for channel in data.channels {
+            let name = std.bytes.of_str(channel.name)
+            name.truncate(std.num.min(name.len(), 7))
+            name.resize_u8(8, 0)
+            blocks.push_bytes(name)
+            blocks.push_u32_le(channel.options)
+        }
+        end_block(mut blocks, net)
+    }
+
+    let gcc: Vec<u8> = []
+    gcc.push_bytes(b"\x00\x05\x00\x14\x7C\x00\x01")
+    push_per_len(mut gcc, blocks.len() + 14)
+    gcc.push_bytes(b"\x00\x08\x00\x10\x00\x01\xC0\x00Duca")
+    push_per_len(mut gcc, blocks.len())
+    gcc.push_bytes(blocks)
+
+    let body: Vec<u8> = []
+    push_ber(mut body, 4, [1])
+    push_ber(mut body, 4, [1])
+    push_ber(mut body, 1, [0xFF])
+    push_domain_parameters(mut body, [34, 2, 0, 1, 0, 1, 65535, 2])
+    push_domain_parameters(mut body, [1, 1, 1, 1, 0, 1, 1056, 2])
+    push_domain_parameters(mut body, [65535, 64535, 65535, 1, 0, 1, 65535, 2])
+    push_ber(mut body, 4, gcc)
+    push_connect(mut out, 0x65, body)
+}
+
+/// Decodes the payload of an X.224 data TPDU.
+pub fn ClientData.decode(body: [u8]) -> ClientData fails { Error } {
+    let outer = Reader.new(body)
+    if outer.u8()? != 0x7F { fail Error.Malformed { part: .Gcc } }
+    let r = Reader.new(outer.ber(0x65)?)
+    let _ = r.ber(4)?
+    let _ = r.ber(4)?
+    let _ = r.ber(1)?
+    for _ in 0..3u64 { let _ = r.ber(0x30)? }
+    let gcc = Reader.new(r.ber(4)?)
+    gcc.skip(7)?
+    let _ = gcc.per_len()?
+    gcc.skip(12)?
+    let _ = gcc.per_len()?
+
+    let data = ClientData { width: 0, height: 0, name: "", early: 0 }
+    while gcc.remaining() >= 4 {
+        let (kind, block) = gcc.block()?
+        match kind {
+            0xC001 => data.read_core(block)?,
+            0xC003 => data.channels = channel_requests(block)?,
+            _ => {} // blocks this server does not act on
+        }
+    }
+    if data.width == 0 || data.height == 0 { fail Error.Malformed { part: .Gcc } }
+    data
+}
+
+priv fn Reader.block(mut r: Reader) -> (u16, [u8]) fails { Error } {
+    let kind = r.u16_le()?
+    let len = r.u16_le()?.to_u64()
+    if len < 4 { fail Error.Malformed { part: .Gcc } }
+    (kind, r.take(len - 4)?)
+}
+
+priv fn ClientData.read_core(mut data: ClientData, block: [u8]) fails { Error } {
+    let r = Reader.new(block)
+    r.skip(4)?
+    data.width = r.u16_le()?
+    data.height = r.u16_le()?
+    r.skip(4)?
+    data.keyboard_layout = r.u32_le()?
+    r.skip(4)?
+    data.name = utf16_to_str(r.take(32)?)
+    // The rest is optional, but a field is only present if all before it are.
+    if r.remaining() < 90 { return }
+    r.skip(88)?
+    data.early = r.u16_le()?
+    if r.remaining() < 70 { return }
+    r.skip(66)?
+    data.security = r.u32_le()?
+    if r.remaining() < 14 { return }
+    r.skip(10)?
+    data.scale = r.u32_le()?
+}
+
+priv fn channel_requests(block: [u8]) -> Vec<ChannelRequest> fails { Error } {
+    let r = Reader.new(block)
+    let count = r.u32_le()?.to_u64()
+    if count > MAX_CHANNELS { fail Error.Malformed { part: .Gcc } }
+    let channels: Vec<ChannelRequest> = []
+    for _ in 0..count {
+        let raw = r.take(8)?
+        let name = std.text.from_utf8_lossy(raw[0..std.bytes.find_byte(raw, 0, 8, 0)])
+        channels.push(ChannelRequest { name, options: r.u32_le()? })
+    }
+    channels
+}
+
+/// Appends the MCS connect-response PDU. `offer` echoes the client's negotiation request.
+pub fn ServerData.encode(data: ServerData, offer: Offer, mut out: Vec<u8>) {
+    let blocks: Vec<u8> = []
+    let core = begin_block(mut blocks, 0x0C01)
+    blocks.push_u32_le(0x0008_000C)
+    blocks.push_u32_le(offer.bits())
+    blocks.push_u32_le(0)
+    end_block(mut blocks, core)
+
+    let net = begin_block(mut blocks, 0x0C03)
+    blocks.push_u16_le(data.io_channel.raw)
+    blocks.push_u16_le(data.channels.len().to_u16())
+    for channel in data.channels { blocks.push_u16_le(channel.raw) }
+    if data.channels.len() % 2 == 1 { blocks.push_u16_le(0) }
+    end_block(mut blocks, net)
+
+    let legacy = begin_block(mut blocks, 0x0C02)
+    blocks.push_u32_le(0)
+    blocks.push_u32_le(0)
+    end_block(mut blocks, legacy)
+
+    let gcc: Vec<u8> = []
+    gcc.push_bytes(b"\x00\x05\x00\x14\x7C\x00\x01\x2A\x14\x76\x0A\x01\x01\x00\x01\xC0\x00McDn")
+    push_per_len(mut gcc, blocks.len())
+    gcc.push_bytes(blocks)
+
+    let body: Vec<u8> = []
+    push_ber(mut body, 0x0A, [0])
+    push_ber_uint(mut body, 0)
+    push_domain_parameters(mut body, [34, 3, 0, 1, 0, 1, 65528, 2])
+    push_ber(mut body, 4, gcc)
+    push_connect(mut out, 0x66, body)
+}
+
+pub fn ServerData.decode(body: [u8]) -> ServerData fails { Error } {
+    let outer = Reader.new(body)
+    if outer.u8()? != 0x7F { fail Error.Malformed { part: .Gcc } }
+    let r = Reader.new(outer.ber(0x66)?)
+    let result = r.ber(0x0A)?
+    if result.len() != 1 || result[0] != 0 { fail Error.Malformed { part: .Gcc } }
+    let _ = r.ber_uint()?
+    let _ = r.ber(0x30)?
+    let gcc = Reader.new(r.ber(4)?)
+    gcc.skip(21)?
+    let _ = gcc.per_len()?
+
+    let data = ServerData {}
+    while gcc.remaining() >= 4 {
+        let (kind, block) = gcc.block()?
+        let b = Reader.new(block)
+        match kind {
+            0x0C02 => if b.u32_le()? != 0 { fail Error.Unsupported { part: .Security } },
+            0x0C03 => {
+                data.io_channel = ChannelId { raw: b.u16_le()? }
+                let count = b.u16_le()?
+                for _ in 0..count { data.channels.push(ChannelId { raw: b.u16_le()? }) }
+            }
+            _ => {} // blocks this client does not act on
+        }
+    }
+    data
+}

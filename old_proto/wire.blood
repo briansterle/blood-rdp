@@ -1,0 +1,195 @@
+/// Bounded reads, text and the framing below MCS: TPKT, X.224, BER and aligned PER.
+namespace bloodrdp.proto
+
+@derive(Copy, Eq, Show)
+pub struct Bad { pub why: str }
+
+/// A cursor over one PDU. Every read fails with `Bad` rather than trap: the peer is untrusted.
+@derive(Copy)
+pub struct In { priv r: std.bytes.Reader }
+
+pub fn In.new(b: [u8]) -> In { In { r: std.bytes.Reader.new(b) } }
+pub fn In.left(r: In) -> u64 { r.r.remaining() }
+pub fn In.pos(r: In) -> u64 { r.r.pos() }
+pub fn In.u8(mut r: In) -> u8 fails { Bad } {
+    let .Some(v) = r.r.u8() else { fail Bad { why: "short u8" } }
+    v
+}
+pub fn In.u16(mut r: In) -> u16 fails { Bad } {
+    let .Some(v) = r.r.u16_le() else { fail Bad { why: "short u16" } }
+    v
+}
+pub fn In.u32(mut r: In) -> u32 fails { Bad } {
+    let .Some(v) = r.r.u32_le() else { fail Bad { why: "short u32" } }
+    v
+}
+pub fn In.u16be(mut r: In) -> u16 fails { Bad } {
+    let .Some(v) = r.r.u16_be() else { fail Bad { why: "short u16be" } }
+    v
+}
+pub fn In.skip(mut r: In, n: u64) fails { Bad } {
+    let .Some(_) = r.r.skip(n) else { fail Bad { why: "short skip" } }
+}
+pub fn In.take(mut r: In, n: u64) -> [u8] fails { Bad } {
+    let .Some(v) = r.r.take(n) else { fail Bad { why: "short take" } }
+    v
+}
+pub fn In.rest(mut r: In) -> [u8] fails { Bad } { r.take(r.left())? }
+
+/// Appends `s` as UTF-16LE without a terminator.
+pub fn put_utf16(mut out: std.bytes.Bytes, s: str) {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x10000 { out.push_u16_le(u.to_u16()) } else {
+            let v = u - 0x10000
+            out.push_u16_le((0xD800 + (v >> 10)).to_u16())
+            out.push_u16_le((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+}
+
+/// `s` as UTF-16LE in a zero-padded field of `size` bytes, truncated to leave a terminator.
+pub fn put_utf16_fixed(mut out: std.bytes.Bytes, s: str, size: u64) {
+    let b = std.bytes.Bytes.new()
+    put_utf16(mut b, s)
+    let n = std.num.min(b.len(), size - 2)
+    out.push_bytes(b.view_of()[0..n])
+    out.resize(out.len() + (size - n), 0)
+}
+
+/// Decodes UTF-16LE up to the first NUL; bad units become U+FFFD.
+pub fn utf16_text(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let u = b[i].to_u32() | (b[i + 1].to_u32() << 8)
+        i += 2
+        if u == 0 { break }
+        let cp = u
+        if u >= 0xD800 && u < 0xE000 {
+            cp = 0xFFFD
+            if u < 0xDC00 && i + 1 < b.len() {
+                let lo = b[i].to_u32() | (b[i + 1].to_u32() << 8)
+                if lo >= 0xDC00 && lo < 0xE000 {
+                    cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                    i += 2
+                }
+            }
+        }
+        if cp < 0x80 { out.push_byte(cp.to_u8()) } else if cp < 0x800 {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp < 0x10000 {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// What the first bytes of a stream hold: how long the whole PDU is, and which framing.
+@derive(Copy, Eq, Show)
+pub enum Frame { Short, Tpkt { len: u64 }, Fast { len: u64, head: u64 } }
+
+pub fn frame_of(b: [u8]) -> Frame fails { Bad } {
+    if b.len() < 2 { return .Short }
+    if b[0] == 3 {
+        if b.len() < 4 { return .Short }
+        let len = (b[2].to_u64() << 8) | b[3].to_u64()
+        if len < 7 { fail Bad { why: "tpkt length" } }
+        return .Tpkt { len }
+    }
+    if b[0] & 3 != 0 { fail Bad { why: "unknown framing" } }
+    let n = b[1].to_u64()
+    if n & 0x80 == 0 {
+        if n < 2 { fail Bad { why: "fast-path length" } }
+        return .Fast { len: n, head: 2 }
+    }
+    if b.len() < 3 { return .Short }
+    let len = ((n & 0x7F) << 8) | b[2].to_u64()
+    if len < 3 { fail Bad { why: "fast-path length" } }
+    .Fast { len, head: 3 }
+}
+
+/// Starts a TPKT + X.224 data PDU; `end_tpkt` patches its length.
+pub fn begin_data(mut out: std.bytes.Bytes) -> u64 {
+    let at = out.len()
+    out.push_bytes(b"\x03\x00\x00\x00\x02\xF0\x80")
+    at
+}
+pub fn end_tpkt(mut out: std.bytes.Bytes, at: u64) {
+    let n = out.len() - at
+    out.put_u16_be(at + 2, n.to_u16())
+}
+
+/// The payload of a TPKT holding an X.224 data TPDU.
+pub fn data_body(pdu: [u8]) -> [u8] fails { Bad } {
+    if pdu.len() < 7 || pdu[4] != 2 || pdu[5] != 0xF0 { fail Bad { why: "not an X.224 data TPDU" } }
+    pdu[7..]
+}
+
+// BER, for the MCS connect PDUs and CredSSP.
+
+pub fn ber_len(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0x80 { out.push_byte(n.to_u8()) } else if n < 0x100 {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(n.to_u16())
+    }
+}
+pub fn ber(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    ber_len(mut out, body.len())
+    out.push_bytes(body)
+}
+pub fn ber_uint(mut out: std.bytes.Bytes, v: u64) {
+    if v < 0x80 { ber(mut out, 2, [v.to_u8()]) } else if v < 0x8000 {
+        ber(mut out, 2, [(v >> 8).to_u8(), (v & 0xFF).to_u8()])
+    } else if v < 0x800000 {
+        ber(mut out, 2, [(v >> 16).to_u8(), ((v >> 8) & 0xFF).to_u8(), (v & 0xFF).to_u8()])
+    } else {
+        ber(mut out, 2, [0, (v >> 24).to_u8(), ((v >> 16) & 0xFF).to_u8(), ((v >> 8) & 0xFF).to_u8(), (v & 0xFF).to_u8()])
+    }
+}
+pub fn In.ber_len(mut r: In) -> u64 fails { Bad } {
+    let b = r.u8()?.to_u64()
+    if b < 0x80 { return b }
+    let n = b & 0x7F
+    if n == 0 || n > 4 { fail Bad { why: "ber length" } }
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 8) | r.u8()?.to_u64() }
+    v
+}
+/// Reads one element with the one-byte `tag` and returns its contents.
+pub fn In.ber(mut r: In, tag: u8) -> [u8] fails { Bad } {
+    if r.u8()? != tag { fail Bad { why: "ber tag" } }
+    let n = r.ber_len()?
+    r.take(n)?
+}
+pub fn In.ber_uint(mut r: In) -> u64 fails { Bad } {
+    let b = r.ber(2)?
+    if b.len() == 0 || b.len() > 8 { fail Bad { why: "ber integer" } }
+    let v: u64 = 0
+    for x in b { v = (v << 8) | x.to_u64() }
+    v
+}
+pub fn In.peek(r: In) -> u8 { r.r.peek_u8() ?? 0 }
+
+// PER lengths: one byte below 0x80, else two with the top bit set.
+
+pub fn per_len(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0x80 { out.push_byte(n.to_u8()) } else { out.push_u16_be((0x8000 | n).to_u16()) }
+}
+pub fn In.per_len(mut r: In) -> u64 fails { Bad } {
+    let a = r.u8()?.to_u64()
+    if a & 0x80 == 0 { return a }
+    ((a & 0x7F) << 8) | r.u8()?.to_u64()
+}

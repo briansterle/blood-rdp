@@ -1,0 +1,45 @@
+/// UTF-16LE, which RDP uses for every string past the channel names.
+namespace rdp
+
+/// Appends `s` without a terminator.
+pub fn push_utf16(mut out: Vec<u8>, s: str) {
+    for c in s.chars() {
+        let scalar: u32 = c
+        if scalar < 0x10000 {
+            out.push_u16_le(scalar.to_u16())
+        } else {
+            let rest = scalar - 0x10000
+            out.push_u16_le((0xD800 + (rest >> 10)).to_u16())
+            out.push_u16_le((0xDC00 + (rest & 0x3FF)).to_u16())
+        }
+    }
+}
+
+/// Appends `s` in a zero-filled field of `size` bytes, cut short if needed to keep a terminator.
+pub fn push_utf16_field(mut out: Vec<u8>, s: str, size: u64) requires size >= 2 && size % 2 == 0 {
+    let text: Vec<u8> = []
+    push_utf16(mut text, s)
+    text.truncate(std.num.min(text.len(), size - 2))
+    text.resize_u8(size, 0)
+    out.push_bytes(text)
+}
+
+/// Decodes up to the first NUL. Unpaired surrogates become U+FFFD; an odd last byte is ignored.
+pub fn utf16_to_str(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    let r = std.bytes.Reader.new(bytes)
+    while r.u16_le() is .Some(unit) {
+        if unit == 0 { break }
+        let scalar = unit.to_u32()
+        if unit >= 0xD800 && unit < 0xE000 {
+            scalar = 0xFFFD
+            let ahead = r
+            if unit < 0xDC00 && (ahead.u16_le() is .Some(low)) && low >= 0xDC00 && low < 0xE000 {
+                scalar = 0x10000 + ((unit.to_u32() - 0xD800) << 10) + (low.to_u32() - 0xDC00)
+                r = ahead
+            }
+        }
+        let _ = out.push_scalar(scalar)
+    }
+    std.text.from_utf8_lossy(out)
+}

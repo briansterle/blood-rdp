@@ -1,0 +1,88 @@
+namespace rdp
+
+test "a connect request survives the wire" {
+    let sent = ConnectRequest { user: "brian", offer: Offer { nla: true } }
+    let wire: Vec<u8> = []
+    sent.encode(mut wire)
+    assert Frame.peek(wire)? == Frame.Slow { len: wire.len() }
+    assert ConnectRequest.decode(wire)? == sent
+}
+
+test "every connect confirm survives the wire" {
+    let all: Vec<ConnectConfirm> = [
+        .Selected(.Legacy), .Selected(.Tls), .Selected(.Nla), .Selected(.NlaEx),
+        .Refused(.NlaRequired), .Refused(.Unknown { code: 99 }),
+    ]
+    for sent in all {
+        let wire: Vec<u8> = []
+        sent.encode(mut wire)
+        assert wire.len() == 19
+        assert ConnectConfirm.decode(wire)? == sent
+    }
+}
+
+test "client conference data survives the wire" {
+    let sent = ClientData {
+        width: 1920
+        height: 1080
+        name: "blood"
+        security: 2
+        scale: 200
+        channels: [ChannelRequest { name: "drdynvc" }, ChannelRequest { name: "cliprdr", options: 0xC0A0_0000 }]
+    }
+    let wire: Vec<u8> = []
+    sent.encode(mut wire)
+    assert ClientData.decode(data_payload(wire)?)? == sent
+}
+
+test "server conference data survives the wire with odd and even channel counts" {
+    for count in 0..5u16 {
+        let sent = ServerData { channels: [ChannelId { raw: 1004 + i } for i in 0..count] }
+        let wire: Vec<u8> = []
+        sent.encode(Offer {}, mut wire)
+        assert ServerData.decode(data_payload(wire)?)? == sent
+    }
+}
+
+test "every domain PDU survives the wire" {
+    let channel = ChannelId { raw: 1005 }
+    let all: [Mcs; 7] = [
+        .ErectDomain, .AttachRequest, .AttachConfirm { user: 1007 }, .JoinRequest { user: 1007, channel },
+        .JoinConfirm { user: 1007, channel }, .Disconnect, .Data { channel, payload: b"payload" },
+    ]
+    for sent in all {
+        let wire: Vec<u8> = []
+        sent.encode(mut wire)
+        assert Frame.peek(wire)? == Frame.Slow { len: wire.len() }
+        assert Mcs.decode(data_payload(wire)?)? == sent
+    }
+}
+
+test "text outside the basic plane survives UTF-16" {
+    let wire: Vec<u8> = []
+    push_utf16(mut wire, "aé漢🩸")
+    assert wire.len() == 10
+    assert utf16_to_str(wire) == "aé漢🩸"
+}
+
+test "BER integers use the shortest form and survive the wire" {
+    for value in [0u64, 1, 127, 128, 255, 256, 32767, 32768, 65535, 0xFFFF_FFFF] {
+        let wire: Vec<u8> = []
+        push_ber_uint(mut wire, value)
+        let r = Reader.new(wire)
+        assert r.ber_uint()? == value
+    }
+    let wire: Vec<u8> = []
+    push_ber_uint(mut wire, 65535)
+    assert std.enc.hex_str(wire) == "020300ffff"
+}
+
+test "no connection decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let wire = [tape.pick(256).to_u8() for _ in 0..tape.pick(160)]
+    let _ = try Frame.peek(wire)
+    let _ = try ConnectRequest.decode(wire)
+    let _ = try ConnectConfirm.decode(wire)
+    let _ = try ClientData.decode(wire)
+    let _ = try ServerData.decode(wire)
+    let _ = try Mcs.decode(wire)
+}

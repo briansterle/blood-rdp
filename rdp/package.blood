@@ -1,0 +1,8 @@
+/// `rdp`: the Remote Desktop Protocol as pure functions over bytes, for clients and servers.
+///
+/// `caps: []`: everything here reads a hostile peer's input, so nothing here can reach the host.
+Package {
+    name: "rdp"
+    caps: []
+    test_caps: []
+}

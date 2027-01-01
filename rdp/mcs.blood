@@ -1,0 +1,125 @@
+/// The MCS domain that multiplexes channels ([MS-RDPBCGR] 2.2.1.5 to 2.2.1.9, [T.125]).
+namespace rdp
+
+/// An MCS user. Wire values are relative to 1001, so smaller ids cannot be sent.
+pub type UserId = u16 where self >= 1001
+
+@derive(Copy, Eq, Hash, Show)
+@repr(transparent)
+pub struct ChannelId { pub raw: u16 }
+
+/// The channel for everything that is not a virtual channel, as every known server numbers it.
+pub const IO_CHANNEL: ChannelId = ChannelId { raw: 1003 }
+
+/// Most payload bytes that go in one `Mcs.Data` without passing the length encoding's limit.
+pub const MAX_SEND: u64 = 16_000
+
+/// Which end is speaking. Clients and servers wrap channel data differently.
+@derive(Copy, Eq, Show)
+pub enum Side { Client, Server }
+
+/// `Data` borrows the PDU it was decoded from.
+@derive(Copy, Eq)
+pub enum Mcs {
+    ErectDomain,
+    AttachRequest,
+    AttachConfirm { user: UserId },
+    JoinRequest { user: UserId, channel: ChannelId },
+    JoinConfirm { user: UserId, channel: ChannelId },
+    Disconnect,
+    Data { channel: ChannelId, payload: [u8] },
+}
+
+priv fn Reader.user_id(mut r: Reader) -> UserId fails { Error } {
+    let raw = r.u16_be()?
+    if raw > 0xFFFF - 1001 { fail Error.Malformed { part: .Mcs } }
+    UserId(raw + 1001)
+}
+
+priv fn push_user_id(mut out: Vec<u8>, user: UserId) {
+    let raw: u16 = user
+    out.push_u16_be(raw - 1001)
+}
+
+/// Decodes the payload of an X.224 data TPDU.
+pub fn Mcs.decode(body: [u8]) -> Mcs fails { Error } {
+    let r = Reader.new(body)
+    match r.u8()? >> 2 {
+        1 => .ErectDomain,
+        8 => .Disconnect,
+        10 => .AttachRequest,
+        11 => {
+            if r.u8()? != 0 { fail Error.Malformed { part: .Mcs } }
+            .AttachConfirm { user: r.user_id()? }
+        }
+        14 => .JoinRequest { user: r.user_id()?, channel: ChannelId { raw: r.u16_be()? } },
+        15 => {
+            if r.u8()? != 0 { fail Error.Malformed { part: .Mcs } }
+            .JoinConfirm { user: r.user_id()?, channel: ChannelId { raw: r.u16_be()? } }
+        }
+        25 | 26 => {
+            r.skip(2)?
+            let channel = ChannelId { raw: r.u16_be()? }
+            r.skip(1)?
+            let len = r.per_len()?
+            let at = r.pos()
+            r.skip(len)?
+            .Data { channel, payload: body[at..at + len] }
+        }
+        _ => fail Error.Malformed { part: .Mcs },
+    }
+}
+
+/// Appends a whole TPKT holding a domain PDU. Channel data goes through `begin_send`.
+pub fn Mcs.encode(pdu: Mcs, mut out: Vec<u8>) {
+    let at = begin_data(mut out)
+    match pdu {
+        .ErectDomain => out.push_bytes(b"\x04\x01\x00\x01\x00"),
+        .AttachRequest => out.push_byte(0x28),
+        .AttachConfirm { user } => {
+            out.push_bytes(b"\x2E\x00")
+            push_user_id(mut out, user)
+        }
+        .JoinRequest { user, channel } => {
+            out.push_byte(0x38)
+            push_user_id(mut out, user)
+            out.push_u16_be(channel.raw)
+        }
+        .JoinConfirm { user, channel } => {
+            out.push_bytes(b"\x3E\x00")
+            push_user_id(mut out, user)
+            out.push_u16_be(channel.raw)
+            out.push_u16_be(channel.raw)
+        }
+        .Disconnect => out.push_bytes(b"\x21\x80"),
+        .Data { channel, payload } => {
+            out.truncate(at)
+            let sent = begin_send(mut out, .Client, 1001, channel)
+            out.push_bytes(payload)
+            end_send(mut out, sent)
+            return
+        }
+    }
+    end_data(mut out, at)
+}
+
+/// Opens channel data in place, so payloads are built without a copy. Pass the result to `end_send`.
+pub fn begin_send(mut out: Vec<u8>, side: Side, user: UserId, channel: ChannelId) -> u64 {
+    let at = begin_data(mut out)
+    out.push_byte(match side {
+        .Client => 0x64,
+        .Server => 0x68,
+    })
+    push_user_id(mut out, user)
+    out.push_u16_be(channel.raw)
+    out.push_byte(0x70)
+    out.push_u16_be(0)
+    at
+}
+
+/// Patches the lengths of the channel data opened at `at`.
+pub fn end_send(mut out: Vec<u8>, at: u64) {
+    let len = out.len() - at - 15
+    out.put_u16_be(at + 13, (0x8000 | len).to_u16())
+    end_data(mut out, at)
+}

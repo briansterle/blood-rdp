@@ -1,0 +1,103 @@
+/// Security negotiation, the first exchange of a connection ([MS-RDPBCGR] 2.2.1.1, 2.2.1.2).
+namespace rdp
+
+/// What protects the connection once it is negotiated.
+@derive(Copy, Eq, Show)
+pub enum Security {
+    /// RC4 inside RDP itself: broken, and refused on both sides here.
+    Legacy,
+    Tls,
+    /// TLS, then CredSSP before the desktop starts.
+    Nla,
+    /// `Nla`, then a four-byte verdict from the server.
+    NlaEx,
+}
+
+/// The security protocols a client can do.
+@derive(Copy, Eq, Show)
+pub struct Offer { pub tls: bool = true, pub nla: bool = false, pub nla_ex: bool = false }
+
+pub fn Offer.bits(o: Offer) -> u32 {
+    (if o.tls { 1u32 } else { 0 }) | (if o.nla { 2u32 } else { 0 }) | (if o.nla_ex { 8u32 } else { 0 })
+}
+pub fn Offer.from_bits(bits: u32) -> Offer {
+    Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0 }
+}
+
+pub fn Security.bits(s: Security) -> u32 {
+    match s {
+        .Legacy => 0,
+        .Tls => 1,
+        .Nla => 2,
+        .NlaEx => 8,
+    }
+}
+
+/// The client's first PDU. `user` is the load-balancing cookie, and may be empty.
+@derive(Eq, Show)
+pub struct ConnectRequest { pub user: str, pub offer: Offer }
+
+pub fn ConnectRequest.encode(request: ConnectRequest, mut out: Vec<u8>) {
+    let at = out.len()
+    out.push_bytes(b"\x03\x00\x00\x00\x00\xE0\x00\x00\x00\x00\x00")
+    if !request.user.is_empty() {
+        out.push_str("Cookie: mstshash=")
+        out.push_str(request.user)
+        out.push_str("\r\n")
+    }
+    out.push_bytes(b"\x01\x00\x08\x00")
+    out.push_u32_le(request.offer.bits())
+    out[at + 4] = (out.len() - at - 5).to_u8()
+    end_data(mut out, at)
+}
+
+pub fn ConnectRequest.decode(pdu: [u8]) -> ConnectRequest fails { Error } {
+    if pdu.len() < 11 || pdu[5] != 0xE0 { fail Error.Malformed { part: .Negotiation } }
+    let body = pdu[11..]
+    let prefix = b"Cookie: mstshash="
+    let user = if body.len() > prefix.len() && std.bytes.find(body, 0, prefix.len(), prefix) == 0 {
+        let end = std.bytes.find_byte(body, prefix.len(), body.len(), '\r')
+        std.text.from_utf8_lossy(body[prefix.len()..end])
+    } else { "" }
+    // Clients older than RDP 5.2 send no negotiation request.
+    if body.len() < 8 { return ConnectRequest { user, offer: Offer { tls: false } } }
+    let r = Reader.new(body[body.len() - 8..])
+    if r.u8()? != 1 { return ConnectRequest { user, offer: Offer { tls: false } } }
+    r.skip(3)?
+    ConnectRequest { user, offer: Offer.from_bits(r.u32_le()?) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectConfirm { Selected(Security), Refused(Refusal) }
+
+pub fn ConnectConfirm.encode(confirm: ConnectConfirm, mut out: Vec<u8>) {
+    out.push_bytes(b"\x03\x00\x00\x13\x0E\xD0\x00\x00\x12\x34\x00")
+    match confirm {
+        .Selected(security) => {
+            // EXTENDED_CLIENT_DATA_SUPPORTED | DYNVC_GFX_PROTOCOL_SUPPORTED
+            out.push_bytes(b"\x02\x03\x08\x00")
+            out.push_u32_le(security.bits())
+        }
+        .Refused(refusal) => {
+            out.push_bytes(b"\x03\x00\x08\x00")
+            out.push_u32_le(refusal.code())
+        }
+    }
+}
+
+pub fn ConnectConfirm.decode(pdu: [u8]) -> ConnectConfirm fails { Error } {
+    if pdu.len() < 11 || pdu[5] != 0xD0 { fail Error.Malformed { part: .Negotiation } }
+    if pdu.len() < 19 { return .Selected(.Legacy) }
+    let r = Reader.new(pdu[11..])
+    let kind = r.u8()?
+    r.skip(3)?
+    let value = r.u32_le()?
+    match (kind, value) {
+        (2, 0) => .Selected(.Legacy),
+        (2, 1) => .Selected(.Tls),
+        (2, 2) => .Selected(.Nla),
+        (2, 8) => .Selected(.NlaEx),
+        (3, code) => .Refused(Refusal.from_code(code)),
+        _ => fail Error.Malformed { part: .Negotiation },
+    }
+}

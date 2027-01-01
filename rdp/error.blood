@@ -1,0 +1,65 @@
+namespace rdp
+
+/// Where in the protocol a peer broke the rules.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Framing,
+    Negotiation,
+    Ber,
+    Gcc,
+    Mcs,
+    Security,
+    License,
+    ShareControl,
+    Capabilities,
+    FastPath,
+    Input,
+    Update,
+    Channel,
+}
+
+/// Why a server turned down the offered security protocols ([MS-RDPBCGR] 2.2.1.2.2).
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    TlsRequired,
+    TlsNotAllowed,
+    NoCertificate,
+    InconsistentFlags,
+    NlaRequired,
+    TlsClientAuthRequired,
+    Unknown { code: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The PDU ended inside a field.
+    Truncated { at: u64 },
+    Malformed { part: Part },
+    /// The peer needs something this implementation leaves out on purpose.
+    Unsupported { part: Part },
+    Refused(Refusal),
+}
+
+pub fn Refusal.code(r: Refusal) -> u32 {
+    match r {
+        .TlsRequired => 1,
+        .TlsNotAllowed => 2,
+        .NoCertificate => 3,
+        .InconsistentFlags => 4,
+        .NlaRequired => 5,
+        .TlsClientAuthRequired => 6,
+        .Unknown { code } => code,
+    }
+}
+
+pub fn Refusal.from_code(code: u32) -> Refusal {
+    match code {
+        1 => .TlsRequired,
+        2 => .TlsNotAllowed,
+        3 => .NoCertificate,
+        4 => .InconsistentFlags,
+        5 => .NlaRequired,
+        6 => .TlsClientAuthRequired,
+        _ => .Unknown { code },
+    }
+}
