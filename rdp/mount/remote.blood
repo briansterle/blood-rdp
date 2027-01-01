@@ -499,25 +499,36 @@ fn Remote.tidy(mut d: Remote, node: u64) {
 fn Remote.tidy_left(mut d: Remote, folder: u64) { if d.inodes[folder].is_left { d.tidy(folder) } }
 
 /// Frees an inode with all in it, as far as nobody needs them. Returns whether it is gone. Only those that are free
-/// have no number.
+/// have no number. Uses an explicit stack so deep trees cannot overflow the call stack.
 priv fn Remote.free(mut d: Remote, node: u64) -> bool {
-    if d.inodes[node].looked > 0 || d.inodes[node].number == 0 || d.is_needed(node) { return false }
-    for child in d.inodes[node].children.values() { let _ = d.free(child) }
-    if d.inodes[node].inside > 0 { return false }
-    let (parent, name) = (d.inodes[node].parent, d.inodes[node].name.clone())
-    if d.inodes[parent].children.get_cloned(name) == .Some(node) { let _ = d.inodes[parent].children.remove(name) }
-    d.inodes[parent].inside -= std.num.min(d.inodes[parent].inside, 1)
-    if d.inodes[node].listing is .Some(listing) { d.known -= std.num.min(d.known, listing.entries.len()) }
-    d.chunks.retain({ chunk => chunk.node != node })
-    d.ahead.retain({ other => other != node })
-    if d.last_listed == node || d.top == node {
-        d.last_listed = 0
-        d.walk = 0
-        d.top = 0
+    let order: Vec<u64> = []
+    let stack: Vec<u64> = [node]
+    while stack.len() > 0 {
+        let .Ok(cur) = try stack.pop() else { break }
+        if d.inodes[cur].looked > 0 || d.inodes[cur].number == 0 || d.is_needed(cur) { continue }
+        order.push(cur)
+        for child in d.inodes[cur].children.values() { stack.push(child) }
     }
-    d.inodes[node] = Inode.new(0, ROOT, missing("", 0))
-    d.unused.push(node)
-    true
+    let gone = false
+    while order.len() > 0 {
+        let .Ok(cur) = try order.pop() else { break }
+        if d.inodes[cur].looked > 0 || d.inodes[cur].number == 0 || d.inodes[cur].inside > 0 || d.is_needed(cur) { continue }
+        let (parent, name) = (d.inodes[cur].parent, d.inodes[cur].name.clone())
+        if d.inodes[parent].children.get_cloned(name) == .Some(cur) { let _ = d.inodes[parent].children.remove(name) }
+        d.inodes[parent].inside -= std.num.min(d.inodes[parent].inside, 1)
+        if d.inodes[cur].listing is .Some(listing) { d.known -= std.num.min(d.known, listing.entries.len()) }
+        d.chunks.retain({ chunk => chunk.node != cur })
+        d.ahead.retain({ other => other != cur })
+        if d.last_listed == cur || d.top == cur {
+            d.last_listed = 0
+            d.walk = 0
+            d.top = 0
+        }
+        d.inodes[cur] = Inode.new(0, ROOT, missing("", 0))
+        d.unused.push(cur)
+        if cur == node { gone = true }
+    }
+    gone
 }
 
 /// Whether the client is still doing something with it, or has sent what somebody will soon read.
