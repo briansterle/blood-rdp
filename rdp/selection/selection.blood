@@ -6,12 +6,16 @@ priv struct Handle { priv raw: u64 }
 
 /// Each task owns its own `Handle`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open(name: [u8], limit: u64) -> Option<Handle> = "rx_open"
+    priv fn open(name: [u8], text_limit: u64, picture_limit: u64) -> Option<Handle> = "rx_open"
     priv fn close(s: Handle) = "rx_close"
     priv fn fd(s: Handle) -> i32 = "rx_fd"
     priv fn poll(s: Handle) -> i64 = "rx_poll"
     priv fn copy(s: Handle, mut out: [u8]) -> u64 = "rx_copy"
-    priv fn set(s: Handle, text: [u8]) = "rx_set"
+    priv fn has_picture(s: Handle) -> i32 = "rx_has_picture"
+    priv fn set(s: Handle, data: [u8], picture: i32) = "rx_set"
+    priv fn promise(s: Handle) = "rx_promise"
+    priv fn is_wanted(s: Handle) -> i32 = "rx_is_wanted"
+    priv fn refuse(s: Handle) = "rx_refuse"
 }
 
 pub linear struct Selection { priv handle: Handle }
@@ -19,7 +23,7 @@ pub linear struct Selection { priv handle: Handle }
 /// Opens an X11 clipboard watcher on `name` (or `$DISPLAY` if empty).
 /// Returns `.None` when there is no X11 display or XFIXES is missing.
 pub fn Selection.open(name: str) -> Option<Selection> needs { Sys } {
-    let handle = Sys.open(std.bytes.of_str(name), rdp.MAX_CLIPBOARD_TEXT)?
+    let handle = Sys.open(std.bytes.of_str(name), rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE)?
     .Some(Selection { handle })
 }
 
@@ -33,18 +37,30 @@ pub fn Selection.close(move s: Selection) needs { Sys } {
 pub fn Selection.fd(s: Selection) -> i32 needs { Sys } { Sys.fd(s.handle) }
 
 /// Processes pending X11 selection events without blocking.
-/// Returns new text when another X11 client placed UTF-8 text on CLIPBOARD.
-pub fn Selection.take(s: Selection) -> Option<str> needs { Sys } {
+/// Returns what another X11 client put on CLIPBOARD: UTF-8 text, or a PNG file if there is no text.
+pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
     let size = Sys.poll(s.handle)
     if size < 0 { return .None }
+    let is_picture = Sys.has_picture(s.handle) != 0
     let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
     let got = Sys.copy(s.handle, mut buf)
     buf.truncate(got)
-    .Some(std.text.from_utf8_lossy(buf))
+    .Some(if is_picture { .Picture(buf) } else { .Text(std.text.from_utf8_lossy(buf)) })
 }
 
-/// Claims ownership of CLIPBOARD and serves `text` as UTF8_STRING.
-pub fn Selection.set(s: Selection, text: str) needs { Sys } {
-    if text.len() > rdp.MAX_CLIPBOARD_TEXT { return }
-    Sys.set(s.handle, std.bytes.of_str(text))
+/// Claims ownership of CLIPBOARD and serves `clip`, also to those who waited for a promised picture.
+pub fn Selection.set(s: Selection, clip: rdp.Clip) needs { Sys } {
+    match clip {
+        .Text(text) => Sys.set(s.handle, std.bytes.of_str(text), 0),
+        .Picture(png) => Sys.set(s.handle, png, 1),
+    }
 }
+
+/// Claims ownership of CLIPBOARD for a picture that is not here yet.
+pub fn Selection.promise(s: Selection) needs { Sys } { Sys.promise(s.handle) }
+
+/// Whether somebody began to wait for the promised picture since the last call. Answer with `set` or `refuse`.
+pub fn Selection.is_wanted(s: Selection) -> bool needs { Sys } { Sys.is_wanted(s.handle) != 0 }
+
+/// Tells those who wait for the promised picture that it does not come.
+pub fn Selection.refuse(s: Selection) needs { Sys } { Sys.refuse(s.handle) }

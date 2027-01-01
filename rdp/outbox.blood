@@ -1,0 +1,47 @@
+/// Messages for one static channel on their way out. They leave in pieces, so that input and pictures
+/// can go in between.
+namespace rdp
+
+/// How much leaves at once. Input waits behind no more than this.
+pub const PIECE_BYTES: u64 = 16 * 1024
+
+pub struct Outbox {
+    priv waiting: std.VecDeque<Vec<u8>>
+    /// How much of the first message has left.
+    priv sent: u64
+    priv bytes: u64
+}
+
+pub fn Outbox.new() -> Outbox { Outbox { waiting: std.VecDeque.new(), sent: 0, bytes: 0 } }
+
+pub fn Outbox.push(mut o: Outbox, move message: Vec<u8>) {
+    o.bytes += message.len()
+    o.waiting.push_back(message)
+}
+
+pub fn Outbox.is_empty(o: Outbox) -> bool { o.waiting.is_empty() }
+
+/// How many messages wait, and how many bytes they have.
+pub fn Outbox.len(o: Outbox) -> u64 { o.waiting.len() }
+pub fn Outbox.bytes(o: Outbox) -> u64 { o.bytes }
+
+/// Drops all messages but one that is half sent, as its end has to follow.
+pub fn Outbox.cut(mut o: Outbox) {
+    let half: Option<Vec<u8>> = if o.sent > 0 { o.waiting.pop_front() } else { .None }
+    o.waiting.clear()
+    o.bytes = 0
+    if move half is .Some(message) { o.push(message) }
+}
+
+/// Appends the next piece to `tx`.
+pub fn Outbox.push_piece(mut o: Outbox, from: Sender, channel: ChannelId, mut tx: Vec<u8>) {
+    let start = tx.len()
+    while tx.len() - start < PIECE_BYTES && o.waiting.front() is .Some(message) {
+        o.sent = push_chunk(mut tx, from, channel, message.view_of(), o.sent)
+        if o.sent == message.len() {
+            o.bytes -= message.len()
+            o.sent = 0
+            let _ = o.waiting.pop_front()
+        }
+    }
+}

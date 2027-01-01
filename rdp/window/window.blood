@@ -18,9 +18,10 @@ pub extern service Sys {
     priv fn hide_pointer(w: Handle) = "rw_hide_pointer"
     priv fn listen(w: Handle, room: i32) = "rw_listen"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
-    priv fn clipboard_len(w: Handle, limit: u64) -> i64 = "rw_clipboard_len"
+    priv fn clipboard_len(w: Handle, picture: i32, limit: u64) -> i64 = "rw_clipboard_len"
     priv fn clipboard_copy(w: Handle, mut out: [u8]) -> u64 = "rw_clipboard_copy"
-    priv fn set_clipboard(w: Handle, text: [u8]) = "rw_set_clipboard"
+    priv fn set_clipboard(w: Handle, data: [u8], picture: i32) = "rw_set_clipboard"
+    priv fn has_focus(w: Handle) -> i32 = "rw_has_focus"
 }
 
 @derive(Copy, Eq, Show)
@@ -82,20 +83,30 @@ pub fn Window.point(w: Window, pointer: rdp.Pointer) needs { Sys } {
 /// Waits for the next data on the socket, and with `room` also until it takes more.
 pub fn Window.listen(w: Window, room: bool) needs { Sys } { Sys.listen(w.handle, if room { 1 } else { 0 }) }
 
-/// Returns the local clipboard text if there is one within `rdp.MAX_CLIPBOARD_TEXT`.
-pub fn Window.clipboard(w: Window) -> Option<str> needs { Sys } {
-    let size = Sys.clipboard_len(w.handle, rdp.MAX_CLIPBOARD_TEXT)
+/// Whether what is typed goes to this window.
+pub fn Window.has_focus(w: Window) -> bool needs { Sys } { Sys.has_focus(w.handle) != 0 }
+
+/// Returns what the local clipboard holds: text, or a picture if there is no text.
+pub fn Window.clipboard(w: Window) -> Option<rdp.Clip> needs { Sys } {
+    if w.read_clipboard(0, rdp.MAX_CLIPBOARD_TEXT) is .Some(text) { return .Some(.Text(std.text.from_utf8_lossy(text))) }
+    .Some(.Picture(w.read_clipboard(1, rdp.MAX_CLIPBOARD_PICTURE)?))
+}
+
+priv fn Window.read_clipboard(w: Window, picture: i32, limit: u64) -> Option<Vec<u8>> needs { Sys } {
+    let size = Sys.clipboard_len(w.handle, picture, limit)
     if size < 0 { return .None }
     let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
     let got = Sys.clipboard_copy(w.handle, mut buf)
     buf.truncate(got)
-    .Some(std.text.from_utf8_lossy(buf))
+    .Some(buf)
 }
 
-/// Replaces the local clipboard with `text`.
-pub fn Window.set_clipboard(w: Window, text: str) needs { Sys } {
-    if text.len() > rdp.MAX_CLIPBOARD_TEXT { return }
-    Sys.set_clipboard(w.handle, std.bytes.of_str(text))
+/// Replaces what the local clipboard holds.
+pub fn Window.set_clipboard(w: Window, clip: rdp.Clip) needs { Sys } {
+    match clip {
+        .Text(text) => Sys.set_clipboard(w.handle, std.bytes.of_str(text), 0),
+        .Picture(png) => Sys.set_clipboard(w.handle, png, 1),
+    }
 }
 
 /// Appends everything that has happened. Sleeps until something does, unless there is `other_work`.

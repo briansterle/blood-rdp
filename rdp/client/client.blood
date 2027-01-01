@@ -8,10 +8,7 @@ pub linear struct Client {
     /// The shapes the server sent, by slot, and news for the pointer on the screen.
     priv pointers: Vec<Option<rdp.PointerShape>>
     priv pointer: Option<rdp.Pointer>
-    priv clip_channel: Option<rdp.ChannelId>
-    priv clip_joiner: rdp.Joiner
-    priv clipboard: rdp.Clipboard
-    priv copied: Option<str>
+    priv clipboard: rdp.ClipboardChannel
     priv sound_channel: Option<rdp.ChannelId>
     priv sound_joiner: rdp.Joiner
     priv sound: rdp.Sound
@@ -80,10 +77,8 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
     if security == .Nla { link.log_in(login, host, deadline)? }
     let session = activate(mut link, move secured, deadline)?
     let screen = Screen.new(session.desktop)
-    let clip_channel: Option<rdp.ChannelId> = .None
     let sound_channel: Option<rdp.ChannelId> = .None
     for channel in session.channels {
-        if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) }
         if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
     }
     Client {
@@ -92,10 +87,7 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
         pipeline: Pipeline.open(session)
         pointers: []
         pointer: .None
-        clip_channel
-        clip_joiner: rdp.Joiner.new(rdp.MAX_CLIPBOARD_MESSAGE)
-        clipboard: rdp.Clipboard.new(.Client)
-        copied: .None
+        clipboard: rdp.ClipboardChannel.new(session.channels, .Client)
         sound_channel
         sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
         sound: rdp.Sound.new(.Client)
@@ -164,7 +156,7 @@ priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264
     }
     rx.consume(at)
     c.link.rx = rx
-    c.link.flush()?
+    c.send_piece()?
 }
 
 priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { rdp.Error, rdp.codec.Error } {
@@ -202,8 +194,8 @@ priv fn Client.point(mut c: Client, move update: rdp.PointerUpdate) {
 /// The pointer's new looks, if they changed since the last call.
 pub fn Client.take_pointer(mut c: Client) -> Option<rdp.Pointer> { std.mem.take(mut c.pointer) }
 
-/// New clipboard text from the server, if any arrived since the last call.
-pub fn Client.take_clipboard(mut c: Client) -> Option<str> { std.mem.take(mut c.copied) }
+/// What happened to the server's clipboard since the last call.
+pub fn Client.take_clipboard(mut c: Client) -> Option<rdp.ClipboardNews> { c.clipboard.take_news() }
 
 /// Leaves the server's offers of sound unanswered, so that it sends none.
 pub fn Client.refuse_sound(mut c: Client) {
@@ -241,13 +233,23 @@ priv fn Client.on_sound_message(mut c: Client, message: [u8], via_dvc: bool) {
     for msg in out { c.send_sound_message(msg, via_dvc) }
 }
 
-/// Records local clipboard text and announces it to the server when ready.
-pub fn Client.set_clipboard(mut c: Client, text: str) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    let .Some(channel) = c.clip_channel else { return }
-    let out: Vec<Vec<u8>> = []
-    c.clipboard.set_local(text, mut out)
-    for msg in out { rdp.push_message(mut c.link.tx, c.session.sender, channel, msg) }
-    if out.len() > 0 { c.link.flush()? }
+/// Tells the server what was copied on this side.
+pub fn Client.set_clipboard(mut c: Client, move clip: rdp.Clip) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    c.clipboard.set(clip)
+    c.send_piece()?
+}
+
+/// Asks for the picture that the server offered.
+pub fn Client.fetch_clipboard(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    c.clipboard.fetch()
+    c.send_piece()?
+}
+
+/// Sends the next piece of what waits for the clipboard, if the network can take it. Whatever more there
+/// is counts as an errand.
+priv fn Client.send_piece(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if !c.link.is_full() { c.clipboard.push_piece(c.session.sender, mut c.link.tx) }
+    c.link.flush()?
 }
 
 /// Asks the server for another desktop, if it lets clients do so. `session.desktop` changes once it agrees.
@@ -275,14 +277,7 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
             for msg in sound_msgs { c.on_sound_message(msg, true) }
             c.session.desktop = rdp.Desktop { width: c.screen.image.width.to_u16(), height: c.screen.image.height.to_u16() }
         }
-        .Data { channel, payload } if c.clip_channel == .Some(channel) => {
-            let whole = try c.clip_joiner.take(payload)
-            if whole is .Ok(.Some(message)) {
-                let out: Vec<Vec<u8>> = []
-                if (try c.clipboard.receive(message, mut out)) is .Ok(.Some(text)) { c.copied = .Some(text) }
-                for msg in out { rdp.push_message(mut c.link.tx, c.session.sender, channel, msg) }
-            }
-        }
+        .Data { channel, payload } if c.clipboard.carries(channel) => c.clipboard.receive(payload),
         .Data { channel, payload } if c.sound_channel == .Some(channel) => {
             let whole = try c.sound_joiner.take(payload)
             if whole is .Ok(.Some(message)) { c.on_sound_message(message, false) }

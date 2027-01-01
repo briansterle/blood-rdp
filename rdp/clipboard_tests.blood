@@ -1,10 +1,12 @@
 namespace rdp
 
+priv fn copied(text: str) -> Option<ClipboardNews> { .Some(.Arrived(.Text(text.clone()))) }
+
 /// Delivers queued messages from one side to the other until both are quiet.
-/// Returns the last text received by client and server.
-priv fn exchange(mut client: Clipboard, mut server: Clipboard, mut to_server: Vec<Vec<u8>>, mut to_client: Vec<Vec<u8>>) -> (Option<str>, Option<str>) fails { Error } {
-    let client_got: Option<str> = .None
-    let server_got: Option<str> = .None
+/// Returns the last news for client and server.
+priv fn exchange(mut client: Clipboard, mut server: Clipboard, mut to_server: Vec<Vec<u8>>, mut to_client: Vec<Vec<u8>>) -> (Option<ClipboardNews>, Option<ClipboardNews>) fails { Error } {
+    let client_got: Option<ClipboardNews> = .None
+    let server_got: Option<ClipboardNews> = .None
     let steps: u64 = 0
     while to_server.len() > 0 || to_client.len() > 0 {
         steps += 1
@@ -12,13 +14,13 @@ priv fn exchange(mut client: Clipboard, mut server: Clipboard, mut to_server: Ve
         if to_client.len() > 0 {
             let batch = std.mem.take(mut to_client)
             for msg in batch {
-                if client.receive(msg, mut to_server)? is .Some(text) { client_got = .Some(text) }
+                if client.receive(msg, false, mut to_server)? is .Some(news) { client_got = .Some(news) }
             }
         }
         if to_server.len() > 0 {
             let batch = std.mem.take(mut to_server)
             for msg in batch {
-                if server.receive(msg, mut to_client)? is .Some(text) { server_got = .Some(text) }
+                if server.receive(msg, false, mut to_client)? is .Some(news) { server_got = .Some(news) }
             }
         }
     }
@@ -33,34 +35,34 @@ test "client and server exchange text both ways with long format names" {
     server.start(mut to_client)
     let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
 
-    client.set_local("hello\nfrom client\r\nend", mut to_server)
+    client.set_local(.Text("hello\nfrom client\r\nend"), mut to_server)
     let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert server_got == .Some("hello\nfrom client\nend")
+    assert server_got == copied("hello\nfrom client\nend")
     // Echoing what arrived must not send anything back.
-    client.set_local("hello\nfrom client\r\nend", mut to_server)
-    server.set_local("hello\nfrom client\nend", mut to_client)
+    client.set_local(.Text("hello\nfrom client\r\nend"), mut to_server)
+    server.set_local(.Text("hello\nfrom client\nend"), mut to_client)
     assert to_server.len() == 0
     assert to_client.len() == 0
 
-    server.set_local("back from server\nline 2", mut to_client)
+    server.set_local(.Text("back from server\nline 2"), mut to_client)
     let (client_got, _) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert client_got == .Some("back from server\nline 2")
-    client.set_local("back from server\nline 2", mut to_server)
+    assert client_got == copied("back from server\nline 2")
+    client.set_local(.Text("back from server\nline 2"), mut to_server)
     assert to_server.len() == 0
 }
 
 test "the same text can be copied again after the peer copied something else" {
     let client = Clipboard.new(.Client)
     let to_server: Vec<Vec<u8>> = []
-    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
-    client.set_local("again", mut to_server)
+    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", false, mut to_server)? == .None
+    client.set_local(.Text("again"), mut to_server)
     to_server.clear()
-    client.set_local("again", mut to_server)
+    client.set_local(.Text("again"), mut to_server)
     assert to_server.len() == 0
     // A format list without text: the peer copied a picture, say.
-    assert client.receive(b"\x02\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
+    assert client.receive(b"\x02\x00\x00\x00\x00\x00\x00\x00", false, mut to_server)? == .None
     to_server.clear()
-    client.set_local("again", mut to_server)
+    client.set_local(.Text("again"), mut to_server)
     assert to_server.len() == 1
 }
 
@@ -72,13 +74,13 @@ test "emoji and empty text survive the clipboard wire" {
     server.start(mut to_client)
     let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
 
-    client.set_local("drop \u{1FA78} and grin \u{1F600}", mut to_server)
+    client.set_local(.Text("drop \u{1FA78} and grin \u{1F600}"), mut to_server)
     let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert server_got == .Some("drop \u{1FA78} and grin \u{1F600}")
+    assert server_got == copied("drop \u{1FA78} and grin \u{1F600}")
 
-    server.set_local("", mut to_client)
+    server.set_local(.Text(""), mut to_client)
     let (client_got, _) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert client_got == .Some("")
+    assert client_got == copied("")
 }
 
 test "text set before the handshake is announced once ready" {
@@ -86,32 +88,32 @@ test "text set before the handshake is announced once ready" {
     let server = Clipboard.new(.Server)
     let to_client: Vec<Vec<u8>> = []
     let to_server: Vec<Vec<u8>> = []
-    client.set_local("early text", mut to_server)
+    client.set_local(.Text("early text"), mut to_server)
     assert to_server.len() == 0
     server.start(mut to_client)
     let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert server_got == .Some("early text")
+    assert server_got == copied("early text")
 }
 
 test "short format names work when a peer omits long name support" {
     let client = Clipboard.new(.Client)
     let to_server: Vec<Vec<u8>> = []
     // Monitor ready without prior caps: peer does not support long format names.
-    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
+    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", false, mut to_server)? == .None
     assert to_server.len() == 1 // client caps
     to_server.clear()
 
     // Short format list announcing CF_UNICODETEXT (13) in a 36-byte entry.
     let list: Vec<u8> = [2, 0, 0, 0, 36, 0, 0, 0, 13, 0, 0, 0]
     list.resize_u8(list.len() + 32, 0)
-    assert client.receive(list, mut to_server)? == .None
+    assert client.receive(list, false, mut to_server)? == .None
     assert to_server.len() == 2 // format list response + format data request
     assert to_server[0][0] == 3
     assert to_server[1][0] == 4
 
     // Sending local text must use a 36-byte short format entry.
     to_server.clear()
-    client.set_local("hi", mut to_server)
+    client.set_local(.Text("hi"), mut to_server)
     assert to_server.len() == 1
     assert to_server[0].len() == 8 + 36
 }
@@ -122,12 +124,12 @@ test "xrdp trailing zero padding on caps and monitor ready is accepted" {
     // CB_CLIP_CAPS with dataLen=16 followed by 4 extra zero bytes, as xrdp sends.
     let caps = b"\x07\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01\x00\x0c\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
     let ready = b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-    assert client.receive(caps, mut to_server)? == .None
-    assert client.receive(ready, mut to_server)? == .None
+    assert client.receive(caps, false, mut to_server)? == .None
+    assert client.receive(ready, false, mut to_server)? == .None
     assert to_server.len() == 1
     // Long format names must be active: 6-byte entry.
     to_server.clear()
-    client.set_local("ok", mut to_server)
+    client.set_local(.Text("ok"), mut to_server)
     assert to_server[0].len() == 8 + 6
 }
 
@@ -139,8 +141,161 @@ test "oversized local text is ignored" {
     server.start(mut to_client)
     let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
     let big: Vec<u8> = Vec.filled(MAX_CLIPBOARD_TEXT + 1, 65)
-    client.set_local(std.text.from_utf8_lossy(big), mut to_server)
+    client.set_local(.Text(std.text.from_utf8_lossy(big)), mut to_server)
     assert to_server.len() == 0
+}
+
+/// A client and a server that have greeted each other.
+priv fn connected() -> (Clipboard, Clipboard) fails { Error } {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
+    (client, server)
+}
+
+/// A PNG file of this size with many colors, and some transparency if wanted.
+priv fn painting(width: u32, height: u32, clear: bool) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push_byte((x * 37 + y).to_u8())
+            pixels.push_byte((y * 91).to_u8())
+            pixels.push_byte((x * y + 5).to_u8())
+            pixels.push_byte(if clear && x == 0 { 0 } else { 255 })
+        }
+    }
+    image.png_encode(image.Image { w: width, h: height, pixels }) ?? []
+}
+
+priv fn pixels_of(png: [u8]) -> Option<Vec<u8>> {
+    let picture: Option<image.Image> = try image.decode(png, image.Caps {})
+    .Some(picture?.pixels)
+}
+
+/// A message with this type, flags and content.
+priv fn message(kind: u16, flags: u16, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(kind)
+    out.push_u16_le(flags)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+test "a picture moves only when it is fetched" {
+    let (client, server) = connected()?
+    let png = painting(13, 7, false)
+    let (to_client, to_server) = (Vec<Vec<u8>>.new(), Vec<Vec<u8>>.new())
+    client.set_local(.Picture(png.clone()), mut to_server)
+    let (_, offered) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert offered == .Some(.Offered)
+
+    assert server.fetch(mut to_client) == .None
+    assert server.limit() > MAX_CLIPBOARD_PICTURE
+    let (_, arrived) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert arrived == .Some(.Arrived(.Picture(png.clone())))
+    assert server.limit() < MAX_CLIPBOARD_PICTURE
+    // It is not news to the client.
+    server.set_local(.Picture(png), mut to_client)
+    assert to_client.is_empty()
+
+    // Text replaces it, and then there is none to fetch.
+    client.set_local(.Text("words"), mut to_server)
+    let (_, words) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert words == copied("words")
+}
+
+test "a picture that is gone is missing" {
+    let (client, _) = connected()?
+    let out: Vec<Vec<u8>> = []
+    assert client.fetch(mut out) == .Some(.Missing)
+    // A bitmap is offered, and then a file without text or a picture of it.
+    assert client.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)? == .Some(.Offered)
+    assert client.receive(message(2, 0, [15, 0, 0, 0, 0, 0]), false, mut out)? == .Some(.Missing)
+    // One that the peer fails to give can be asked for again.
+    assert client.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)? == .Some(.Offered)
+    assert client.fetch(mut out) == .None
+    assert client.receive(message(5, 2, []), false, mut out)? == .Some(.Missing)
+    out.clear()
+    assert client.fetch(mut out) == .None
+    assert out.len() == 1
+}
+
+/// A list of formats with long names.
+priv fn list(formats: [(u32, str)]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for (id, name) in formats {
+        body.push_u32_le(id)
+        for letter in name.chars() { body.push_u16_le(letter.to_u16()) }
+        body.push_u16_le(0)
+    }
+    body
+}
+
+test "the small format is chosen by either of its names" {
+    assert best_format(list([(17, ""), (8, ""), (49300, "PNG"), (2, "")]), true)? == .Png { id: 49300 }
+    assert best_format(list([(50000, "image/png"), (8, "")]), true)? == .Png { id: 50000 }
+    assert best_format(list([(17, ""), (8, ""), (49300, "HTML Format")]), true)? == .Dib { id: 8 }
+    assert best_format(list([(17, "")]), true)? == .Dib { id: 17 }
+    assert best_format(list([(8, ""), (13, ""), (49300, "PNG")]), true)? == .Text
+    assert best_format(list([(49300, "FileGroupDescriptorW")]), true)? == .Nothing
+}
+
+test "a picture survives the way to a program that only knows bitmaps, and back" {
+    for (width, height) in [(1u32, 1u32), (2, 3), (5, 4), (64, 33)] {
+        let png = painting(width, height, false)
+        let (client, _) = connected()?
+        let out: Vec<Vec<u8>> = []
+        client.set_local(.Picture(png.clone()), mut out)
+        out.clear()
+        let _ = client.receive(message(4, 0, [8, 0, 0, 0]), false, mut out)?
+        let dib = out[0][8..].to_vec()
+        assert is_dib(dib) && dib.len() == 40 + (width.to_u64() * 3 + 3) / 4 * 4 * height.to_u64()
+
+        let (_, server) = connected()?
+        let _ = server.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)?
+        let _ = server.fetch(mut out)
+        let Option.Some(ClipboardNews.Arrived(.Picture(back))) = server.receive(message(5, 1, dib), false, mut out)? else {
+            assert false
+            return
+        }
+        assert pixels_of(back) == pixels_of(png) && pixels_of(back) is .Some(_)
+    }
+}
+
+test "what is transparent is white in a bitmap" {
+    let Option.Some(dib) = dib_of_png(painting(2, 1, true)) else {
+        assert false
+        return
+    }
+    assert dib[40..43] == [255, 255, 255]
+    assert dib[43..46] != [255, 255, 255]
+}
+
+test "an answer that comes late is not taken for another kind" {
+    let (client, _) = connected()?
+    let out: Vec<Vec<u8>> = []
+    let _ = client.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)?
+    let _ = client.fetch(mut out)
+    // Before the bitmap is here, the peer copies text.
+    let _ = client.receive(message(2, 0, [13, 0, 0, 0, 0, 0]), false, mut out)?
+    let dib = dib_of_png(painting(9, 9, false)) ?? []
+    assert client.receive(message(5, 1, dib), false, mut out)? == .None
+    assert client.receive(message(5, 1, b"h\x00i\x00\x00\x00"), false, mut out)? == copied("hi")
+    // An answer nobody asked for is not taken at all.
+    assert client.receive(message(5, 1, b"h\x00i\x00\x00\x00"), false, mut out)? == .None
+}
+
+test "a peer that does not read its answers gets no more" {
+    let (client, _) = connected()?
+    let out: Vec<Vec<u8>> = []
+    client.set_local(.Text("much text"), mut out)
+    out.clear()
+    let _ = client.receive(message(4, 0, [13, 0, 0, 0]), true, mut out)?
+    assert out == [message(5, 2, [])]
 }
 
 test "no clipboard decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
@@ -151,6 +306,10 @@ test "no clipboard decoder traps on hostile bytes" (seed: u64, mut tape: std.Tap
     for role in [ClipboardRole.Client, .Server] {
         let c = Clipboard.new(role)
         let out: Vec<Vec<u8>> = []
-        let _ = try c.receive(msg, mut out)
+        let _ = try c.receive(msg, false, mut out)
+        let _ = c.fetch(mut out)
+        let _ = try c.receive(msg, false, mut out)
     }
+    let _ = png_of_dib(msg)
+    let _ = dib_of_png(msg)
 }

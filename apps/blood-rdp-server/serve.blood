@@ -25,6 +25,19 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
     if later.len() < MAX_LATER { later.push(area) } else { later[MAX_LATER - 1] = later[MAX_LATER - 1].union(area) }
 }
 
+/// Carries what was copied from either side to the other. The client's picture follows when a program
+/// here wants to paste it.
+priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection) needs { rdp.selection.Sys } {
+    match peer.take_clipboard() {
+        .Some(.Arrived(clip)) => selection.set(clip),
+        .Some(.Offered) => selection.promise(),
+        .Some(.Missing) => selection.refuse(),
+        .None => {}
+    }
+    if selection.take() is .Some(clip) { peer.set_clipboard(clip) }
+    if selection.is_wanted() { peer.fetch_clipboard() }
+}
+
 /// Shows the real screen until the client leaves.
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
@@ -65,12 +78,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
                 if got < SOUND_CHUNK_BYTES { break }
             }
         }
-        if peer.take_clipboard() is .Some(text) {
-            if selection is .Some(sel) { sel.set(text) }
-        }
-        if selection is .Some(sel) {
-            if sel.take() is .Some(text) { peer.set_clipboard(text)? }
-        }
+        if selection is .Some(sel) { exchange(mut peer, sel) }
         screen.play(events)
         let resized = false
         screen.changes(mut areas) catch {
@@ -104,6 +112,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
                 continue // the grab may have read news from the display already
             }
         }
+        if peer.is_sending() && !peer.is_full() { continue }
         if peer.is_full() != waited_for_room {
             waited_for_room = peer.is_full()
             let interest = std.sys.Interest.of(.Readable)

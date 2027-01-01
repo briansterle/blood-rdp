@@ -275,20 +275,28 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     return 1;
 }
 
-/* Fetches the clipboard text if it exists and fits in `limit`. Call `rw_clipboard_copy` after. */
-int64_t rw_clipboard_len(rw_window *w, uint64_t limit) {
+/* Programs here offer pictures in other formats too, but all know this one. */
+static const char *const PICTURE = "image/png";
+
+/* Fetches the clipboard's text, or its picture, if it exists and fits in `limit`. Call `rw_clipboard_copy`
+ * after. */
+int64_t rw_clipboard_len(rw_window *w, int32_t picture, uint64_t limit) {
     SDL_free(w->clip);
     w->clip = NULL;
     w->clip_len = 0;
-    if (!SDL_HasClipboardText()) return -1;
-    char *text = SDL_GetClipboardText();
-    if (!text) return -1;
-    size_t len = strlen(text);
-    if (len > (size_t)limit) {
-        SDL_free(text);
+    size_t len = 0;
+    char *data = NULL;
+    if (picture) {
+        if (SDL_HasClipboardData(PICTURE)) data = SDL_GetClipboardData(PICTURE, &len);
+    } else if (SDL_HasClipboardText()) {
+        data = SDL_GetClipboardText();
+        if (data) len = strlen(data);
+    }
+    if (!data || len > (size_t)limit || (picture && len == 0)) {
+        SDL_free(data);
         return -1;
     }
-    w->clip = text;
+    w->clip = data;
     w->clip_len = len;
     return (int64_t)len;
 }
@@ -303,12 +311,34 @@ uint64_t rw_clipboard_copy(rw_window *w, uint8_t *out, size_t cap) {
     return (uint64_t)n;
 }
 
-void rw_set_clipboard(rw_window *w, const uint8_t *text, size_t n) {
+typedef struct rw_picture { size_t len; uint8_t bytes[]; } rw_picture;
+
+static const void *give_picture(void *own, const char *type, size_t *len) {
+    rw_picture *p = own;
+    if (!p || !type || strcmp(type, PICTURE) != 0) { *len = 0; return NULL; }
+    *len = p->len;
+    return p->bytes;
+}
+
+static void drop_picture(void *own) { free(own); }
+
+void rw_set_clipboard(rw_window *w, const uint8_t *data, size_t n, int32_t picture) {
     (void)w;
+    if (picture) {
+        rw_picture *p = malloc(sizeof *p + n);
+        if (!p) return;
+        p->len = n;
+        memcpy(p->bytes, data, n);
+        const char *types[] = {PICTURE};
+        SDL_SetClipboardData(give_picture, drop_picture, p, types, 1); /* SDL drops it when something else is copied */
+        return;
+    }
     char *copy = malloc(n + 1);
     if (!copy) return;
-    if (n > 0) memcpy(copy, text, n);
+    if (n > 0) memcpy(copy, data, n);
     copy[n] = 0;
     SDL_SetClipboardText(copy);
     free(copy);
 }
+
+int32_t rw_has_focus(rw_window *w) { return (SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS) != 0; }

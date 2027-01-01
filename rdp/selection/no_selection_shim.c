@@ -2,8 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void *rx_open(const uint8_t *name, size_t n, uint64_t limit) {
-    (void)name; (void)n; (void)limit;
+void *rx_open(const uint8_t *name, size_t n, uint64_t text_limit, uint64_t picture_limit) {
+    (void)name; (void)n; (void)text_limit; (void)picture_limit;
     return NULL;
 }
 void rx_close(void *s) { (void)s; }
@@ -13,4 +13,8 @@ uint64_t rx_copy(void *s, uint8_t *out, size_t cap) {
     (void)s; (void)out; (void)cap;
     return 0;
 }
-void rx_set(void *s, const uint8_t *text, size_t n) { (void)s; (void)text; (void)n; }
+int32_t rx_has_picture(void *s) { (void)s; return 0; }
+void rx_set(void *s, const uint8_t *data, size_t n, int32_t picture) { (void)s; (void)data; (void)n; (void)picture; }
+void rx_promise(void *s) { (void)s; }
+int32_t rx_is_wanted(void *s) { (void)s; return 0; }
+void rx_refuse(void *s) { (void)s; }

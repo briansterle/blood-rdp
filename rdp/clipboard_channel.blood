@@ -1,0 +1,76 @@
+/// The clipboard over its channel: chunks in, pieces out. It is the same for clients and servers.
+namespace rdp
+
+/// Most messages that wait to leave. A peer that causes more does not read them.
+const MAX_CLIPBOARD_WAITING: u64 = 64
+
+/// How much may wait while the peer can still ask for more.
+const CLIPBOARD_BUSY: u64 = 64 * 1024
+
+pub struct ClipboardChannel {
+    /// Where it runs, unless the other side has no clipboard or broke the protocol.
+    priv id: Option<ChannelId>
+    priv joiner: Joiner
+    priv clipboard: Clipboard
+    priv outbox: Outbox
+    priv news: Option<ClipboardNews>
+}
+
+/// Uses the clipboard's channel if it is among the `channels` of the session.
+pub fn ClipboardChannel.new(channels: [Channel], role: ClipboardRole) -> ClipboardChannel {
+    let id: Option<ChannelId> = .None
+    for channel in channels { if channel.name == CLIPBOARD_CHANNEL { id = .Some(channel.id) } }
+    let clipboard = Clipboard.new(role)
+    let c = ClipboardChannel { id, joiner: Joiner.new(clipboard.limit()), clipboard, outbox: Outbox.new(), news: .None }
+    let hello: Vec<Vec<u8>> = []
+    c.clipboard.start(mut hello)
+    c.send(hello)
+    c
+}
+
+pub fn ClipboardChannel.carries(c: ClipboardChannel, channel: ChannelId) -> bool { c.id == .Some(channel) }
+
+/// Takes a part of a message. What makes no sense is skipped, as it is not worth the session.
+pub fn ClipboardChannel.receive(mut c: ClipboardChannel, chunk: [u8]) {
+    c.joiner.allow(c.clipboard.limit())
+    if (try c.joiner.take(chunk)) is .Ok(.Some(message)) {
+        let replies: Vec<Vec<u8>> = []
+        let busy = c.outbox.bytes() > CLIPBOARD_BUSY
+        if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) { c.news = .Some(news) }
+        c.send(replies)
+    }
+}
+
+/// What happened to the peer's clipboard since the last call. Only the newest counts.
+pub fn ClipboardChannel.take_news(mut c: ClipboardChannel) -> Option<ClipboardNews> { std.mem.take(mut c.news) }
+
+/// Tells the peer what was copied here.
+pub fn ClipboardChannel.set(mut c: ClipboardChannel, move clip: Clip) {
+    let messages: Vec<Vec<u8>> = []
+    c.clipboard.set_local(clip, mut messages)
+    c.send(messages)
+}
+
+/// Asks for the picture that the peer offered. It arrives as news.
+pub fn ClipboardChannel.fetch(mut c: ClipboardChannel) {
+    let messages: Vec<Vec<u8>> = []
+    if c.clipboard.fetch(mut messages) is .Some(news) { c.news = .Some(news) }
+    c.send(messages)
+}
+
+/// Whether something has to leave.
+pub fn ClipboardChannel.is_sending(c: ClipboardChannel) -> bool { !c.outbox.is_empty() }
+
+/// Appends the next piece of what has to leave.
+pub fn ClipboardChannel.push_piece(mut c: ClipboardChannel, from: Sender, mut tx: Vec<u8>) {
+    if c.id is .Some(channel) { c.outbox.push_piece(from, channel, mut tx) }
+}
+
+priv fn ClipboardChannel.send(mut c: ClipboardChannel, messages: [Vec<u8>]) {
+    if c.id is .None { return }
+    for message in messages { c.outbox.push(message.clone()) }
+    if c.outbox.len() > MAX_CLIPBOARD_WAITING {
+        c.id = .None
+        c.outbox = Outbox.new()
+    }
+}

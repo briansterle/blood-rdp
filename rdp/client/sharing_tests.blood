@@ -45,7 +45,7 @@ test "requests wait until the last answer has left" {
     for i in 0..3u32 { hear(mut s, question(i)) }
     assert s.has_errand()
     assert s.next() == .Some(.Ask { message: question(0) })
-    s.leaving.push_back(Vec.filled(100_000, 7))
+    s.leaving.push(Vec.filled(100_000, 7))
     assert !s.has_errand()
     assert s.next() == .None
 
@@ -54,7 +54,7 @@ test "requests wait until the last answer has left" {
     while !s.leaving.is_empty() {
         let before = wire.len()
         s.push_piece(sender(), mut wire)
-        assert wire.len() - before < PIECE_BYTES + 2000
+        assert wire.len() - before < rdp.PIECE_BYTES + 2000
         pieces += 1
     }
     assert pieces > 5
@@ -68,7 +68,7 @@ test "a server that starts over gets no old answers, but the end of a half sent 
     hear(mut s, question(1))
     hear(mut s, question(2))
     let _ = s.next()
-    s.leaving.push_back(Vec.filled(50_000, 7))
+    s.leaving.push(Vec.filled(50_000, 7))
     let wire: Vec<u8> = []
     s.push_piece(sender(), mut wire)
     hear(mut s, announce)
@@ -82,7 +82,7 @@ test "a server that starts over gets no old answers, but the end of a half sent 
     // What had not begun to leave is dropped.
     hear(mut s, question(3))
     let _ = s.next()
-    s.leaving.push_back(Vec.filled(10, 7))
+    s.leaving.push(Vec.filled(10, 7))
     hear(mut s, announce)
     assert s.leaving.len() == 2
 }

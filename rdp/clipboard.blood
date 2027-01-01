@@ -1,8 +1,9 @@
 /// The clipboard static virtual channel (`cliprdr`, [MS-RDPECLIP]).
 ///
-/// Both sides run the same state machine over whole channel messages. It carries only plain text
-/// as CF_UNICODETEXT, with CRLF on the wire and LF locally, and fetches what the peer announces
-/// right away so that a paste never has to wait on the network.
+/// Both sides run the same state machine over whole channel messages. It carries plain text, as
+/// CF_UNICODETEXT with CRLF on the wire and LF locally, and pictures. Text is fetched as soon as the peer
+/// announces it, so that a paste never has to wait on the network. Pictures are large and most are
+/// never pasted on the other side, so they stay where they are until `fetch`.
 namespace rdp
 
 /// Static virtual channel name requested during MCS connect.
@@ -14,8 +15,11 @@ pub const MAX_CLIPBOARD_TEXT: u64 = 1024 * 1024
 /// Largest CF_UNICODETEXT payload on the wire: 1 MiB of LF expanded to UTF-16LE CRLF, plus NUL.
 pub const MAX_CLIPBOARD_WIRE: u64 = 4 * MAX_CLIPBOARD_TEXT + 2
 
-/// Largest `cliprdr` message (8-byte header plus body) a `Joiner` should accept.
-pub const MAX_CLIPBOARD_MESSAGE: u64 = MAX_CLIPBOARD_WIRE + 8
+/// Largest picture, with or without compression. A bitmap of a 4K screen has 33 MB.
+pub const MAX_CLIPBOARD_PICTURE: u64 = 64 * 1024 * 1024
+
+/// The type, flags and length in front of each message.
+const CLIPBOARD_HEADER: u64 = 8
 
 const CB_MONITOR_READY: u16 = 0x0001
 const CB_FORMAT_LIST: u16 = 0x0002
@@ -32,7 +36,36 @@ const CB_CAPSTYPE_GENERAL_LEN: u16 = 12
 const CB_CAPS_VERSION_2: u32 = 2
 const CB_USE_LONG_FORMAT_NAMES: u32 = 0x0000_0002
 
+const CF_DIB: u32 = 8
 const CF_UNICODETEXT: u32 = 13
+const CF_DIBV5: u32 = 17
+
+/// Our numbers for PNG files, which go by two names: programs on Windows know the first one, and
+/// xfreerdp and GNOME the second.
+const PNG: u32 = 0xC0D1
+const PNG_BY_TYPE: u32 = 0xC0D2
+
+/// What a clipboard holds.
+@derive(Eq)
+pub enum Clip {
+    Text(str),
+    /// A PNG file.
+    Picture(Vec<u8>),
+}
+
+/// What a message means for the local clipboard.
+@derive(Eq)
+pub enum ClipboardNews {
+    Arrived(Clip),
+    /// The peer has a picture, which `fetch` gets.
+    Offered,
+    /// What `fetch` was to get is not to be had.
+    Missing,
+}
+
+/// The one format to ask the peer for, of those it has. Each has the number that the peer gave it.
+@derive(Copy, Eq, Show)
+priv enum Want { Nothing, Dib { id: u32 }, Png { id: u32 }, Text }
 
 @derive(Copy, Eq, Show)
 pub enum ClipboardRole { Client, Server }
@@ -43,16 +76,19 @@ pub struct Clipboard {
     priv ready: bool
     /// True only once the peer has advertised CB_USE_LONG_FORMAT_NAMES.
     priv long_names: bool
-    /// The newest text of either side, for the peer to fetch.
-    priv text: Option<str>
-    /// Whether the peer has `text` or was told of it. Announcing it again would only echo.
+    /// The newest content of either side, for the peer to fetch.
+    priv held: Option<Clip>
+    /// Whether the peer has what is `held` or was told of it. Announcing it again would only echo.
     priv known: bool
-    /// Whether we sent a format data request and are still waiting for its response.
-    priv requesting: bool
+    /// The best that the peer has, and what we asked it for and still wait for.
+    priv offered: Want
+    priv asked: Want
+    /// Whether the peer changed its mind while we waited, so that it may still answer the older question.
+    priv overtaken: bool
 }
 
 pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
-    Clipboard { role, ready: false, long_names: false, text: .None, known: false, requesting: false }
+    Clipboard { role, ready: false, long_names: false, held: .None, known: false, offered: .Nothing, asked: .Nothing, overtaken: false }
 }
 
 /// Begins the clipboard handshake. Call once the session is active.
@@ -63,19 +99,40 @@ pub fn Clipboard.start(c: Clipboard, mut out: Vec<Vec<u8>>) {
     }
 }
 
-/// Records new local text and announces CF_UNICODETEXT to the peer when ready.
-/// Text over `MAX_CLIPBOARD_TEXT`, or that the peer already has, is ignored.
-pub fn Clipboard.set_local(mut c: Clipboard, text: str, mut out: Vec<Vec<u8>>) {
-    if text.len() > MAX_CLIPBOARD_TEXT { return }
-    if c.known && c.text == .Some(text.clone()) { return }
-    c.text = .Some(text.clone())
+/// Records what was copied here and announces it to the peer when ready. What is too large, or what
+/// the peer already has, is ignored.
+pub fn Clipboard.set_local(mut c: Clipboard, move clip: Clip, mut out: Vec<Vec<u8>>) {
+    let fits = match clip {
+        .Text(text) => text.len() <= MAX_CLIPBOARD_TEXT,
+        .Picture(png) => png.len() <= MAX_CLIPBOARD_PICTURE,
+    }
+    if !fits { return }
+    let held: Option<Clip> = .Some(clip)
+    if c.known && c.held == held { return }
+    c.held = held
     c.known = false
+    c.offered = .Nothing
     if c.ready { c.announce(mut out) }
 }
 
-/// Handles one whole `cliprdr` message and appends any replies to `out`.
-/// Returns new text from the peer, already converted to LF, when a fetch completes.
-pub fn Clipboard.receive(mut c: Clipboard, message: [u8], mut out: Vec<Vec<u8>>) -> Option<str> fails { Error } {
+/// Asks the peer for the picture that it offered.
+pub fn Clipboard.fetch(mut c: Clipboard, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> {
+    if c.offered == .Nothing { return .Some(.Missing) }
+    if c.asked == .Nothing { c.ask(mut out) }
+    .None
+}
+
+/// The largest message that the peer may send now.
+pub fn Clipboard.limit(c: Clipboard) -> u64 {
+    CLIPBOARD_HEADER + match c.asked {
+        .Dib { .. } | .Png { .. } => MAX_CLIPBOARD_PICTURE,
+        .Text | .Nothing => MAX_CLIPBOARD_WIRE,
+    }
+}
+
+/// Handles one whole `cliprdr` message and appends any replies to `out`. While the last answer has yet
+/// to leave, we are `busy`, and the peer gets no other: it could ask faster than it reads.
+pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> fails { Error } {
     let r = Reader.new(message)
     let msg_type = r.u16_le()?
     let msg_flags = r.u16_le()?
@@ -101,41 +158,37 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], mut out: Vec<Vec<u8>>)
         }
         CB_FORMAT_LIST => {
             if c.role == .Server && !c.ready { c.ready = true }
-            let has_text = has_unicode_text(body, c.long_names)?
+            let best = best_format(body, c.long_names)?
             out.push(encode_header(CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, []))
-            if has_text {
-                let req: Vec<u8> = []
-                req.push_u32_le(CF_UNICODETEXT)
-                out.push(encode_header(CB_FORMAT_DATA_REQUEST, 0, req))
-                c.requesting = true
-            } else {
-                // The peer holds something else now, so the same text would be news to it again.
-                c.requesting = false
-                c.known = false
-            }
+            let hoped = c.offered.is_picture()
+            c.overtaken = c.asked != .Nothing
+            c.asked = .Nothing
+            c.offered = best
+            // The peer holds something else now, so what it had before would be news to it again.
+            c.known = false
+            if best == .Text { c.ask(mut out) }
+            if best.is_picture() { return .Some(.Offered) }
+            if hoped && best == .Nothing { return .Some(.Missing) }
         }
         CB_FORMAT_DATA_REQUEST => {
             let req = Reader.new(body)
             let format = req.u32_le()?
-            if format == CF_UNICODETEXT && c.text is .Some(text) {
-                let encoded = encode_text(text)
-                if encoded.len() <= MAX_CLIPBOARD_WIRE {
-                    out.push(encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, encoded))
-                    return .None
-                }
-            }
-            out.push(encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, []))
+            let answer: Option<Vec<u8>> = if busy { .None } else { c.encode_as(format) }
+            out.push(match answer {
+                .Some(data) => encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, data),
+                .None => encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, []),
+            })
         }
         CB_FORMAT_DATA_RESPONSE => {
-            if !c.requesting { return .None }
-            c.requesting = false
-            if msg_flags & CB_RESPONSE_OK == 0 { return .None }
-            if body.len() > MAX_CLIPBOARD_WIRE { return .None }
-            let text = decode_text(body)
-            if text.len() > MAX_CLIPBOARD_TEXT { return .None }
-            c.text = .Some(text.clone())
-            c.known = true
-            return .Some(text)
+            let asked = std.mem.replace(mut c.asked, .Nothing)
+            let clip: Option<Clip> = if msg_flags & CB_RESPONSE_OK == 0 { .None } else { asked.decode(body) }
+            let overtaken = std.mem.replace(mut c.overtaken, false)
+            if clip is .Some(one) {
+                c.held = .Some(one.clone())
+                c.known = true
+                return .Some(.Arrived(one.clone()))
+            }
+            if overtaken { c.asked = asked } else if asked.is_picture() { return .Some(.Missing) }
         }
         // Format list acks, temp dir, lock/unlock and file contents need no action here.
         _ => {}
@@ -143,11 +196,74 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], mut out: Vec<Vec<u8>>)
     .None
 }
 
-/// Tells the peer about the text, unless it knows.
+/// Tells the peer about what we hold, unless it knows.
 priv fn Clipboard.announce(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
-    if c.known || c.text is .None { return }
+    if c.known { return }
+    let .Some(held) = c.held else { return }
     c.known = true
-    out.push(encode_format_list(c.long_names, true))
+    out.push(encode_format_list(c.long_names, held))
+}
+
+priv fn Clipboard.ask(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
+    let id = match c.offered {
+        .Nothing => return,
+        .Text => CF_UNICODETEXT,
+        .Dib { id } | .Png { id } => id,
+    }
+    c.asked = c.offered
+    let body: Vec<u8> = []
+    body.push_u32_le(id)
+    out.push(encode_header(CB_FORMAT_DATA_REQUEST, 0, body))
+}
+
+/// What we hold in the format that the peer asks for, if we can give that.
+priv fn Clipboard.encode_as(c: Clipboard, format: u32) -> Option<Vec<u8>> {
+    match c.held? {
+        .Text(text) if format == CF_UNICODETEXT => {
+            let encoded = encode_text(text)
+            if encoded.len() <= MAX_CLIPBOARD_WIRE { .Some(encoded) } else { .None }
+        }
+        .Picture(png) => match format {
+            PNG | PNG_BY_TYPE => .Some(png.clone()),
+            CF_DIB => dib_of_png(png),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn Want.is_picture(w: Want) -> bool { w is .Dib { .. } || w is .Png { .. } }
+
+/// What the peer's answer is, unless it is of another kind: then it answers an older question.
+priv fn Want.decode(w: Want, body: [u8]) -> Option<Clip> {
+    match w {
+        .Nothing => .None,
+        .Text => {
+            if body.len() > MAX_CLIPBOARD_WIRE || is_png(body) || is_dib(body) { return .None }
+            let text = decode_text(body)
+            if text.len() > MAX_CLIPBOARD_TEXT { .None } else { .Some(.Text(text)) }
+        }
+        .Png { .. } => if is_png(body) { .Some(.Picture(body.to_vec())) } else { .None },
+        .Dib { .. } => .Some(.Picture(png_of_dib(body)?)),
+    }
+}
+
+/// How much we prefer a format. Text comes before pictures of it, and a small file before a bitmap.
+priv fn Want.rank(w: Want) -> u32 {
+    match w {
+        .Nothing => 0,
+        .Dib { id } => if id == CF_DIB { 2 } else { 1 },
+        .Png { .. } => 3,
+        .Text => 4,
+    }
+}
+
+priv fn Want.of(id: u32, name: str) -> Want {
+    match id {
+        CF_UNICODETEXT => .Text,
+        CF_DIB | CF_DIBV5 => .Dib { id },
+        _ => if name.eq_ignore_ascii_case("PNG") || name.eq_ignore_ascii_case("image/png") { .Png { id } } else { .Nothing },
+    }
 }
 
 priv fn encode_header(msg_type: u16, msg_flags: u16, body: [u8]) -> Vec<u8> {
@@ -170,11 +286,17 @@ priv fn encode_caps() -> Vec<u8> {
     encode_header(CB_CLIP_CAPS, 0, body)
 }
 
-priv fn encode_format_list(long_names: bool, has_text: bool) -> Vec<u8> {
+priv fn encode_format_list(long_names: bool, clip: Clip) -> Vec<u8> {
+    let formats: Vec<(u32, str)> = match clip {
+        .Text(_) => [(CF_UNICODETEXT, "")],
+        .Picture(_) if long_names => [(PNG, "PNG"), (PNG_BY_TYPE, "image/png"), (CF_DIB, "")],
+        .Picture(_) => [(CF_DIB, "")],
+    }
     let body: Vec<u8> = []
-    if has_text {
-        body.push_u32_le(CF_UNICODETEXT)
+    for (id, name) in formats {
+        body.push_u32_le(id)
         if long_names {
+            for letter in name.chars() { body.push_u16_le(letter.to_u16()) }
             body.push_u16_le(0)
         } else {
             body.resize_u8(body.len() + 32, 0)
@@ -202,30 +324,27 @@ priv fn read_long_names(body: [u8]) -> bool fails { Error } {
     long_names
 }
 
-priv fn has_unicode_text(body: [u8], long_names: bool) -> bool fails { Error } {
+/// The best of the formats in a list.
+priv fn best_format(body: [u8], long_names: bool) -> Want fails { Error } {
     let r = Reader.new(body)
-    if !long_names {
-        while r.remaining() >= 36 {
-            let id = r.u32_le()?
-            r.skip(32)?
-            if id == CF_UNICODETEXT { return true }
-        }
-        return false
-    }
+    let best = Want.Nothing
     // Some clients leave trailing padding shorter than one entry.
-    while r.remaining() >= 6 {
+    while r.remaining() >= (if long_names { 6 } else { 36 }) {
         let id = r.u32_le()?
-        let terminated = false
-        while r.remaining() >= 2 {
-            if r.u16_le()? == 0 {
-                terminated = true
-                break
-            }
-        }
-        if !terminated { fail Error.Malformed { part: .Channel } }
-        if id == CF_UNICODETEXT { return true }
+        let name = utf16_to_str(r.take(if long_names { name_length(r)? } else { 32 })?)
+        let found = Want.of(id, name)
+        if found.rank() > best.rank() { best = found }
     }
-    false
+    best
+}
+
+/// How many bytes the name that comes next has, with the NUL at its end.
+priv fn name_length(r: Reader) -> u64 fails { Error } {
+    let ahead = r
+    while ahead.remaining() >= 2 {
+        if ahead.u16_le()? == 0 { return r.remaining() - ahead.remaining() }
+    }
+    fail Error.Malformed { part: .Channel }
 }
 
 /// Encodes local text as NUL-terminated UTF-16LE with CRLF line endings.

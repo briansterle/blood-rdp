@@ -160,7 +160,8 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
     let names = open_folders(args, mut folders)?
     let client = connect(args)?
     defer client.close()
-    if !names.is_empty() { client.share(names, "blood-rdp")? }
+    client.share(names, "blood-rdp")
+    client.stop_waiting()?
     let waits_for_room = false
     let size = client.session.desktop
     // The size of the window, and the one the server was last asked for.
@@ -175,7 +176,8 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
     }
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
-    if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
+    if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
+    let offered = false
     client.drain()?
     handle_sound(mut client, audio)?
     while true {
@@ -190,7 +192,16 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
             client.request(asked)?
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
-        if client.take_clipboard() is .Some(text) { window.set_clipboard(text) }
+        match client.take_clipboard() {
+            .Some(.Arrived(clip)) => window.set_clipboard(clip),
+            .Some(news) => offered = news == .Offered,
+            .None => {}
+        }
+        // To paste the server's picture elsewhere, people leave the window first.
+        if offered && !window.has_focus() {
+            offered = false
+            client.fetch_clipboard()?
+        }
         let damage = client.screen.take_damage()
         let exposed = events.contains(.Exposed)
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
@@ -208,7 +219,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         // Input leaves before pictures are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
         if events.contains(.Clipboard) {
-            if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
+            if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
         }
         if events.contains(.Readable) {
             client.pump_ready()?

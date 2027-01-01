@@ -33,6 +33,9 @@ pub struct Joiner { priv pending: Vec<u8>, priv limit: u64 }
 /// `limit` bounds a message, in bytes.
 pub fn Joiner.new(limit: u64) -> Joiner { Joiner { pending: [], limit } }
 
+/// Changes the bound for the messages that begin from now on.
+pub fn Joiner.allow(mut j: Joiner, limit: u64) { j.limit = limit }
+
 /// Takes one chunk and returns the message it completes, if it does.
 pub fn Joiner.take(mut j: Joiner, chunk: [u8]) -> Option<Vec<u8>> fails { Error } {
     let r = Reader.new(chunk)

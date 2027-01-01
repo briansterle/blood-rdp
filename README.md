@@ -72,7 +72,8 @@ Limits
 ------
 
 The server needs X11 and resizes the session when the screen changes size. The
-clipboard carries plain text only (UTF-16LE, up to 1 MiB). The client hears
+clipboard carries plain text up to 1 MiB and pictures, but no files. The client
+fetches a picture when you leave its window, as only then you can paste it. It hears
 what the server's default output plays, if PulseAudio or PipeWire runs there.
 The client shares folders, but blood-rdp-server does not show the folders of its
 clients. Shared folders have been tried with xrdp, not yet with Windows. There is

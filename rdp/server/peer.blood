@@ -71,10 +71,7 @@ pub linear struct Peer {
     /// The shapes the client has, by slot, and the slot that the next new one replaces.
     priv pointers: Vec<rdp.PointerShape>
     priv next_pointer: u64
-    priv clip_channel: Option<rdp.ChannelId>
-    priv clip_joiner: rdp.Joiner
-    priv clipboard: rdp.Clipboard
-    priv copied: Option<str>
+    priv clipboard: rdp.ClipboardChannel
     priv sound_channel: Option<rdp.ChannelId>
     priv sound_joiner: rdp.Joiner
     priv sound: rdp.Sound
@@ -110,18 +107,12 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     link.stop_waiting()?
     let (width, height) = (session.desktop.width.to_u64(), session.desktop.height.to_u64())
     let pipeline = Pipeline.start(session, client, mut link.tx)
-    let clip_channel: Option<rdp.ChannelId> = .None
     let sound_channel: Option<rdp.ChannelId> = .None
     for channel in session.channels {
-        if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) }
         if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
     }
-    let clipboard = rdp.Clipboard.new(.Server)
-    if clip_channel is .Some(channel) {
-        let out: Vec<Vec<u8>> = []
-        clipboard.start(mut out)
-        for msg in out { rdp.push_message(mut link.tx, session.sender, channel, msg) }
-    }
+    let clipboard = rdp.ClipboardChannel.new(session.channels, .Server)
+    clipboard.push_piece(session.sender, mut link.tx)
     link.flush()?
     Peer {
         link
@@ -149,10 +140,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         body: []
         pointers: []
         next_pointer: 0
-        clip_channel
-        clip_joiner: rdp.Joiner.new(rdp.MAX_CLIPBOARD_MESSAGE)
         clipboard
-        copied: .None
         sound_channel
         sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
         sound: rdp.Sound.new(.Server)
@@ -222,17 +210,17 @@ pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys }
     link.close()
 }
 
-/// New clipboard text from the client, if any arrived since the last call.
-pub fn Peer.take_clipboard(mut p: Peer) -> Option<str> { std.mem.take(mut p.copied) }
+/// What happened to the client's clipboard since the last call.
+pub fn Peer.take_clipboard(mut p: Peer) -> Option<rdp.ClipboardNews> { p.clipboard.take_news() }
 
-/// Records local clipboard text and announces it to the client when ready.
-pub fn Peer.set_clipboard(mut p: Peer, text: str) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    let .Some(channel) = p.clip_channel else { return }
-    let out: Vec<Vec<u8>> = []
-    p.clipboard.set_local(text, mut out)
-    for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
-    if out.len() > 0 { p.link.flush()? }
-}
+/// Tells the client what was copied on this side. Call `listen` until it is no longer `is_sending`.
+pub fn Peer.set_clipboard(mut p: Peer, move clip: rdp.Clip) { p.clipboard.set(clip) }
+
+/// Asks for the picture that the client offered.
+pub fn Peer.fetch_clipboard(mut p: Peer) { p.clipboard.fetch() }
+
+/// Whether `listen` has more to send once the network takes it.
+pub fn Peer.is_sending(p: Peer) -> bool { p.clipboard.is_sending() }
 
 /// Where a picture may cost no more than this, plain sound would take too large a part of the network.
 const TIGHT: u64 = 32 * 1024
@@ -582,6 +570,7 @@ pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net,
     }
     rx.consume(at)
     p.link.rx = rx
+    if !p.link.is_full() { p.clipboard.push_piece(p.session.sender, mut p.link.tx) }
     // The answers must not wait for the next reason to wake up.
     p.link.flush()?
 }
@@ -618,14 +607,7 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
         .Data { channel, payload } if p.pipeline.carries(channel) => {
             if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx)? { p.tracker.reset() }
         }
-        .Data { channel, payload } if p.clip_channel == .Some(channel) => {
-            let whole = try p.clip_joiner.take(payload)
-            if whole is .Ok(.Some(message)) {
-                let out: Vec<Vec<u8>> = []
-                if (try p.clipboard.receive(message, mut out)) is .Ok(.Some(text)) { p.copied = .Some(text) }
-                for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
-            }
-        }
+        .Data { channel, payload } if p.clipboard.carries(channel) => p.clipboard.receive(payload),
         .Data { channel, payload } if p.sound_channel == .Some(channel) => {
             let whole = try p.sound_joiner.take(payload)
             if whole is .Ok(.Some(message)) {

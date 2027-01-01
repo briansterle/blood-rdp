@@ -11,8 +11,6 @@ const MAX_LEAVING: u64 = 64
 
 /// How much leaves before the caller looks for input again.
 const TURN_BYTES: u64 = 256 * 1024
-/// How much the network gets at once. Input waits behind no more than this.
-const PIECE_BYTES: u64 = 16 * 1024
 
 /// What the server wants of the shared folders.
 @derive(Eq)
@@ -31,9 +29,7 @@ priv struct Sharing {
     asked: std.VecDeque<Vec<u8>>
     asked_bytes: u64
     forget: bool
-    /// Messages to send, the first one from `sent` on.
-    leaving: std.VecDeque<Vec<u8>>
-    sent: u64
+    leaving: rdp.Outbox
 }
 
 fn Sharing.new(channel: Option<rdp.ChannelId>, move names: Vec<str>, computer: str) -> Sharing {
@@ -44,8 +40,7 @@ fn Sharing.new(channel: Option<rdp.ChannelId>, move names: Vec<str>, computer: s
         asked: std.VecDeque.new()
         asked_bytes: 0
         forget: false
-        leaving: std.VecDeque.new()
-        sent: 0
+        leaving: rdp.Outbox.new()
     }
 }
 
@@ -56,8 +51,7 @@ fn Sharing.receive(mut s: Sharing, payload: [u8]) {
     s.forget = true
     s.asked.clear()
     s.asked_bytes = 0
-    s.leaving.clear()
-    s.sent = 0
+    s.leaving = rdp.Outbox.new()
 }
 
 priv fn Sharing.take(mut s: Sharing, payload: [u8]) fails { rdp.Error } {
@@ -69,10 +63,8 @@ priv fn Sharing.take(mut s: Sharing, payload: [u8]) fails { rdp.Error } {
             s.forget = true
             s.asked.clear()
             s.asked_bytes = 0
-            // Windows wants no answers to what it asked before, but one that is half sent must end.
-            let half: Option<Vec<u8>> = if s.sent > 0 { s.leaving.pop_front() } else { .None }
-            s.leaving.clear()
-            if move half is .Some(answer) { s.leaving.push_back(answer) }
+            // Windows wants no answers to what it asked before.
+            s.leaving.cut()
         }
         .Asked => {
             s.asked_bytes += message.len()
@@ -81,7 +73,7 @@ priv fn Sharing.take(mut s: Sharing, payload: [u8]) fails { rdp.Error } {
         }
     }
     if s.leaving.len() + replies.len() > MAX_LEAVING { fail .Malformed { part: .Channel } }
-    for reply in move replies { s.leaving.push_back(reply) }
+    for reply in move replies { s.leaving.push(reply) }
 }
 
 /// What to do next. There is nothing while the last answer is on its way, which bounds memory.
@@ -100,42 +92,39 @@ fn Sharing.has_errand(s: Sharing) -> bool { s.forget || s.leaving.is_empty() && 
 
 /// Appends the next piece of what has to leave.
 fn Sharing.push_piece(mut s: Sharing, from: rdp.Sender, mut tx: Vec<u8>) {
-    let .Some(channel) = s.channel else { return }
-    let start = tx.len()
-    while tx.len() - start < PIECE_BYTES && s.leaving.front() is .Some(message) {
-        s.sent = rdp.push_chunk(mut tx, from, channel, message.view_of(), s.sent)
-        if s.sent == message.len() {
-            s.sent = 0
-            let _ = s.leaving.pop_front()
-        }
+    if s.channel is .Some(channel) { s.leaving.push_piece(from, channel, mut tx) }
+}
+
+/// Offers folders by these `names` to the server.
+pub fn Client.share(mut c: Client, names: [str], computer: str) {
+    for channel in c.session.channels {
+        if channel.name == rdp.DRIVE_CHANNEL { c.sharing = Sharing.new(.Some(channel.id), names.to_vec(), computer) }
     }
 }
 
-/// Offers folders by these `names` to the server, and makes the connection return at once from now on
-/// when the network is slow: wait for room if `is_full`.
-pub fn Client.share(mut c: Client, move names: Vec<str>, computer: str) needs { std.sys.Net, std.os.Libc } fails { rdp.link.Error } {
-    for channel in c.session.channels {
-        if channel.name == rdp.DRIVE_CHANNEL { c.sharing = Sharing.new(.Some(channel.id), names.clone(), computer) }
-    }
-    c.link.stop_waiting()?
-}
+/// From now on, sending returns at once when the network is slow. Wait for room if `is_full`.
+pub fn Client.stop_waiting(mut c: Client) needs { std.sys.Net, std.os.Libc } fails { rdp.link.Error } { c.link.stop_waiting()? }
 
 /// Whether the network has yet to take data.
 pub fn Client.is_full(c: Client) -> bool { c.link.is_full() }
 
-/// Whether the shared folders need `next_errand` or `send_answers` now, without waiting for the network.
-pub fn Client.has_errand(c: Client) -> bool { c.sharing.has_errand() || !c.sharing.leaving.is_empty() && !c.link.is_full() }
+/// Whether the shared folders need `next_errand`, or something large needs `send_answers`, now and without
+/// waiting for the network.
+pub fn Client.has_errand(c: Client) -> bool { c.sharing.has_errand() || c.is_sending() && !c.link.is_full() }
+
+priv fn Client.is_sending(c: Client) -> bool { !c.sharing.leaving.is_empty() || c.clipboard.is_sending() }
 
 /// What the server wants of the shared folders next, if its last question is answered.
 pub fn Client.next_errand(mut c: Client) -> Option<Errand> { c.sharing.next() }
 
 /// Takes the answer to the last errand, as `rdp.DriveRequest.answer` makes it.
-pub fn Client.answer(mut c: Client, move message: Vec<u8>) { c.sharing.leaving.push_back(message) }
+pub fn Client.answer(mut c: Client, move message: Vec<u8>) { c.sharing.leaving.push(message) }
 
-/// Sends answers until the network or the time for them is used up.
+/// Sends answers, and what was copied, until the network or the time for them is used up.
 pub fn Client.send_answers(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
-    while sent < TURN_BYTES && !c.sharing.leaving.is_empty() && !c.link.is_full() {
+    while sent < TURN_BYTES && c.is_sending() && !c.link.is_full() {
+        c.clipboard.push_piece(c.session.sender, mut c.link.tx)
         c.sharing.push_piece(c.session.sender, mut c.link.tx)
         sent += c.link.tx.len()
         c.link.flush()?

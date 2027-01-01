@@ -5,4 +5,5 @@ Package {
     name: "rdp"
     caps: []
     test_caps: []
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
 }
