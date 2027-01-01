@@ -28,6 +28,9 @@ fn Screen.resize(mut s: Screen, desktop: rdp.Desktop) {
     s.damage = NOTHING
 }
 
+/// Records that `area` changed directly in `s.image`.
+fn Screen.note_damage(mut s: Screen, area: rdp.codec.Rect) { s.damage = s.damage.union(area) }
+
 /// Shows `area` of `source`, whose top left corner lies at `x`, `y`.
 fn Screen.place(mut s: Screen, source: rdp.codec.Image, area: rdp.codec.Rect, x: u64, y: u64) {
     if (x, y) == (0, 0) {

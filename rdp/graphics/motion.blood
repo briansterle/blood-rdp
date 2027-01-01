@@ -65,6 +65,28 @@ pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64, scarce: b
 /// Whether the client has the tile at the corner of `area` from the video codec.
 pub fn Motion.is_rough(m: Motion, area: rdp.codec.Rect) -> bool { m.cells[m.index(area)].rough }
 
+/// Notes that `area` was completely overwritten by a copy from sharp tiles.
+pub fn Motion.copied(mut m: Motion, area: rdp.codec.Rect, width: u64, height: u64) {
+    if m.rough == 0 || area.is_empty() { return }
+    let right = area.x + area.width
+    let bottom = area.y + area.height
+    let tx0 = (area.x + rdp.codec.TILE - 1) / rdp.codec.TILE
+    let ty0 = (area.y + rdp.codec.TILE - 1) / rdp.codec.TILE
+    let tx1 = if right == width { (width + rdp.codec.TILE - 1) / rdp.codec.TILE } else { right / rdp.codec.TILE }
+    let ty1 = if bottom == height { (height + rdp.codec.TILE - 1) / rdp.codec.TILE } else { bottom / rdp.codec.TILE }
+    if tx0 >= tx1 || ty0 >= ty1 { return }
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            let i = ty * m.columns + tx
+            if m.cells[i].rough {
+                m.rough -= 1
+                if m.cells[i].due { m.due -= 1 }
+                m.cells[i] = Cell { rough: false, due: false, ..m.cells[i] }
+            }
+        }
+    }
+}
+
 /// Notes that `tile` was sent without loss in `size` bytes.
 pub fn Motion.sharp(mut m: Motion, tile: rdp.codec.Rect, size: u64, now: u64) {
     let i = m.index(tile)

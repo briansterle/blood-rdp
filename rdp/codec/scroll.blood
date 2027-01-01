@@ -33,15 +33,13 @@ struct Matcher {
     priv drag_table: Vec<u32>
     priv vote_keys: Vec<u64>
     priv vote_counts: Vec<u32>
-    /// Active spans merged vertically when building 2D rectangles.
-    priv spans: Vec<DragSpan>
+    /// Scratch buffers for 2D band matching.
+    priv band_fit: Vec<bool>
+    priv band_gain: Vec<u64>
 }
 
-@derive(Copy)
-priv struct DragSpan { x0: u64, x1: u64, y0: u64, y1: u64, gain: u64, open: bool }
-
 fn Matcher.new() -> Matcher {
-    Matcher { keys: [], table: [], votes: [], drag_keys: [], drag_pos: [], drag_table: [], vote_keys: [], vote_counts: [], spans: [] }
+    Matcher { keys: [], table: [], votes: [], drag_keys: [], drag_pos: [], drag_table: [], vote_keys: [], vote_counts: [], band_fit: [], band_gain: [] }
 }
 
 /// What tells a row from others, or 0 if it has one color only and could be anywhere.
@@ -141,9 +139,9 @@ const DRAG_STRIP: u64 = 8
 const DRAG_MIN_SIDE: u64 = 64
 const DRAG_MIN_VOTES: u32 = 4
 const DRAG_CHUNK: u64 = 16
+const DRAG_BAND: u64 = 8
 const DRAG_MIN_WIDTH: u64 = 32
-const DRAG_MIN_HEIGHT: u64 = 16
-const DRAG_MIN_GAIN: u64 = 256
+const DRAG_MIN_BAND_GAIN: u64 = 128
 const DRAG_MAX_ENTRIES: u64 = 16_384
 const DRAG_VOTE_SLOTS: u64 = 128
 
@@ -238,21 +236,18 @@ priv fn Matcher.drag_delta(mut m: Matcher, old: Image, new: Image, area: Rect, i
             if (dx == 0 && dy == 0) || cur != old.row(ox, oy, DRAG_STRIP) { continue }
             let vk = pack_delta(dx, dy)
             let slot = ((vk ^ (vk >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) & (DRAG_VOTE_SLOTS - 1)
-            let placed = false
-            for _ in 0..8u64 {
+            let placed = for _ in 0..8u64 {
                 if m.vote_counts[slot] == 0 {
                     m.vote_keys[slot] = vk
                     m.vote_counts[slot] = 1
-                    placed = true
-                    break
+                    break true
                 }
                 if m.vote_keys[slot] == vk {
                     m.vote_counts[slot] += 1
-                    placed = true
-                    break
+                    break true
                 }
                 slot = (slot + 1) & (DRAG_VOTE_SLOTS - 1)
-            }
+            } else { false }
             if placed && m.vote_counts[slot] > best_votes {
                 best_votes = m.vote_counts[slot]
                 best_dx = dx
@@ -277,110 +272,148 @@ priv fn span_sound(sx: u64, sy: u64, w: u64, is_sound: Rect -> bool) -> bool {
     true
 }
 
-priv fn flush_span(mut moves: Vec<Move>, s: DragSpan, dx: i64, dy: i64) {
-    let h = s.y1 - s.y0
-    if h >= DRAG_MIN_HEIGHT && s.gain >= DRAG_MIN_GAIN {
-        let to = Rect { x: s.x0, y: s.y0, width: s.x1 - s.x0, height: h }
-        let sx = (s.x0.to_i64() + dx).to_u64()
-        let sy = (s.y0.to_i64() + dy).to_u64()
-        moves.push(Move { to, x: sx, y: sy })
+priv fn emit_band_run(mut moves: Vec<Move>, x0: u64, x1: u64, y0: u64, y1: u64, gain: u64, dx: i64, dy: i64, merge: bool, rev_y: bool) {
+    if x1 - x0 < DRAG_MIN_WIDTH || gain < DRAG_MIN_BAND_GAIN { return }
+    let to = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+    if merge && moves.len() > 0 {
+        let last = moves.len() - 1
+        let prev = moves[last].to
+        let touches = if rev_y { to.y + to.height == prev.y } else { prev.y + prev.height == to.y }
+        if prev.x == to.x && prev.width == to.width && touches {
+            if rev_y {
+                moves[last].to.y = to.y
+                moves[last].y = (to.y.to_i64() + dy).to_u64()
+            }
+            moves[last].to.height += to.height
+            return
+        }
     }
+    let sx = (x0.to_i64() + dx).to_u64()
+    let sy = (y0.to_i64() + dy).to_u64()
+    moves.push(Move { to, x: sx, y: sy })
 }
 
 priv fn Matcher.drag_moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool, mut moves: Vec<Move>) {
     if area.width < DRAG_MIN_SIDE || area.height < DRAG_MIN_SIDE { return }
     let .Some((dx, dy)) = m.drag_delta(old, new, area, is_sound) else { return }
-    m.spans.clear()
+    let cols = (area.width + DRAG_CHUNK - 1) / DRAG_CHUNK
+    if m.band_fit.len() < cols {
+        let extra = cols - m.band_fit.len()
+        m.band_fit.reserve(extra)
+        m.band_gain.reserve(extra)
+        for _ in 0..extra {
+            m.band_fit.push(true)
+            m.band_gain.push(0)
+        }
+    }
     let rev_y = dy < 0
-    let rev_x = dy == 0 && dx < 0
+    let rev_x = dx < 0
     let end_x = area.x + area.width
     let end_y = area.y + area.height
-    for step_y in 0..area.height {
-        let y = if rev_y { end_y - 1 - step_y } else { area.y + step_y }
-        let sy_i = y.to_i64() + dy
-        for i in 0..m.spans.len() { m.spans[i].open = false }
-        if sy_i >= 0 && sy_i < old.height.to_i64() {
+    let prev_single = false
+    let step: u64 = 0
+    while step < area.height {
+        let band_h = std.num.min(DRAG_BAND, area.height - step)
+        if band_h < 4 { break }
+        let y0 = if rev_y { end_y - step - band_h } else { area.y + step }
+        let y1 = y0 + band_h
+        for c in 0..cols {
+            m.band_fit[c] = true
+            m.band_gain[c] = 0
+        }
+        for y in y0..y1 {
+            let sy_i = y.to_i64() + dy
+            if sy_i < 0 || sy_i >= old.height.to_i64() {
+                for c in 0..cols { m.band_fit[c] = false }
+                break
+            }
             let sy = sy_i.to_u64()
-            let x = area.x
-            let run_start: u64 = 0
-            let run_gain: u64 = 0
-            let in_run = false
-            while x <= end_x {
-                let fits = false
-                let gain_here: u64 = 0
-                let w = if x < end_x { std.num.min(DRAG_CHUNK, end_x - x) } else { 0 }
-                if w > 0 {
-                    let sx_i = x.to_i64() + dx
-                    if sx_i >= 0 && sx_i + w.to_i64() <= old.width.to_i64() {
-                        let sx = sx_i.to_u64()
-                        if span_sound(sx, sy, w, is_sound) {
-                            let cur = new.row(x, y, w)
-                            if cur == old.row(sx, sy, w) {
-                                fits = true
-                                if cur != old.row(x, y, w) { gain_here = w }
-                            }
-                        }
-                    }
+            let any_fit = false
+            for c in 0..cols {
+                if !m.band_fit[c] { continue }
+                let x = area.x + c * DRAG_CHUNK
+                let w = std.num.min(DRAG_CHUNK, end_x - x)
+                let sx_i = x.to_i64() + dx
+                if sx_i < 0 || sx_i + w.to_i64() > old.width.to_i64() {
+                    m.band_fit[c] = false
+                    continue
                 }
-                if fits {
-                    if !in_run {
-                        run_start = x
-                        run_gain = 0
-                        in_run = true
-                    }
-                    run_gain += gain_here
-                } else if in_run {
-                    let run_end = x
-                    if run_end - run_start >= DRAG_MIN_WIDTH && run_gain > 0 {
-                        let merged = false
-                        for i in 0..m.spans.len() {
-                            if m.spans[i].x0 == run_start && m.spans[i].x1 == run_end {
-                                if rev_y { m.spans[i].y0 = y } else { m.spans[i].y1 = y + 1 }
-                                m.spans[i].gain += run_gain
-                                m.spans[i].open = true
-                                merged = true
-                                break
-                            }
-                        }
-                        if !merged {
-                            m.spans.push(DragSpan { x0: run_start, x1: run_end, y0: y, y1: y + 1, gain: run_gain, open: true })
-                        }
-                    }
-                    in_run = false
+                let sx = sx_i.to_u64()
+                if !span_sound(sx, sy, w, is_sound) {
+                    m.band_fit[c] = false
+                    continue
                 }
-                x += DRAG_CHUNK
+                let cur = new.row(x, y, w)
+                if cur != old.row(sx, sy, w) {
+                    m.band_fit[c] = false
+                    continue
+                }
+                if cur != old.row(x, y, w) { m.band_gain[c] += w }
+                any_fit = true
             }
+            if !any_fit { break }
         }
-        // Flush closed spans; keep order safe for horizontal-only shifts.
-        let kept: u64 = 0
-        for i in 0..m.spans.len() {
-            let s = m.spans[i]
-            if s.open {
-                m.spans[kept] = s
-                kept += 1
-            } else if !rev_x {
-                flush_span(mut moves, s, dx, dy)
+        // Count qualifying runs first so a single-run band can merge safely with the previous one.
+        let run_count: u64 = 0
+        let c: u64 = 0
+        while c < cols {
+            if !m.band_fit[c] {
+                c += 1
+                continue
             }
-        }
-        if rev_x {
-            let i = m.spans.len()
-            while i > kept {
-                i -= 1
-                if !m.spans[i].open { flush_span(mut moves, m.spans[i], dx, dy) }
+            let start = c
+            let gain: u64 = 0
+            while c < cols && m.band_fit[c] {
+                gain += m.band_gain[c]
+                c += 1
             }
+            let x0 = area.x + start * DRAG_CHUNK
+            let x1 = std.num.min(area.x + c * DRAG_CHUNK, end_x)
+            if x1 - x0 >= DRAG_MIN_WIDTH && gain >= DRAG_MIN_BAND_GAIN { run_count += 1 }
         }
-        m.spans.truncate(kept)
+        let can_merge = prev_single && run_count == 1
+        if run_count > 0 {
+            if rev_x {
+                let c = cols
+                while c > 0 {
+                    if !m.band_fit[c - 1] {
+                        c -= 1
+                        continue
+                    }
+                    let stop = c
+                    let gain: u64 = 0
+                    while c > 0 && m.band_fit[c - 1] {
+                        gain += m.band_gain[c - 1]
+                        c -= 1
+                    }
+                    let x0 = area.x + c * DRAG_CHUNK
+                    let x1 = std.num.min(area.x + stop * DRAG_CHUNK, end_x)
+                    emit_band_run(mut moves, x0, x1, y0, y1, gain, dx, dy, can_merge, rev_y)
+                }
+            } else {
+                let c: u64 = 0
+                while c < cols {
+                    if !m.band_fit[c] {
+                        c += 1
+                        continue
+                    }
+                    let start = c
+                    let gain: u64 = 0
+                    while c < cols && m.band_fit[c] {
+                        gain += m.band_gain[c]
+                        c += 1
+                    }
+                    let x0 = area.x + start * DRAG_CHUNK
+                    let x1 = std.num.min(area.x + c * DRAG_CHUNK, end_x)
+                    emit_band_run(mut moves, x0, x1, y0, y1, gain, dx, dy, can_merge, rev_y)
+                }
+            }
+            prev_single = run_count == 1
+        } else {
+            prev_single = false
+        }
+        step += band_h
     }
-    if rev_x {
-        let i = m.spans.len()
-        while i > 0 {
-            i -= 1
-            flush_span(mut moves, m.spans[i], dx, dy)
-        }
-    } else {
-        for s in m.spans { flush_span(mut moves, s, dx, dy) }
-    }
-    m.spans.clear()
 }
 
 priv fn column_of(area: Rect, i: u64) -> Rect { Rect { x: area.x + i * TILE, width: std.num.min(TILE, area.width - i * TILE), ..area } }

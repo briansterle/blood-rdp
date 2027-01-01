@@ -173,11 +173,25 @@ priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx
     let commands = std.mem.take(mut p.commands)
     commands.clear()
     p.bulk.unwrap(wrapped, mut commands)?
+    p.canvas.attach(mut screen)
     let at: u64 = 0
     while at < commands.len() {
-        let command = rdp.graphics.Command.decode(commands, mut at)?
-        p.canvas.obey(command, mut screen)?
+        let command = rdp.graphics.Command.decode(commands, mut at) catch {
+            e => {
+                p.canvas.detach(mut screen)
+                p.commands = commands
+                fail e
+            }
+        }
+        p.canvas.obey(command, mut screen) catch {
+            e => {
+                p.canvas.detach(mut screen)
+                p.commands = commands
+                fail e
+            }
+        }
         if command is .End { frame } { p.report(.Shown { frame, silent: false }, mut tx) }
     }
+    p.canvas.detach(mut screen)
     p.commands = commands
 }

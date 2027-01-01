@@ -178,3 +178,19 @@ test "the unwrapper never traps on hostile bytes" (seed: u64, mut tape: std.Tape
         let _ = try bulk.unwrap(bytes, mut out)
     }
 }
+
+test "a full copy clears roughness on covered tiles only" {
+    let motion = Motion.new(160, 128)
+    let full = rdp.codec.Rect { x: 64, y: 0, width: 64, height: 64 }
+    let edge = rdp.codec.Rect { x: 128, y: 0, width: 32, height: 64 }
+    let partial = rdp.codec.Rect { x: 0, y: 0, width: 64, height: 64 }
+    for tile in [partial, full, edge] {
+        motion.sharp(tile, 30_000, 0)
+        assert motion.is_moving(tile, 0, false)
+        assert motion.is_rough(tile)
+    }
+    motion.copied(rdp.codec.Rect { x: 32, y: 0, width: 128, height: 64 }, 160, 128)
+    assert motion.is_rough(partial)
+    assert !motion.is_rough(full)
+    assert !motion.is_rough(edge)
+}

@@ -34,6 +34,7 @@ pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns 
 }
 
 /// A deadline shared across all steps of a handshake.
+@derive(Copy)
 pub struct Deadline {
     priv timer: std.time.Timer
     priv limit_ms: u64

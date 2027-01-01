@@ -133,3 +133,25 @@ test "diagonal copies never borrow from rough source tiles" {
         assert !hits_rough
     }
 }
+
+test "a dragged window with varying line widths is copied in every direction" {
+    let win = page(260, 200, 13)
+    // Add solid gaps and varying line endings like a real text window.
+    for row in 0u64..10 {
+        let y = 12 + row * 18
+        let _ = win.fill(Rect { x: 0, y, width: 260, height: 4 }, OPAQUE | 0x20_2020)
+        let _ = win.fill(Rect { x: 180 + (row * 17) % 64, y: y + 4, width: 20, height: 10 }, OPAQUE | 0x20_2020)
+    }
+    for (shift_x, shift_y) in [(11i64, 7i64), (11i64, -7i64), (-11i64, 7i64), (-11i64, -7i64), (13i64, 0i64), (-13i64, 0i64)] {
+        let old = Image.new(640, 480)
+        let _ = old.fill(whole(old), OPAQUE | 0x10_1010)
+        let _ = old.blit(Rect { x: 150, y: 120, width: 260, height: 200 }, win)
+        let new = Image.new(640, 480)
+        let _ = new.fill(whole(new), OPAQUE | 0x10_1010)
+        let _ = new.blit(Rect { x: (150i64 + shift_x).to_u64(), y: (120i64 + shift_y).to_u64(), width: 260, height: 200 }, win)
+        let t = showing(old)
+        let sent = follow(mut old, mut t, new) { _ => false }
+        assert old.pixels == new.pixels
+        assert sent < 260 * 200 / 2
+    }
+}

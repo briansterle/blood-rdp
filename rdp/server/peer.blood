@@ -336,7 +336,10 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
             p.pipeline.show(now, mut p.link.tx)
         }
         if p.taken >= MIN_SEARCHED {
-            for moved in find_moves(mut p.tracker, p.motion, image, p.span) { p.pipeline.copy_over(moved) }
+            for moved in find_moves(mut p.tracker, p.motion, image, p.span) {
+                p.pipeline.copy_over(moved)
+                p.motion.copied(moved.to, image.width, image.height)
+            }
         }
     }
     if p.pipeline.h264 && p.pipeline.pace.budget() is .Some(budget) {
