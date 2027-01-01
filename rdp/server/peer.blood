@@ -1,0 +1,173 @@
+/// One connected client.
+namespace rdp.server
+
+pub linear struct Peer {
+    priv link: rdp.link.Link
+    priv tracker: rdp.codec.Tracker
+    priv tiles: Vec<rdp.codec.Rect>
+    priv planar: rdp.codec.Planar
+    priv coded: Vec<u8>
+    priv body: Vec<u8>
+    pub session: rdp.Session
+    pub info: rdp.ClientInfo
+    /// Whether the client wants pictures. False while its window is hidden.
+    pub visible: bool
+}
+
+/// Takes a fresh TCP connection through security and the handshake.
+pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions) -> Peer needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    let (handshake, tls) = greet(fd, identity, options) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let link = rdp.link.Link.secure(move fd, move tls)?
+    errdefer link.close()
+    let (session, info) = activate(mut link, move handshake)?
+    Peer {
+        link
+        tracker: rdp.codec.Tracker.new()
+        tiles: []
+        planar: rdp.codec.Planar.new()
+        coded: []
+        body: []
+        session
+        info
+        visible: true
+    }
+}
+
+/// Settles on a security protocol in plaintext.
+priv fn greet(fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions) -> (rdp.ServerHandshake, rdp.tls.Tls) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    let rx = std.bytes.Bytes.new()
+    let len = rdp.link.read_plain_pdu(fd, mut rx)?
+    // A client speaks TLS only after the confirm, so nothing may follow the request yet.
+    if len != rx.len() { fail rdp.Error.Malformed { part: .Negotiation } }
+    let tx: Vec<u8> = []
+    let progress = rdp.ServerHandshake.new(options).step(rx.view_of(), mut tx)?
+    std.sys.Net.send(fd, tx) catch { e => fail rdp.link.Error.Network(e) }
+    match move progress {
+        .Secure { handshake, .. } => {
+            let tls = rdp.tls.Tls.server(identity.cert, identity.key) catch { e => fail rdp.link.Error.Tls(e) }
+            (handshake, tls)
+        }
+        .Rejected(refusal) => fail rdp.Error.Refused(refusal),
+        .Continue | .Active { .. } => fail rdp.Error.Malformed { part: .Negotiation },
+    }
+}
+
+priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ServerHandshake) -> (rdp.Session, rdp.ClientInfo) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    let state = handshake.secured()
+    while true {
+        match rdp.Frame.peek(link.rx)? {
+            .Incomplete => {
+                link.flush()?
+                link.fill()?
+            }
+            .Fast { len, .. } => link.rx.consume(len), // input before there is a desktop
+            .Slow { len } => {
+                let pdu = link.rx.view_range(0, len).to_vec()
+                link.rx.consume(len)
+                match state.step(pdu, mut link.tx)? {
+                    .Continue(next) => state = next,
+                    .Active { session, info, .. } => {
+                        link.flush()?
+                        return (session, info)
+                    }
+                    .Secure { .. } | .Rejected => fail rdp.Error.Malformed { part: .Negotiation },
+                }
+            }
+        }
+    }
+    fail rdp.link.Error.Closed
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys } {
+    let Peer { link, .. } = move p
+    rdp.Mcs.Disconnect.encode(mut link.tx)
+    link.flush() ?? ()
+    link.close()
+}
+
+/// Sends what changed in `image` since the last call, and returns how many bytes that took.
+pub fn Peer.show(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if !p.visible { return 0 }
+    p.tracker.update(image, mut p.tiles)
+    if p.tiles.len() == 0 { return 0 }
+    p.body.clear()
+    rdp.begin_bitmaps(mut p.body)
+    for tile in p.tiles {
+        p.coded.clear()
+        p.planar.encode(image, tile, .BottomUp, mut p.coded)
+        if p.body.len() + p.coded.len() + 32 > rdp.MAX_FAST_PAYLOAD && p.body.len() > rdp.BITMAPS_HEAD {
+            rdp.push_update(mut p.link.tx, .Bitmap, p.body)
+            p.body.clear()
+            rdp.begin_bitmaps(mut p.body)
+        }
+        rdp.push_bitmap(mut p.body, rdp.BitmapPart {
+            bounds: rdp.Bounds {
+                left: tile.x.to_u16()
+                top: tile.y.to_u16()
+                right: (tile.x + tile.width - 1).to_u16()
+                bottom: (tile.y + tile.height - 1).to_u16()
+            }
+            width: tile.width.to_u16()
+            height: tile.height.to_u16()
+            bits_per_pixel: 32
+            compressed: true
+            data: p.coded
+        })
+    }
+    rdp.push_update(mut p.link.tx, .Bitmap, p.body)
+    let sent = p.link.tx.len()
+    p.link.flush()?
+    sent
+}
+
+/// Waits up to `limit` for the client, and appends the input it sent to `events`.
+pub fn Peer.listen(mut p: Peer, limit: std.time.Duration, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    if !p.link.take_buffered()? {
+        if !p.link.wait(limit)? { return }
+        p.link.fill()?
+    }
+    let rx = std.mem.take(mut p.link.rx)
+    let at: u64 = 0
+    while true {
+        let rest = rx.view_of()[at..]
+        match rdp.Frame.peek(rest)? {
+            .Incomplete => break,
+            .Fast { len, head } => {
+                rdp.decode_input(rest[0..len], head, mut events)?
+                at += len
+            }
+            .Slow { len } => {
+                p.slow(rest[0..len], mut events)?
+                at += len
+            }
+        }
+    }
+    rx.consume(at)
+    p.link.rx = rx
+    p.link.flush()?
+}
+
+priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) fails { rdp.link.Error, rdp.Error } {
+    match rdp.Mcs.decode(rdp.data_payload(pdu)?)? {
+        .Disconnect => fail rdp.link.Error.Closed,
+        .Data { channel, payload } if channel == p.session.sender.channel => {
+            let .Some(share) = rdp.Share.decode(payload)? else { return }
+            match share {
+                .Input(body) => rdp.decode_slow_input(body, mut events)?,
+                .Refresh => p.tracker.reset(),
+                .SuppressOutput { visible } => {
+                    p.visible = visible
+                    if visible { p.tracker.reset() }
+                }
+                .Other { kind: 0x24 } => rdp.Share.ShutdownDenied.encode(p.session.sender, mut p.link.tx),
+                _ => {} // session control that needs no answer
+            }
+        }
+        _ => {} // virtual channels not yet handled
+    }
+}

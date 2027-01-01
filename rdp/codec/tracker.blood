@@ -1,0 +1,47 @@
+/// Finds what changed between frames, so a still screen costs nothing to send.
+namespace rdp.codec
+
+/// Tiles are this many pixels on a side, except at the right and bottom edges.
+pub const TILE: u64 = 64
+
+/// Remembers the last frame a peer was sent.
+pub struct Tracker { priv shown: Image, priv valid: bool }
+
+pub fn Tracker.new() -> Tracker { Tracker { shown: Image.new(0, 0), valid: false } }
+
+/// Forgets what the peer has, so the next frame is sent whole.
+pub fn Tracker.reset(mut t: Tracker) { t.valid = false }
+
+/// Replaces `tiles` with the tiles of `image` that differ from the last frame, and remembers them.
+pub fn Tracker.update(mut t: Tracker, image: Image, mut tiles: Vec<Rect>) {
+    tiles.clear()
+    let fresh = !t.valid || t.shown.width != image.width || t.shown.height != image.height
+    if fresh { t.shown.reset(image.width, image.height) }
+    t.valid = true
+    for row in 0..(image.height + TILE - 1) / TILE {
+        for column in 0..(image.width + TILE - 1) / TILE {
+            let tile = image.clip(Rect { x: column * TILE, y: row * TILE, width: TILE, height: TILE })
+            if fresh || differs(t.shown, image, tile) {
+                copy_tile(mut t.shown, image, tile)
+                tiles.push(tile)
+            }
+        }
+    }
+}
+
+/// Both images have the same size.
+priv fn differs(a: Image, b: Image, tile: Rect) -> bool {
+    for y in tile.y..tile.y + tile.height {
+        let at = y * a.width + tile.x
+        if a.pixels.view_of()[at..at + tile.width] != b.pixels.view_of()[at..at + tile.width] { return true }
+    }
+    false
+}
+
+priv fn copy_tile(mut to: Image, from: Image, tile: Rect) {
+    for y in tile.y..tile.y + tile.height {
+        let at = y * to.width + tile.x
+        let line = to.pixels.slice_mut(at, at + tile.width)
+        line.copy_from(from.pixels.view_of()[at..at + tile.width])
+    }
+}

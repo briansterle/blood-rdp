@@ -1,0 +1,48 @@
+/// A desktop-like picture that reacts to input, until there is a real screen to capture.
+namespace blood_rdp_server
+
+priv struct Demo { image: rdp.codec.Image, x: u64, y: u64, pressed: bool, frame: u64 }
+
+pub fn Demo.new(desktop: rdp.Desktop) -> Demo {
+    let image = rdp.codec.Image.new(desktop.width.to_u64(), desktop.height.to_u64())
+    for y in 0..image.height {
+        for x in 0..image.width { image.pixels[y * image.width + x] = background(image, x, y) }
+    }
+    Demo { image, x: 100, y: 100, pressed: false, frame: 0 }
+}
+
+priv fn background(image: rdp.codec.Image, x: u64, y: u64) -> u32 {
+    let red = (40 + 120 * y / image.height).to_u32()
+    let blue = (60 + 100 * x / image.width).to_u32()
+    rdp.codec.OPAQUE | (red << 16) | (20 << 8) | blue
+}
+
+priv fn Demo.fill(mut d: Demo, area: rdp.codec.Rect, color: Option<u32>) {
+    let r = d.image.clip(area)
+    for y in r.y..r.y + r.height {
+        for x in r.x..r.x + r.width { d.image.pixels[y * d.image.width + x] = color ?? background(d.image, x, y) }
+    }
+}
+
+const BOX: u64 = 48
+
+/// Moves the box to the pointer and the bar along the bottom by one frame.
+pub fn Demo.step(mut d: Demo, events: [rdp.Input]) {
+    d.fill(rdp.codec.Rect { x: d.x, y: d.y, width: BOX, height: BOX }, .None)
+    for event in events {
+        match event {
+            .Move { x, y } | .Press { x, y, .. } => {
+                d.x = x.to_u64()
+                d.y = y.to_u64()
+                if event is .Press { key, .. } { d.pressed = key == .Down }
+            }
+            .Scancode { .. } | .Unicode { .. } | .Wheel { .. } | .Locks { .. } => {}
+        }
+    }
+    let color: u32 = if d.pressed { 0xFFFF_D040 } else { 0xFFFF_FFFF }
+    d.fill(rdp.codec.Rect { x: d.x, y: d.y, width: BOX, height: BOX }, .Some(color))
+    let track = d.image.height - 16
+    d.fill(rdp.codec.Rect { x: 0, y: track, width: d.image.width, height: 8 }, .Some(0xFF20_2020))
+    d.fill(rdp.codec.Rect { x: d.frame * 8 % d.image.width, y: track, width: 64, height: 8 }, .Some(0xFFE0_3040))
+    d.frame += 1
+}

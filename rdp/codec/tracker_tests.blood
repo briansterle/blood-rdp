@@ -1,0 +1,17 @@
+namespace rdp.codec
+
+test "a tracker reports only the tiles that changed" {
+    let image = Image.new(200, 100)
+    let tracker = Tracker.new()
+    let tiles: Vec<Rect> = []
+    tracker.update(image, mut tiles)
+    assert tiles.len() == 8
+    tracker.update(image, mut tiles)
+    assert tiles.len() == 0
+    image.pixels[99 * 200 + 199] = 0xFFFF_FFFF
+    tracker.update(image, mut tiles)
+    assert tiles == [Rect { x: 192, y: 64, width: 8, height: 36 }]
+    tracker.reset()
+    tracker.update(image, mut tiles)
+    assert tiles.len() == 8
+}

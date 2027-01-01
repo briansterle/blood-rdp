@@ -49,11 +49,11 @@ pub fn Screen.draw(mut s: Screen, part: rdp.BitmapPart) fails { rdp.codec.Error 
 }
 
 /// Draws the body of a bitmap update.
-pub fn Screen.draw_all(mut s: Screen, body: [u8]) fails { Error } {
-    let count = rdp.bitmap_count(body) catch { e => fail Error.Protocol(e) }
+pub fn Screen.draw_all(mut s: Screen, body: [u8]) fails { rdp.Error, rdp.codec.Error } {
+    let count = rdp.bitmap_count(body)?
     let at = rdp.BITMAPS_HEAD
     for _ in 0..count {
-        let part = rdp.BitmapPart.decode(body, mut at) catch { e => fail Error.Protocol(e) }
-        s.draw(part) catch { e => fail Error.Picture(e) }
+        let part = rdp.BitmapPart.decode(body, mut at)?
+        s.draw(part)?
     }
 }

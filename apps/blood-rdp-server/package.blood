@@ -1,0 +1,12 @@
+/// `blood-rdp-server`: a remote desktop server for any RDP client.
+Package {
+    name: "blood-rdp-server"
+    entry: "blood_rdp_server.main"
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+        Dep { name: "rdp.link", caps: [.Net, .Random] },
+        Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
+        Dep { name: "rdp.server", caps: [.Net, .Random] },
+    ]
+}

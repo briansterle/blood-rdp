@@ -1,0 +1,77 @@
+namespace blood_rdp_server
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(last_wins: true, default: "127.0.0.1", value_name: "ADDRESS", help: "address to listen on") bind: str
+    @cli.Command(last_wins: true, default: "3389", value_name: "PORT", help: "port to listen on") port: u16
+    @cli.Command(help: "stop after the first client leaves") once: bool
+}
+
+priv struct Stop { message: str }
+
+/// Serves one client until it leaves. Returns frames sent and bytes used.
+priv fn serve(move fd: std.os.Fd, identity: rdp.tls.Identity) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    let peer = rdp.server.Peer.accept(move fd, identity, rdp.ServerOptions { require_nla: false })?
+    defer peer.close()
+    let size = peer.session.desktop
+    std.sys.Stdio.eprintln("client ${peer.info.user} at ${size.width}x${size.height}")
+    let demo = Demo.new(size)
+    let events: Vec<rdp.Input> = []
+    let frames: u64 = 0
+    let bytes: u64 = 0
+    while true {
+        events.clear()
+        peer.listen(std.time.millis(16), mut events) catch {
+            rdp.link.Error.Closed => return (frames, bytes),
+            e => fail e,
+        }
+        demo.step(events)
+        bytes += peer.show(demo.image)?
+        frames += 1
+    }
+    (frames, bytes)
+}
+
+/// Says why a client was dropped. The server itself goes on.
+priv fn gave_up(reason: str) -> (u64, u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("client failed: $reason")
+    (0, 0)
+}
+
+priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, rdp.tls.Sys } fails { Stop } {
+    let identity = rdp.tls.Identity.selfsigned("blood-rdp") catch { e => fail Stop { message: "cannot make a certificate: $e" } }
+    let ip = std.sys.IpAddr.parse(args.bind) catch { _ => fail Stop { message: "--bind must be an IP address" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, args.port), std.sys.ListenOptions {}) catch { e => fail Stop { message: "cannot listen: $e" } }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("listening on ${args.bind}:${args.port}")
+    while true {
+        let fd = std.sys.Net.accept(listener) catch { e => fail Stop { message: "cannot accept: $e" } }
+        let (frames, bytes): (u64, u64) = try { serve(move fd, identity)? } catch {
+            rdp.link.Error.Closed => (0, 0),
+            rdp.link.Error.Network(e) => gave_up("network: $e"),
+            rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
+            rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
+            rdp.Error.Refused(refusal) => gave_up("turned down: $refusal"),
+            rdp.Error.Truncated { at } => gave_up("PDU cut short at byte $at"),
+            rdp.Error.Malformed { part } => gave_up("broken $part"),
+            rdp.Error.Unsupported { part } => gave_up("unsupported $part"),
+        }
+        std.sys.Stdio.eprintln("client left after $frames frames, $bytes bytes")
+        if args.once { return }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { rdp.tls.Sys } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp-server", "")? } catch { u => return cli.report(u) }
+        try {
+            run(args)?
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("blood-rdp-server: $message")
+                1
+            }
+        }
+    }
+}

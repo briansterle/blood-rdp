@@ -1,0 +1,11 @@
+/// `rdp.server`: serves a picture that changes to any RDP client, and reports its input.
+Package {
+    name: "rdp.server"
+    caps: [.Net, .Random]
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+        Dep { name: "rdp.link", caps: [.Net, .Random] },
+        Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
+    ]
+}

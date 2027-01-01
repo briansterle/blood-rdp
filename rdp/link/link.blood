@@ -1,5 +1,5 @@
 /// A TLS connection that carries whole RDP PDUs.
-namespace rdp.client
+namespace rdp.link
 
 /// Most plaintext taken from TLS in one read.
 const READ_SIZE: u64 = 256 * 1024
@@ -27,11 +27,11 @@ pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns 
 }
 
 /// Reads plaintext until `rx` starts with a whole TPKT, and returns its length.
-pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Error } {
+pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Error, rdp.Error } {
     while true {
-        match rdp.Frame.peek(rx.view_of()) catch { e => fail Error.Protocol(e) } {
+        match rdp.Frame.peek(rx.view_of())? {
             .Slow { len } => return len,
-            .Fast { .. } => fail Error.Protocol(.Malformed { part: .Framing }),
+            .Fast { .. } => fail rdp.Error.Malformed { part: .Framing },
             .Incomplete => {}
         }
         let count = std.sys.Net.recv(fd, mut rx) catch { e => fail Error.Network(e) }
@@ -103,3 +103,13 @@ pub fn Link.take_buffered(mut link: Link) -> bool needs { rdp.tls.Sys } fails { 
 
 /// The socket, to wait on before `fill`.
 pub fn Link.fd(link: Link) -> std.os.BorrowedFd { link.fd.borrow() }
+
+/// Waits up to `limit` for the socket to have something to read.
+pub fn Link.wait(link: Link, limit: std.time.Duration) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail Error.Network(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, link.fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { e => fail Error.Network(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(limit.ns.to_u64())) catch { e => fail Error.Network(e) }
+    count > 0
+}

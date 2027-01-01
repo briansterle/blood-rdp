@@ -32,7 +32,7 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
     image.png_encode(image.Image { w: source.width.to_u32(), h: source.height.to_u32(), pixels })?
 }
 
-priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop } {
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
     let options = rdp.ClientOptions {
@@ -40,18 +40,22 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
     let started = std.time.Timer.start()
-    let client = rdp.client.Client.connect(args.host, args.port, options) { _ => true } catch {
-        e => fail Stop { message: "cannot connect: $e" }
-    }
+    let client = rdp.client.Client.connect(args.host, args.port, options) { _ => true }?
     defer client.close()
     std.sys.Stdio.eprintln("connected in ${started.elapsed_ms()} ms, ${client.session.desktop.width}x${client.session.desktop.height}")
     let limit = args.settle_ms
     let drawing = std.time.Timer.start()
     while drawing.elapsed_ms() < limit {
-        let _ = client.pump_for(std.time.millis(50)) catch { e => fail Stop { message: "session ended: $e (reason ${client.reason})" } }
+        let _ = client.pump_for(std.time.millis(50))?
     }
     let png = to_png(client.screen.image) catch { e => fail Stop { message: "cannot encode: $e" } }
     std.sys.Fs.write(path, png) catch { e => fail Stop { message: "cannot save: $e" } }
+}
+
+/// Prints why the program stops, and gives its exit status.
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-rdp: $message")
+    1
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -65,10 +69,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
             screenshot(args, path)?
             0
         } catch {
-            Stop { message } => {
-                std.sys.Stdio.eprintln("blood-rdp: $message")
-                1
-            }
+            Stop { message } => complain(message),
+            rdp.link.Error.Closed => complain("the server closed the connection"),
+            rdp.link.Error.Unreachable { host } => complain("cannot reach $host"),
+            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate changed to $fingerprint"),
+            rdp.link.Error.Network(e) => complain("network error: $e"),
+            rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
+            rdp.Error.Refused(refusal) => complain("the server refused: $refusal"),
+            rdp.Error.Truncated { at } => complain("the server sent a PDU cut short at byte $at"),
+            rdp.Error.Malformed { part } => complain("the server broke the protocol in $part"),
+            rdp.Error.Unsupported { part } => complain("the server needs an unsupported feature of $part"),
+            rdp.codec.Error.Malformed => complain("the server sent a broken picture"),
+            rdp.codec.Error.Unsupported => complain("the server sent a picture in an unknown format"),
         }
     }
 }
