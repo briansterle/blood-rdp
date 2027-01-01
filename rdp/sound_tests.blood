@@ -1,0 +1,239 @@
+namespace rdp
+
+priv fn sine_pcm(frames: u64, freq_hz: u64, rate: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(frames * 4)
+    // Simple triangle wave avoiding float trig in pure package `rdp`.
+    let period = rate / freq_hz
+    let quarter = std.num.max(period / 4, 1)
+    for i in 0..frames {
+        let p = i % period
+        let amp: i32 = if p < quarter {
+            (p.to_i32() * 16000) / quarter.to_i32()
+        } else if p < quarter * 3 {
+            16000 - ((p - quarter).to_i32() * 16000) / quarter.to_i32()
+        } else {
+            -16000 + ((p - quarter * 3).to_i32() * 16000) / quarter.to_i32()
+        }
+        let u = if amp < 0 { (amp + 65536).to_u16() } else { amp.to_u16() }
+        out.push_u16_le(u)
+        out.push_u16_le(u)
+    }
+    out
+}
+
+priv fn exchange_sound(mut client: Sound, mut server: Sound, mut to_server: Vec<Vec<u8>>, mut to_client: Vec<Vec<u8>>) -> Vec<SoundEvent> fails { Error } {
+    let events: Vec<SoundEvent> = []
+    let steps: u64 = 0
+    while to_server.len() > 0 || to_client.len() > 0 {
+        steps += 1
+        assert steps < 32
+        if to_client.len() > 0 {
+            let batch = std.mem.take(mut to_client)
+            for msg in batch {
+                if client.receive(msg, mut to_server)? is .Some(ev) { events.push(ev) }
+            }
+        }
+        if to_server.len() > 0 {
+            let batch = std.mem.take(mut to_server)
+            for msg in batch {
+                if server.receive(msg, mut to_client)? is .Some(ev) { events.push(ev) }
+            }
+        }
+    }
+    events
+}
+
+priv fn read_sample_i16(bytes: [u8], at: u64) -> i32 {
+    let raw = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+    if raw >= 0x8000 { raw.to_i32() - 65536 } else { raw.to_i32() }
+}
+
+test "client and server negotiate rdpsnd and exchange PCM Wave2" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert server.is_ready()
+    assert client.is_ready()
+    assert server.has_adpcm()
+
+    let pcm = sine_pcm(441, 441, 44100)
+    assert server.send_pcm(pcm, 44100, 1234, false, mut to_client)
+    let events = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert events.len() == 1
+    let .Wave { format, pcm: got, timestamp, block } = events[0] else { assert false }
+    assert format.tag == WAVE_FORMAT_PCM
+    assert format.sample_rate == 44100
+    assert timestamp == 1234
+    assert got == pcm
+
+    client.confirm(timestamp + 25, block, mut to_server)
+    let confirms = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert confirms.len() == 1
+    let .Confirm { timestamp: c_ts, block: c_blk } = confirms[0] else { assert false }
+    assert c_ts == 1259
+    assert c_blk == block
+}
+
+test "client and server exchange IMA ADPCM on slow links" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+
+    // One exact stereo IMA ADPCM block at 2048 bytes = 2041 frames.
+    let pcm = sine_pcm(2041, 441, 44100)
+    assert server.send_pcm(pcm, 44100, 500, true, mut to_client)
+    assert to_client.len() == 1
+    // Compressed payload must be much smaller than raw PCM (8164 bytes).
+    assert to_client[0].len() < pcm.len() / 3
+    let events = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert events.len() == 1
+    let .Wave { pcm: got, .. } = events[0] else { assert false }
+    assert got.len() == pcm.len()
+    let max_err: i32 = 0
+    let sum_err: i64 = 0
+    for i in 0..2041 {
+        let e = read_sample_i16(pcm, i * 4) - read_sample_i16(got, i * 4)
+        let ae = if e < 0 { -e } else { e }
+        sum_err += ae.to_i64()
+        if i >= 32 && ae > max_err { max_err = ae }
+    }
+    assert sum_err / 2041 < 500
+    assert max_err < 1000
+}
+
+test "compressed sound in small pieces has no gaps" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    let pcm = sine_pcm(882 * 20, 441, 44100)
+    for i in 0u64..20 { let _ = server.send_pcm(pcm[i * 882 * 4..(i + 1) * 882 * 4], 44100, 0, true, mut to_client) }
+    let heard: Vec<u8> = []
+    for event in exchange_sound(mut client, mut server, mut to_server, mut to_client)? {
+        if event is .Wave { pcm: part, .. } { heard.push_bytes(part) }
+    }
+    assert heard.len() == 882 * 20 / 2041 * 2041 * 4
+    for i in 32u64..heard.len() / 4 {
+        let off = read_sample_i16(pcm, i * 4) - read_sample_i16(heard, i * 4)
+        assert off > -1000 && off < 1000
+    }
+}
+
+test "older WaveInfo and Wave pair preserves the first four bytes" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+
+    // Simulate a Vista/xrdp client (version 5).
+    let vista_formats: Vec<u8> = [
+        7, 0, 38, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 5, 0, 0,
+        1, 0, 2, 0,
+        0x44, 0xAC, 0, 0,
+        0x10, 0xB1, 2, 0,
+        4, 0, 16, 0, 0, 0,
+    ]
+    let _ = server.receive(vista_formats, mut to_client)?
+
+    let pcm: Vec<u8> = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC]
+    assert server.send_pcm(pcm, 44100, 42, false, mut to_client)
+    assert to_client.len() == 2
+    assert to_client[0][0] == SNDC_WAVE
+    // WaveInfo carries the first 4 PCM bytes; Wave replaces them with 4 pad bytes.
+    assert to_client[0][12..16] == b"\x11\x22\x33\x44"
+    assert to_client[1][0..4] == b"\x00\x00\x00\x00"
+    let events = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert events.len() == 1
+    let .Wave { pcm: got, timestamp, .. } = events[0] else { assert false }
+    assert timestamp == 42
+    assert got == pcm
+}
+
+test "training, volume, and close round trip between roles" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+
+    server.send_training(777, 64, mut to_client)
+    let ev1 = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert ev1.len() == 1
+    let .TrainingConfirm { timestamp, pack_size } = ev1[0] else { assert false }
+    assert timestamp == 777
+    assert pack_size == 64
+
+    server.set_volume(0x8000, 0x4000, mut to_client)
+    let ev2 = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert ev2.len() == 1
+    let .Volume { left, right } = ev2[0] else { assert false }
+    assert left == 0x8000
+    assert right == 0x4000
+
+    server.close_stream(mut to_client)
+    let ev3 = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+    assert ev3.len() == 1
+    assert ev3[0] is .Close
+}
+
+test "48 kHz PCM and resampling preserve length" {
+    let client = Sound.new(.Client)
+    let server = Sound.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange_sound(mut client, mut server, mut to_server, mut to_client)?
+
+    let pcm48 = sine_pcm(480, 480, 48000)
+    let out44: Vec<u8> = []
+    resample_stereo_i16(pcm48, 48000, 44100, mut out44)
+    assert out44.len() == 441 * 4
+    let out48: Vec<u8> = []
+    resample_stereo_i16(out44, 44100, 48000, mut out48)
+    assert out48.len() == 480 * 4
+}
+
+test "mono IMA ADPCM decodes cleanly to stereo" {
+    let st_l = ImaState.new()
+    let st_r = ImaState.new()
+    let mono: Vec<u8> = []
+    for i in 0..2041 {
+        let v: i32 = if (i / 50) % 2 == 0 { 8000 } else { -8000 }
+        let u = if v < 0 { (v + 65536).to_u16() } else { v.to_u16() }
+        mono.push_u16_le(u)
+    }
+    let encoded: Vec<u8> = []
+    ima_encode(mono, 1, 1024, mut st_l, mut st_r, mut encoded)
+    assert encoded.len() == 1024
+    let decoded: Vec<u8> = []
+    ima_decode(encoded, 1, 1024, mut decoded)
+    assert decoded.len() == 2041 * 2
+}
+
+test "no sound decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let msg: Vec<u8> = []
+    for i in 0..tape.pick(300) {
+        msg.push(if i < 20 && tape.pick(3) > 0 { tape.pick(16).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    for role in [SoundRole.Client, .Server] {
+        let s = Sound.new(role)
+        let out: Vec<Vec<u8>> = []
+        let _ = try s.receive(msg, mut out)
+    }
+    let decoded: Vec<u8> = []
+    ima_decode(msg, 2, 2048, mut decoded)
+    ima_decode(msg, 1, 1024, mut decoded)
+}

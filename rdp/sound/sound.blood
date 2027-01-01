@@ -1,0 +1,63 @@
+namespace rdp.sound
+
+@derive(Copy)
+@repr(transparent)
+pub struct HubHandle { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct ListenerHandle { priv raw: u64 }
+
+/// Shared monitor capture hub and per-client eventfd listeners. No global state is kept in C.
+pub shareable extern service Sys {
+    priv fn open() -> Option<HubHandle> = "rp_open"
+    priv fn close(h: HubHandle) = "rp_close"
+    priv fn ready(h: HubHandle) -> i32 = "rp_ready"
+    priv fn listen(h: HubHandle) -> Option<ListenerHandle> = "rp_listen"
+    priv fn listener_close(l: ListenerHandle) = "rp_listener_close"
+    priv fn listener_fd(l: ListenerHandle) -> i32 = "rp_listener_fd"
+    priv fn listener_read(l: ListenerHandle, mut out: [u8], mut closed: i32) -> u64 = "rp_listener_read"
+}
+
+/// Capture sample rate in Hz (interleaved 16-bit LE stereo).
+pub const SAMPLE_RATE: u32 = 44100
+
+/// Cloneable handle to one shared default-sink monitor capture.
+@derive(Copy)
+pub struct Hub { priv handle: HubHandle }
+
+/// Opens capture of the default sink's monitor (or `$PULSE_SOURCE` when set).
+/// Returns `.None` if libpulse cannot be initialized. Without a sound server there is silence, and
+/// `listen` looks for one again.
+pub fn Hub.open() -> Option<Hub> needs { Sys } {
+    let handle = Sys.open()?
+    .Some(Hub { handle })
+}
+
+pub fn Hub.close(h: Hub) needs { Sys } { Sys.close(h.handle) }
+
+pub fn Hub.is_ready(h: Hub) -> bool needs { Sys } { Sys.ready(h.handle) != 0 }
+
+/// One client's ring buffer and eventfd fed by a `Hub`.
+pub linear struct Listener { priv handle: ListenerHandle }
+
+pub fn Hub.listen(h: Hub) -> Option<Listener> needs { Sys } {
+    let handle = Sys.listen(h.handle)?
+    .Some(Listener { handle })
+}
+
+pub fn Listener.close(move l: Listener) needs { Sys } {
+    let Listener { handle } = move l
+    Sys.listener_close(handle)
+}
+
+/// Readable whenever non-silent audio (or a stream-close notification) waits.
+pub fn Listener.fd(l: Listener) -> i32 needs { Sys } { Sys.listener_fd(l.handle) }
+
+/// Non-blocking read of pending 16-bit LE stereo PCM bytes into `out`.
+/// Returns `(bytes_read, stream_closed)`.
+pub fn Listener.read(l: Listener, mut out: [u8]) -> (u64, bool) needs { Sys } {
+    let closed: i32 = 0
+    let n = Sys.listener_read(l.handle, mut out, mut closed)
+    (n, closed != 0)
+}

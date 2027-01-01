@@ -1,0 +1,20 @@
+/// `rdp.sound`: captures the desktop's default sink monitor over libpulse (PulseAudio or PipeWire).
+///
+/// `sound_shim.c` and libpulse run as trusted native code with no global state.
+Package {
+    name: "rdp.sound"
+    caps: [.Env]
+    deps: []
+    ffi: Ffi {
+        symbols: ["rp_*"]
+        linux: Link {
+            c_sources: ["sound_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2"]
+            libs: ["pulse"]
+        }
+        macos: Link {
+            c_sources: ["no_sound_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

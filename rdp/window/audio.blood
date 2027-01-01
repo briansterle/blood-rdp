@@ -1,0 +1,40 @@
+namespace rdp.window
+
+@derive(Copy)
+@repr(transparent)
+priv struct AudioHandle { priv raw: u64 }
+
+/// Lazy SDL 3 audio playback. `SDL_INIT_AUDIO` is deferred until the first wave arrives.
+pub extern service AudioSys {
+    priv fn open() -> Option<AudioHandle> = "ra_open"
+    priv fn close(a: AudioHandle) = "ra_close"
+    priv fn stream_close(a: AudioHandle) = "ra_stream_close"
+    priv fn set_volume(a: AudioHandle, left: u16, right: u16) = "ra_set_volume"
+    priv fn play(a: AudioHandle, rate: u32, channels: u16, pcm: [u8]) -> u32 = "ra_play"
+}
+
+pub linear struct Audio { priv handle: AudioHandle }
+
+/// Creates an audio output handle without initializing SDL's audio subsystem yet.
+pub fn Audio.open() -> Option<Audio> needs { AudioSys } {
+    let handle = AudioSys.open()?
+    .Some(Audio { handle })
+}
+
+pub fn Audio.close(move a: Audio) needs { AudioSys } {
+    let Audio { handle } = move a
+    AudioSys.close(handle)
+}
+
+/// Drops any buffered audio when the server closes the stream.
+pub fn Audio.close_stream(a: Audio) needs { AudioSys } { AudioSys.stream_close(a.handle) }
+
+/// Sets stereo output volume (0..0xFFFF per channel).
+pub fn Audio.set_volume(a: Audio, left: u16, right: u16) needs { AudioSys } {
+    AudioSys.set_volume(a.handle, left, right)
+}
+
+/// Queues interleaved 16-bit LE PCM and returns the buffered latency in milliseconds.
+pub fn Audio.play(a: Audio, rate: u32, channels: u16, pcm: [u8]) -> u32 needs { AudioSys } {
+    AudioSys.play(a.handle, rate, channels, pcm)
+}

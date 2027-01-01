@@ -11,6 +11,7 @@ priv struct Cli {
     @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") settle_ms: u64
     @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") timeout: u64
     @cli.Command(help: "accept a changed server certificate and remember it") replace_pin: bool
+    @cli.Command(help: "disable sound playback") no_sound: bool
 }
 
 /// A problem to report to the user.
@@ -38,6 +39,11 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
 priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
+    let channels: Vec<rdp.ChannelRequest> = [
+        rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL },
+        rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL },
+    ]
+    if !args.no_sound { channels.push(rdp.ChannelRequest { name: rdp.SOUND_CHANNEL }) }
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
@@ -46,10 +52,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
             height: size.height
             name: "blood-rdp"
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
-            channels: [
-                rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL },
-                rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL },
-            ]
+            channels
         }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
@@ -94,8 +97,32 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
 /// How long a server may take to change its size before it is asked again.
 const RESIZE_MS: u64 = 1000
 
+/// Plays decoded sound events lazily (SDL audio opens only on the first wave) and confirms them.
+priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Audio>) needs { std.sys.Net, rdp.tls.Sys, rdp.window.AudioSys } fails { rdp.link.Error } {
+    let events = client.take_sound()
+    if events.len() == 0 { return }
+    for event in events {
+        match event {
+            .Wave { format, pcm, timestamp, block } => {
+                let latency_ms: u32 = match audio {
+                    .Some(out) => out.play(format.sample_rate, format.channels, pcm),
+                    .None => 0,
+                }
+                client.confirm_sound(timestamp.wrapping_add(latency_ms.to_u16()), block)?
+            }
+            .Close => {
+                if audio is .Some(out) { out.close_stream() }
+            }
+            .Volume { left, right } => {
+                if audio is .Some(out) { out.set_volume(left, right) }
+            }
+            .Confirm { .. } | .TrainingConfirm { .. } => {}
+        }
+    }
+}
+
 /// Runs the session in a window until the user closes it or the server ends it.
-priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let client = connect(args)?
     defer client.close()
     let size = client.session.desktop
@@ -104,10 +131,15 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
     let waiting = std.time.Timer.start()
     let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
     defer window.close()
+    let audio: Option<rdp.window.Audio> = if args.no_sound { .None } else { rdp.window.Audio.open() }
+    defer {
+        if move audio is .Some(a) { a.close() }
+    }
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
     if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
     client.drain()?
+    handle_sound(mut client, audio)?
     while true {
         if client.session.desktop != size {
             size = client.session.desktop
@@ -142,6 +174,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         }
         if events.contains(.Readable) {
             client.pump_ready()?
+            handle_sound(mut client, audio)?
             window.listen_again()
         }
     }
@@ -154,7 +187,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } {
+    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         try {
             match args.screenshot {

@@ -12,7 +12,7 @@ Building
 
 Blood 0.0.29 is required. On Fedora, the libraries come from
 
-    sudo dnf install SDL3-devel libxcb-devel openh264-devel
+    sudo dnf install SDL3-devel libxcb-devel openh264-devel pulseaudio-libs-devel
 
 Then:
 
@@ -28,7 +28,7 @@ The manager needs wgpu-native 29 in /usr/local.
 Client
 ------
 
-    BLOOD_RDP_PASSWORD=... blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH]
+    BLOOD_RDP_PASSWORD=... blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--no-sound]
 
 With a password the client logs in with network level authentication, without
 one over plain TLS. It remembers the certificate of each server on the first
@@ -61,8 +61,9 @@ Limits
 ------
 
 The server needs X11 and resizes the session when the screen changes size. The
-clipboard carries plain text only (UTF-16LE, up to 1 MiB). There is no sound,
-or drive and printer sharing.
+clipboard carries plain text only (UTF-16LE, up to 1 MiB). The client hears
+what the server's default output plays, if PulseAudio or PipeWire runs there.
+There is no microphone, and no drive or printer sharing.
 
 
 License

@@ -1,0 +1,259 @@
+/// Microsoft/Intel IMA (DVI) ADPCM encoder and decoder (`WAVE_FORMAT_DVI_ADPCM`, 0x0011).
+///
+/// Pure Blood, zero allocations beyond the caller's output buffer. Matches the block layout
+/// documented for Microsoft IMA ADPCM (4-byte header per channel, then interleaved 8-nibble
+/// chunks per channel).
+namespace rdp
+
+const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+/// Predictor state carried across IMA ADPCM blocks for one channel.
+@derive(Copy, Eq, Show)
+pub struct ImaState {
+    pub predictor: i32
+    pub index: i32
+}
+
+pub fn ImaState.new() -> ImaState { ImaState { predictor: 0, index: 0 } }
+
+priv fn clamp_i16(v: i32) -> i32 {
+    if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
+}
+
+priv fn clamp_index(idx: i32) -> i32 {
+    if idx < 0 { 0 } else if idx > 88 { 88 } else { idx }
+}
+
+priv fn read_i16_le(bytes: [u8], at: u64) -> i32 {
+    let raw = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+    if raw >= 0x8000 { raw.to_i32() - 65536 } else { raw.to_i32() }
+}
+
+priv fn push_i16_le(mut out: Vec<u8>, sample: i32) {
+    let s = clamp_i16(sample)
+    let u = if s < 0 { (s + 65536).to_u16() } else { s.to_u16() }
+    out.push_u16_le(u)
+}
+
+priv fn ima_encode_nibble(mut st: ImaState, sample: i32) -> u8 {
+    let step = IMA_STEP_TABLE[clamp_index(st.index).to_u64()]
+    let diff = sample - st.predictor
+    let code: u8 = 0
+    if diff < 0 {
+        code = 8
+        diff = -diff
+    }
+    let delta = step >> 3
+    if diff >= step {
+        code |= 4
+        diff -= step
+        delta += step
+    }
+    let s2 = step >> 1
+    if diff >= s2 {
+        code |= 2
+        diff -= s2
+        delta += s2
+    }
+    let s4 = step >> 2
+    if diff >= s4 {
+        delta += s4
+        code |= 1
+    }
+    if code & 8 != 0 { st.predictor = clamp_i16(st.predictor - delta) }
+    else { st.predictor = clamp_i16(st.predictor + delta) }
+    st.index = clamp_index(st.index + IMA_INDEX_TABLE[code.to_u64()])
+    code
+}
+
+priv fn ima_decode_nibble(mut st: ImaState, nibble: u8) -> i32 {
+    let step = IMA_STEP_TABLE[clamp_index(st.index).to_u64()]
+    let code = (nibble & 0x0F).to_u64()
+    let delta = step >> 3
+    if code & 1 != 0 { delta += step >> 2 }
+    if code & 2 != 0 { delta += step >> 1 }
+    if code & 4 != 0 { delta += step }
+    if code & 8 != 0 { st.predictor = clamp_i16(st.predictor - delta) }
+    else { st.predictor = clamp_i16(st.predictor + delta) }
+    st.index = clamp_index(st.index + IMA_INDEX_TABLE[code])
+    st.predictor
+}
+
+/// Frames (samples per channel) carried by one IMA ADPCM block of `block_align` bytes.
+/// Returns 0 if the geometry is invalid.
+pub fn ima_frames_per_block(channels: u16, block_align: u16) -> u64 {
+    let ch = channels.to_u64()
+    let align = block_align.to_u64()
+    if ch == 0 || ch > 2 || align <= 4 * ch { return 0 }
+    if (align - 4 * ch) % (4 * ch) != 0 { return 0 }
+    1 + (align - 4 * ch) * 2 / ch
+}
+
+/// Encodes interleaved 16-bit LE PCM samples into whole MS IMA ADPCM blocks of `block_align` bytes.
+/// `step_l` and `step_r` carry the step index across blocks. Trailing samples smaller than one
+/// full block are padded with silence.
+pub fn ima_encode(pcm: [u8], channels: u16, block_align: u16, mut st_l: ImaState, mut st_r: ImaState, mut out: Vec<u8>) {
+    let fpb = ima_frames_per_block(channels, block_align)
+    if fpb == 0 || pcm.len() == 0 { return }
+    let ch = channels.to_u64()
+    let frame_bytes = ch * 2
+    let total_frames = pcm.len() / frame_bytes
+    if total_frames == 0 { return }
+    let align = block_align.to_u64()
+    let pos: u64 = 0
+    while pos < total_frames {
+        let block_start = out.len()
+        // Header sample 0 for left (and right when stereo).
+        let l0 = read_i16_le(pcm, pos * frame_bytes)
+        st_l.predictor = l0
+        push_i16_le(mut out, l0)
+        out.push_byte(clamp_index(st_l.index).to_u8())
+        out.push_byte(0)
+        if ch == 2 {
+            let r0 = read_i16_le(pcm, pos * frame_bytes + 2)
+            st_r.predictor = r0
+            push_i16_le(mut out, r0)
+            out.push_byte(clamp_index(st_r.index).to_u8())
+            out.push_byte(0)
+        }
+        pos += 1
+        if ch == 2 {
+            let chunks = (align - 8) / 8
+            for _ in 0..chunks {
+                let l_nibbles: [u8; 8] = [0; 8]
+                let r_nibbles: [u8; 8] = [0; 8]
+                for k in 0..8 {
+                    let s_l: i32 = 0
+                    let s_r: i32 = 0
+                    if pos < total_frames {
+                        s_l = read_i16_le(pcm, pos * frame_bytes)
+                        s_r = read_i16_le(pcm, pos * frame_bytes + 2)
+                        pos += 1
+                    }
+                    l_nibbles[k] = ima_encode_nibble(mut st_l, s_l)
+                    r_nibbles[k] = ima_encode_nibble(mut st_r, s_r)
+                }
+                for b in 0..4 { out.push_byte(l_nibbles[b * 2] | (l_nibbles[b * 2 + 1] << 4)) }
+                for b in 0..4 { out.push_byte(r_nibbles[b * 2] | (r_nibbles[b * 2 + 1] << 4)) }
+            }
+        } else {
+            let bytes = align - 4
+            for _ in 0..bytes {
+                let s0: i32 = 0
+                let s1: i32 = 0
+                if pos < total_frames {
+                    s0 = read_i16_le(pcm, pos * frame_bytes)
+                    pos += 1
+                }
+                if pos < total_frames {
+                    s1 = read_i16_le(pcm, pos * frame_bytes)
+                    pos += 1
+                }
+                let n0 = ima_encode_nibble(mut st_l, s0)
+                let n1 = ima_encode_nibble(mut st_l, s1)
+                out.push_byte(n0 | (n1 << 4))
+            }
+        }
+        // Keep exact block alignment even if geometry was unexpected.
+        if out.len() < block_start + align { out.resize_u8(block_start + align, 0) }
+    }
+}
+
+/// Decodes MS IMA ADPCM data into interleaved 16-bit LE PCM samples.
+/// Truncated trailing blocks are ignored safely without trapping.
+pub fn ima_decode(data: [u8], channels: u16, block_align: u16, mut out: Vec<u8>) {
+    let ch = channels.to_u64()
+    let align = block_align.to_u64()
+    if ch == 0 || ch > 2 || align <= 4 * ch { return }
+    if (align - 4 * ch) % (4 * ch) != 0 { return }
+    let offset: u64 = 0
+    while offset + align <= data.len() {
+        let end = offset + align
+        let st_l = ImaState {
+            predictor: read_i16_le(data, offset)
+            index: clamp_index(data[offset + 2].to_i32())
+        }
+        offset += 4
+        if ch == 2 {
+            let st_r = ImaState {
+                predictor: read_i16_le(data, offset)
+                index: clamp_index(data[offset + 2].to_i32())
+            }
+            offset += 4
+            push_i16_le(mut out, st_l.predictor)
+            push_i16_le(mut out, st_r.predictor)
+            while offset + 8 <= end {
+                let left_s: [i32; 8] = [0; 8]
+                let right_s: [i32; 8] = [0; 8]
+                for b in 0..4 {
+                    let byte = data[offset + b]
+                    left_s[b * 2] = ima_decode_nibble(mut st_l, byte & 0x0F)
+                    left_s[b * 2 + 1] = ima_decode_nibble(mut st_l, byte >> 4)
+                }
+                for b in 0..4 {
+                    let byte = data[offset + 4 + b]
+                    right_s[b * 2] = ima_decode_nibble(mut st_r, byte & 0x0F)
+                    right_s[b * 2 + 1] = ima_decode_nibble(mut st_r, byte >> 4)
+                }
+                for k in 0..8 {
+                    push_i16_le(mut out, left_s[k])
+                    push_i16_le(mut out, right_s[k])
+                }
+                offset += 8
+            }
+        } else {
+            push_i16_le(mut out, st_l.predictor)
+            while offset < end {
+                let byte = data[offset]
+                push_i16_le(mut out, ima_decode_nibble(mut st_l, byte & 0x0F))
+                push_i16_le(mut out, ima_decode_nibble(mut st_l, byte >> 4))
+                offset += 1
+            }
+        }
+    }
+}
+
+/// Linearly resamples interleaved 16-bit LE stereo PCM from `src_rate` to `dst_rate`.
+/// Appends to `out`. When the rates match, copies `pcm` verbatim.
+pub fn resample_stereo_i16(pcm: [u8], src_rate: u32, dst_rate: u32, mut out: Vec<u8>) {
+    if src_rate == 0 || dst_rate == 0 { return }
+    if src_rate == dst_rate {
+        out.push_bytes(pcm)
+        return
+    }
+    let src_frames = pcm.len() / 4
+    if src_frames == 0 { return }
+    let dst_frames = (src_frames * dst_rate.to_u64()) / src_rate.to_u64()
+    let sr = src_rate.to_u64()
+    let dr = dst_rate.to_u64()
+    for i in 0..dst_frames {
+        let num = i * sr
+        let idx = num / dr
+        let frac = (num % dr).to_i64()
+        let next = if idx + 1 < src_frames { idx + 1 } else { idx }
+        let l0 = read_i16_le(pcm, idx * 4).to_i64()
+        let r0 = read_i16_le(pcm, idx * 4 + 2).to_i64()
+        let l1 = read_i16_le(pcm, next * 4).to_i64()
+        let r1 = read_i16_le(pcm, next * 4 + 2).to_i64()
+        let denom = dr.to_i64()
+        let l = l0 + ((l1 - l0) * frac) / denom
+        let r = r0 + ((r1 - r0) * frac) / denom
+        push_i16_le(mut out, l.to_i32())
+        push_i16_le(mut out, r.to_i32())
+    }
+}

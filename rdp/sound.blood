@@ -1,0 +1,564 @@
+/// The audio output virtual channel (`rdpsnd` and `AUDIO_PLAYBACK_DVC`, [MS-RDPEA]).
+///
+/// Both sides run the same pure state machine over whole channel messages. It supports PCM and
+/// Microsoft/Intel IMA ADPCM, both Wave2 (version 8+) and the older WaveInfo/Wave pair (with its
+/// first four bytes carried in WaveInfo), training, wave confirm, close, and volume.
+namespace rdp
+
+/// Static virtual channel name requested during MCS connect.
+pub const SOUND_CHANNEL: str = "rdpsnd"
+
+/// Dynamic virtual channel name offered by xrdp and Windows.
+pub const SOUND_DVC_CHANNEL: str = "AUDIO_PLAYBACK_DVC"
+
+/// Largest `rdpsnd` message (4-byte header plus 65535-byte body) a `Joiner` should accept.
+pub const MAX_SOUND_MESSAGE: u64 = 65539
+
+/// Bounds accepted format lists so a hostile peer cannot allocate unbounded memory.
+const MAX_AUDIO_FORMATS: u64 = 128
+
+const SNDC_CLOSE: u8 = 1
+const SNDC_WAVE: u8 = 2
+const SNDC_SETVOLUME: u8 = 3
+const SNDC_WAVECONFIRM: u8 = 5
+const SNDC_TRAINING: u8 = 6
+const SNDC_FORMATS: u8 = 7
+const SNDC_QUALITYMODE: u8 = 12
+const SNDC_WAVE2: u8 = 13
+
+const TSSNDCAPS_ALIVE: u32 = 1
+const TSSNDCAPS_VOLUME: u32 = 2
+
+const HIGH_QUALITY: u16 = 2
+
+pub const AUDIO_VERSION_VISTA: u16 = 5
+pub const AUDIO_VERSION_WIN7: u16 = 6
+pub const AUDIO_VERSION_WIN8: u16 = 8
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001
+pub const WAVE_FORMAT_DVI_ADPCM: u16 = 0x0011
+
+/// One `AUDIO_FORMAT` entry ([MS-RDPEA] 2.2.2.1.1).
+@derive(Eq, Show)
+pub struct AudioFormat {
+    pub tag: u16
+    pub channels: u16
+    pub sample_rate: u32
+    pub avg_bytes_per_sec: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub extra: Vec<u8>
+}
+
+pub fn AudioFormat.duplicate(f: AudioFormat) -> AudioFormat {
+    AudioFormat {
+        tag: f.tag
+        channels: f.channels
+        sample_rate: f.sample_rate
+        avg_bytes_per_sec: f.avg_bytes_per_sec
+        block_align: f.block_align
+        bits_per_sample: f.bits_per_sample
+        extra: f.extra.clone()
+    }
+}
+
+pub fn AudioFormat.pcm(sample_rate: u32, channels: u16) -> AudioFormat {
+    let block_align = channels * 2
+    AudioFormat {
+        tag: WAVE_FORMAT_PCM
+        channels
+        sample_rate
+        avg_bytes_per_sec: sample_rate * block_align.to_u32()
+        block_align
+        bits_per_sample: 16
+        extra: []
+    }
+}
+
+pub fn AudioFormat.ima_adpcm(sample_rate: u32, channels: u16) -> AudioFormat {
+    let block_align: u16 = if channels == 1 { 1024 } else { 2048 }
+    let fpb = ima_frames_per_block(channels, block_align)
+    let avg = if fpb > 0 { (sample_rate.to_u64() * block_align.to_u64() / fpb).to_u32() } else { sample_rate / 2 }
+    let extra: Vec<u8> = []
+    extra.push_u16_le(fpb.to_u16())
+    AudioFormat {
+        tag: WAVE_FORMAT_DVI_ADPCM
+        channels
+        sample_rate
+        avg_bytes_per_sec: avg
+        block_align
+        bits_per_sample: 4
+        extra
+    }
+}
+
+/// Formats this server offers: PCM 44.1/48 kHz and IMA ADPCM 44.1/48 kHz, stereo.
+pub fn server_audio_formats() -> Vec<AudioFormat> {
+    [
+        AudioFormat.pcm(44100, 2),
+        AudioFormat.pcm(48000, 2),
+        AudioFormat.ima_adpcm(44100, 2),
+        AudioFormat.ima_adpcm(48000, 2),
+    ]
+}
+
+/// Whether this client can play or decode `f`.
+pub fn client_supports_format(f: AudioFormat) -> bool {
+    if f.tag == WAVE_FORMAT_PCM {
+        return f.bits_per_sample == 16 && f.channels == 2 && (f.sample_rate == 44100 || f.sample_rate == 48000) && f.block_align == 4
+    }
+    if f.tag == WAVE_FORMAT_DVI_ADPCM {
+        if f.bits_per_sample != 4 || (f.channels != 1 && f.channels != 2) { return false }
+        if ima_frames_per_block(f.channels, f.block_align) == 0 { return false }
+        return f.sample_rate == 44100 || f.sample_rate == 48000 || f.sample_rate == 22050 || f.sample_rate == 11025 || f.sample_rate == 8000
+    }
+    false
+}
+
+/// Events produced by `Sound.receive` for the host audio edge.
+pub enum SoundEvent {
+    /// A decoded wave of interleaved 16-bit LE PCM samples ready to play.
+    Wave {
+        format: AudioFormat
+        /// Decoded interleaved 16-bit LE PCM samples.
+        pcm: Vec<u8>
+        timestamp: u16
+        block: u8
+    },
+    /// The server closed the current playback stream.
+    Close,
+    /// Left and right volume, each 0..0xFFFF.
+    Volume { left: u16, right: u16 },
+    /// A WaveConfirm arrived at the server.
+    Confirm { timestamp: u16, block: u8 },
+    /// Client answered a training PDU.
+    TrainingConfirm { timestamp: u16, pack_size: u16 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoundRole { Client, Server }
+
+/// State machine for one side of `rdpsnd` or `AUDIO_PLAYBACK_DVC`.
+pub struct Sound {
+    priv role: SoundRole
+    priv ready: bool
+    priv peer_version: u16
+    priv formats: Vec<AudioFormat>
+    priv active_format: Option<u16>
+    priv block_no: u8
+    priv volume_left: u16
+    priv volume_right: u16
+    /// State for the two-PDU WaveInfo/Wave pair.
+    priv expecting_wave: bool
+    priv wave_head: [u8; 4]
+    priv wave_size: u64
+    priv wave_timestamp: u16
+    priv wave_format: u16
+    priv wave_block: u8
+    /// IMA ADPCM encoder state for consecutive blocks on the server.
+    priv ima_l: ImaState
+    priv ima_r: ImaState
+    /// Samples that wait for the rest of a block.
+    priv held: Vec<u8>
+}
+
+pub fn Sound.new(role: SoundRole) -> Sound {
+    Sound {
+        role
+        ready: false
+        peer_version: 0
+        formats: []
+        active_format: .None
+        block_no: 0
+        volume_left: 0xFFFF
+        volume_right: 0xFFFF
+        expecting_wave: false
+        wave_head: [0; 4]
+        wave_size: 0
+        wave_timestamp: 0
+        wave_format: 0
+        wave_block: 0
+        ima_l: ImaState.new()
+        ima_r: ImaState.new()
+        held: []
+    }
+}
+
+pub fn Sound.is_ready(s: Sound) -> bool { s.ready }
+
+pub fn Sound.has_adpcm(s: Sound) -> bool {
+    for f in s.formats {
+        if f.tag == WAVE_FORMAT_DVI_ADPCM { return true }
+    }
+    false
+}
+
+/// Begins the server handshake by announcing supported formats and version.
+pub fn Sound.start(mut s: Sound, mut out: Vec<Vec<u8>>) {
+    if s.role != .Server { return }
+    let offered = server_audio_formats()
+    out.push(encode_formats(0, 0, AUDIO_VERSION_WIN8, 0, offered))
+}
+
+/// Sends a training PDU to check channel responsiveness and latency.
+pub fn Sound.send_training(s: Sound, timestamp: u16, pack_size: u16, mut out: Vec<Vec<u8>>) {
+    if s.role != .Server { return }
+    let body: Vec<u8> = []
+    body.push_u16_le(timestamp)
+    body.push_u16_le(pack_size)
+    if pack_size > 0 { body.resize_u8(body.len() + pack_size.to_u64(), 0) }
+    out.push(encode_pdu(SNDC_TRAINING, body))
+}
+
+/// Builds a WaveConfirm PDU from the client with the honest timestamp (original + delay ms).
+pub fn Sound.confirm(s: Sound, timestamp: u16, block: u8, mut out: Vec<Vec<u8>>) {
+    if s.role != .Client { return }
+    let body: Vec<u8> = []
+    body.push_u16_le(timestamp)
+    body.push_byte(block)
+    body.push_byte(0)
+    out.push(encode_pdu(SNDC_WAVECONFIRM, body))
+}
+
+/// Chooses the best negotiated format index for `prefer_compressed` (e.g. slow link).
+pub fn Sound.choose_format(s: Sound, prefer_compressed: bool) -> Option<u16> {
+    if s.formats.len() == 0 { return .None }
+    if prefer_compressed {
+        if find_format(s.formats, WAVE_FORMAT_DVI_ADPCM, 44100) is .Some(i) { return .Some(i) }
+        if find_format(s.formats, WAVE_FORMAT_DVI_ADPCM, 48000) is .Some(i) { return .Some(i) }
+    }
+    if find_format(s.formats, WAVE_FORMAT_PCM, 44100) is .Some(i) { return .Some(i) }
+    if find_format(s.formats, WAVE_FORMAT_PCM, 48000) is .Some(i) { return .Some(i) }
+    .Some(0)
+}
+
+priv fn find_format(formats: [AudioFormat], tag: u16, rate: u32) -> Option<u16> {
+    for i in 0..formats.len() {
+        let f = formats[i]
+        if f.tag == tag && f.sample_rate == rate && f.channels == 2 { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+/// Encodes one chunk of interleaved 16-bit LE stereo PCM at `src_rate` into Wave2 (version 8+)
+/// or WaveInfo/Wave (older clients), appending PDUs to `out`.
+/// Returns false if no format is negotiated or there is nothing to send yet.
+pub fn Sound.send_pcm(mut s: Sound, pcm: [u8], src_rate: u32, timestamp: u16, prefer_compressed: bool, mut out: Vec<Vec<u8>>) -> bool {
+    if s.role != .Server || !s.ready || pcm.len() < 4 { return false }
+    let .Some(fmt_no) = s.choose_format(prefer_compressed) else { return false }
+    let fmt = s.formats[fmt_no.to_u64()]
+    if s.active_format != .Some(fmt_no) {
+        s.active_format = .Some(fmt_no)
+        s.ima_l = ImaState.new()
+        s.ima_r = ImaState.new()
+        s.held.clear()
+    }
+    let resampled: Vec<u8> = []
+    let source = pcm
+    if src_rate != fmt.sample_rate {
+        resample_stereo_i16(pcm, src_rate, fmt.sample_rate, mut resampled)
+        source = resampled
+    }
+    let payload: Vec<u8> = []
+    if fmt.tag == WAVE_FORMAT_DVI_ADPCM {
+        // A block that is not full would be filled up with silence, so the rest waits for more.
+        s.held.push_bytes(source)
+        let block = ima_frames_per_block(fmt.channels, fmt.block_align) * fmt.channels.to_u64() * 2
+        let whole = s.held.len() / block * block
+        ima_encode(s.held[0..whole], fmt.channels, fmt.block_align, mut s.ima_l, mut s.ima_r, mut payload)
+        s.held = s.held[whole..].to_vec()
+    } else if fmt.tag == WAVE_FORMAT_PCM {
+        payload.push_bytes(source)
+        // Align to block_align.
+        let align = fmt.block_align.to_u64()
+        if align > 0 && payload.len() % align != 0 {
+            let rem = payload.len() % align
+            payload.truncate(payload.len() - rem)
+        }
+    } else {
+        return false
+    }
+    if payload.len() < 4 { return false }
+    // Keep each wave PDU within the 16-bit bodySize limit (leaving room for Wave2 header).
+    let max_payload: u64 = 65500
+    let align = std.num.max(fmt.block_align.to_u64(), 4)
+    let start: u64 = 0
+    while start < payload.len() {
+        let take = std.num.min(payload.len() - start, max_payload)
+        if take >= align { take -= take % align }
+        if take < 4 { break }
+        let piece = payload[start..start + take]
+        s.block_no = s.block_no.wrapping_add(1)
+        if s.peer_version >= AUDIO_VERSION_WIN8 {
+            out.push(encode_wave2(timestamp, fmt_no, s.block_no, timestamp.to_u32(), piece))
+        } else {
+            let (info, wave) = encode_wave_pair(timestamp, fmt_no, s.block_no, piece)
+            out.push(info)
+            out.push(wave)
+        }
+        start += take
+    }
+    true
+}
+
+/// Sends `SNDC_CLOSE` to tell the client playback has stopped.
+pub fn Sound.close_stream(mut s: Sound, mut out: Vec<Vec<u8>>) {
+    if s.role != .Server || !s.ready { return }
+    s.active_format = .None
+    out.push(encode_pdu(SNDC_CLOSE, []))
+}
+
+/// Sends `SNDC_SETVOLUME` with left and right levels (0..0xFFFF).
+pub fn Sound.set_volume(mut s: Sound, left: u16, right: u16, mut out: Vec<Vec<u8>>) {
+    if s.role != .Server || !s.ready { return }
+    s.volume_left = left
+    s.volume_right = right
+    let body: Vec<u8> = []
+    body.push_u16_le(left)
+    body.push_u16_le(right)
+    out.push(encode_pdu(SNDC_SETVOLUME, body))
+}
+
+/// Handles one whole `rdpsnd` / `AUDIO_PLAYBACK_DVC` message and appends any replies to `out`.
+pub fn Sound.receive(mut s: Sound, message: [u8], mut out: Vec<Vec<u8>>) -> Option<SoundEvent> fails { Error } {
+    if s.expecting_wave && s.role == .Client {
+        s.expecting_wave = false
+        if message.len() < 4 { fail Error.Malformed { part: .Channel } }
+        let combined: Vec<u8> = Vec.with_capacity(message.len())
+        combined.push_bytes(s.wave_head)
+        let copy_len = if s.wave_size > 4 && s.wave_size <= message.len() { s.wave_size } else { message.len() }
+        combined.push_bytes(message[4..copy_len])
+        return s.decode_wave(s.wave_format, s.wave_timestamp, s.wave_block, combined)
+    }
+
+    let r = Reader.new(message)
+    let msg_type = r.u8()?
+    let _pad = r.u8()?
+    let body_size = r.u16_le()?.to_u64()
+
+    if msg_type == SNDC_WAVE && s.role == .Client {
+        let timestamp = r.u16_le()?
+        let format_no = r.u16_le()?
+        let block = r.u8()?
+        r.skip(3)?
+        let head = r.take(4)?
+        if body_size < 8 || format_no.to_u64() >= s.formats.len() { fail Error.Malformed { part: .Channel } }
+        s.expecting_wave = true
+        s.wave_head = [head[0], head[1], head[2], head[3]]
+        s.wave_size = body_size - 8
+        s.wave_timestamp = timestamp
+        s.wave_format = format_no
+        s.wave_block = block
+        return .None
+    }
+
+    if body_size > r.remaining() { fail Error.Malformed { part: .Channel } }
+    let body = r.take(body_size)?
+
+    match msg_type {
+        SNDC_FORMATS => s.on_formats(body, mut out)?,
+        SNDC_TRAINING => return s.on_training(body, mut out)?,
+        SNDC_WAVE2 if s.role == .Client => return s.on_wave2(body)?,
+        SNDC_WAVECONFIRM if s.role == .Server => return s.on_confirm(body)?,
+        SNDC_CLOSE if s.role == .Client => {
+            s.active_format = .None
+            return .Some(.Close)
+        }
+        SNDC_SETVOLUME if s.role == .Client => {
+            let vr = Reader.new(body)
+            let left = vr.u16_le()?
+            let right = vr.u16_le()?
+            s.volume_left = left
+            s.volume_right = right
+            return .Some(.Volume { left, right })
+        }
+        _ => {} // QualityMode, SetPitch, unknown extensions need no reply here
+    }
+    .None
+}
+
+priv fn Sound.on_formats(mut s: Sound, body: [u8], mut out: Vec<Vec<u8>>) fails { Error } {
+    let r = Reader.new(body)
+    r.skip(14)? // dwFlags, dwVolume, dwPitch, wDGramPort
+    let count = r.u16_le()?.to_u64()
+    if count > MAX_AUDIO_FORMATS { fail Error.Malformed { part: .Channel } }
+    let _last_block = r.u8()?
+    let version = r.u16_le()?
+    let _pad = r.u8()?
+
+    let parsed: Vec<AudioFormat> = []
+    for _ in 0..count {
+        let tag = r.u16_le()?
+        let channels = r.u16_le()?
+        let sample_rate = r.u32_le()?
+        let avg_bytes_per_sec = r.u32_le()?
+        let block_align = r.u16_le()?
+        let bits_per_sample = r.u16_le()?
+        let cb_size = r.u16_le()?.to_u64()
+        let extra = r.take(cb_size)?.to_vec()
+        if channels == 0 || block_align == 0 || sample_rate == 0 { continue }
+        parsed.push(AudioFormat { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, extra })
+    }
+
+    s.peer_version = version
+    if s.role == .Client {
+        let accepted: Vec<AudioFormat> = []
+        for f in parsed {
+            if client_supports_format(f) { accepted.push(f.duplicate()) }
+        }
+        s.formats = accepted
+        s.ready = s.formats.len() > 0
+        out.push(encode_formats(TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME, s.volume_bits(), AUDIO_VERSION_WIN8, 0, s.formats))
+        if version >= AUDIO_VERSION_WIN7 {
+            out.push(encode_quality_mode(HIGH_QUALITY))
+        }
+    } else {
+        let kept: Vec<AudioFormat> = []
+        for f in parsed {
+            if (f.tag == WAVE_FORMAT_PCM && f.bits_per_sample == 16 && f.channels == 2 && (f.sample_rate == 44100 || f.sample_rate == 48000)) ||
+               (f.tag == WAVE_FORMAT_DVI_ADPCM && f.bits_per_sample == 4 && f.channels == 2 && ima_frames_per_block(f.channels, f.block_align) > 0 && (f.sample_rate == 44100 || f.sample_rate == 48000)) {
+                kept.push(f.duplicate())
+            }
+        }
+        s.formats = kept
+        s.ready = s.formats.len() > 0
+        s.active_format = .None
+    }
+}
+
+priv fn Sound.on_training(s: Sound, body: [u8], mut out: Vec<Vec<u8>>) -> Option<SoundEvent> fails { Error } {
+    let r = Reader.new(body)
+    let timestamp = r.u16_le()?
+    let pack_size = r.u16_le()?
+    if s.role == .Client {
+        let reply: Vec<u8> = []
+        reply.push_u16_le(timestamp)
+        reply.push_u16_le(pack_size)
+        out.push(encode_pdu(SNDC_TRAINING, reply))
+        return .None
+    }
+    .Some(.TrainingConfirm { timestamp, pack_size })
+}
+
+priv fn Sound.on_wave2(mut s: Sound, body: [u8]) -> Option<SoundEvent> fails { Error } {
+    let r = Reader.new(body)
+    let timestamp = r.u16_le()?
+    let format_no = r.u16_le()?
+    let block = r.u8()?
+    r.skip(3)?
+    let _audio_ts = r.u32_le()?
+    let data = r.rest()
+    if format_no.to_u64() >= s.formats.len() { fail Error.Malformed { part: .Channel } }
+    s.decode_wave(format_no, timestamp, block, data)
+}
+
+priv fn Sound.on_confirm(s: Sound, body: [u8]) -> Option<SoundEvent> fails { Error } {
+    let r = Reader.new(body)
+    let timestamp = r.u16_le()?
+    let block = r.u8()?
+    .Some(.Confirm { timestamp, block })
+}
+
+priv fn Sound.decode_wave(mut s: Sound, format_no: u16, timestamp: u16, block: u8, data: [u8]) -> Option<SoundEvent> {
+    if format_no.to_u64() >= s.formats.len() { return .None }
+    let fmt = s.formats[format_no.to_u64()]
+    s.active_format = .Some(format_no)
+    let pcm: Vec<u8> = []
+    if fmt.tag == WAVE_FORMAT_PCM {
+        // Drop any trailing partial frame bytes so downstream always receives aligned frames.
+        let usable = data.len() - (data.len() % 4)
+        pcm.push_bytes(data[0..usable])
+    } else if fmt.tag == WAVE_FORMAT_DVI_ADPCM {
+        ima_decode(data, fmt.channels, fmt.block_align, mut pcm)
+        if fmt.channels == 1 && pcm.len() >= 2 {
+            // Upmix mono ADPCM to stereo so the SDL stream stays stereo.
+            let stereo: Vec<u8> = Vec.with_capacity(pcm.len() * 2)
+            let i: u64 = 0
+            while i + 2 <= pcm.len() {
+                let s0 = pcm[i]
+                let s1 = pcm[i + 1]
+                stereo.push_byte(s0)
+                stereo.push_byte(s1)
+                stereo.push_byte(s0)
+                stereo.push_byte(s1)
+                i += 2
+            }
+            pcm = stereo
+        }
+    } else {
+        return .None
+    }
+    let out_fmt = if fmt.tag == WAVE_FORMAT_DVI_ADPCM { AudioFormat.pcm(fmt.sample_rate, 2) } else { fmt.duplicate() }
+    .Some(.Wave { format: out_fmt, pcm, timestamp, block })
+}
+
+priv fn Sound.volume_bits(s: Sound) -> u32 {
+    s.volume_left.to_u32() | (s.volume_right.to_u32() << 16)
+}
+
+priv fn encode_pdu(msg_type: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + body.len())
+    out.push_byte(msg_type)
+    out.push_byte(0)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body)
+    out
+}
+
+priv fn encode_formats(flags: u32, volume: u32, version: u16, last_block: u8, formats: [AudioFormat]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_le(flags)
+    body.push_u32_le(volume)
+    body.push_u32_le(0) // dwPitch
+    body.push_u16_le(0) // wDGramPort
+    body.push_u16_le(formats.len().to_u16())
+    body.push_byte(last_block)
+    body.push_u16_le(version)
+    body.push_byte(0) // bPad
+    for f in formats {
+        body.push_u16_le(f.tag)
+        body.push_u16_le(f.channels)
+        body.push_u32_le(f.sample_rate)
+        body.push_u32_le(f.avg_bytes_per_sec)
+        body.push_u16_le(f.block_align)
+        body.push_u16_le(f.bits_per_sample)
+        body.push_u16_le(f.extra.len().to_u16())
+        body.push_bytes(f.extra)
+    }
+    encode_pdu(SNDC_FORMATS, body)
+}
+
+priv fn encode_quality_mode(mode: u16) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(mode)
+    body.push_u16_le(0)
+    encode_pdu(SNDC_QUALITYMODE, body)
+}
+
+priv fn encode_wave2(timestamp: u16, format_no: u16, block: u8, audio_ts: u32, data: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(12 + data.len())
+    body.push_u16_le(timestamp)
+    body.push_u16_le(format_no)
+    body.push_byte(block)
+    body.push_bytes(b"\x00\x00\x00")
+    body.push_u32_le(audio_ts)
+    body.push_bytes(data)
+    encode_pdu(SNDC_WAVE2, body)
+}
+
+priv fn encode_wave_pair(timestamp: u16, format_no: u16, block: u8, data: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let info: Vec<u8> = Vec.with_capacity(16)
+    info.push_byte(SNDC_WAVE)
+    info.push_byte(0)
+    info.push_u16_le((8 + data.len()).to_u16())
+    info.push_u16_le(timestamp)
+    info.push_u16_le(format_no)
+    info.push_byte(block)
+    info.push_bytes(b"\x00\x00\x00")
+    info.push_bytes(data[0..4])
+
+    let wave: Vec<u8> = Vec.with_capacity(data.len())
+    wave.push_bytes(b"\x00\x00\x00\x00")
+    wave.push_bytes(data[4..])
+    (info, wave)
+}

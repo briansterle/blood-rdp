@@ -8,6 +8,10 @@ priv struct Totals { frames: u64 = 0, bytes: u64 = 0 }
 const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
 const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
 const CLIPBOARD: std.sys.Token = std.sys.Token { raw: 2 }
+const SOUND: std.sys.Token = std.sys.Token { raw: 3 }
+
+/// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
+const SOUND_CHUNK_BYTES: u64 = 3528
 
 /// How long one picture may take to send before a newer one replaces the rest of it. Finishing it
 /// keeps moving content in one piece; giving up keeps a slow link from showing the past.
@@ -25,17 +29,21 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
     let areas: Vec<rdp.codec.Rect> = []
+    let pcm_buf: Vec<u8> = Vec.filled(SOUND_CHUNK_BYTES, 0)
     let poller = std.sys.Poll.open() catch { e => fail rdp.link.Error.Network(e) }
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     if selection is .Some(sel) {
         std.sys.Poll.register(mut poller, sel.fd(), CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    }
+    if sound_listener is .Some(sl) {
+        std.sys.Poll.register(mut poller, sl.fd(), SOUND, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     }
     let wakeups: Vec<std.sys.PollEvent> = []
     let waited_for_room = false
@@ -44,6 +52,19 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
     while true {
         events.clear()
         peer.listen(mut events)?
+        if sound_hub is .Some(hub) {
+            if hub.is_ready() { peer.start_sound()? }
+        }
+        if sound_listener is .Some(sl) {
+            // Drain at most two chunks per turn so neither sound nor a large picture starves the other.
+            for _ in 0..2 {
+                if peer.is_full() { break }
+                let (got, closed) = sl.read(mut pcm_buf)
+                if got > 0 { peer.send_audio(pcm_buf[0..got], rdp.sound.SAMPLE_RATE)? }
+                if closed { peer.close_audio()? }
+                if got < SOUND_CHUNK_BYTES { break }
+            }
+        }
         if peer.take_clipboard() is .Some(text) {
             if selection is .Some(sel) { sel.set(text) }
         }

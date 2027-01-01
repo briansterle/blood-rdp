@@ -12,6 +12,11 @@ pub linear struct Client {
     priv clip_joiner: rdp.Joiner
     priv clipboard: rdp.Clipboard
     priv copied: Option<str>
+    priv sound_channel: Option<rdp.ChannelId>
+    priv sound_joiner: rdp.Joiner
+    priv sound: rdp.Sound
+    priv sound_via_dvc: bool
+    priv sound_events: Vec<rdp.SoundEvent>
     pub session: rdp.Session
     pub screen: Screen
     /// The server's stated reason for closing, if it gave one.
@@ -75,7 +80,11 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
     let session = activate(mut link, move secured, deadline)?
     let screen = Screen.new(session.desktop)
     let clip_channel: Option<rdp.ChannelId> = .None
-    for channel in session.channels { if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) } }
+    let sound_channel: Option<rdp.ChannelId> = .None
+    for channel in session.channels {
+        if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) }
+        if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
+    }
     Client {
         link
         assembler: rdp.Assembler.new(0x100_0000)
@@ -86,6 +95,11 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
         clip_joiner: rdp.Joiner.new(rdp.MAX_CLIPBOARD_MESSAGE)
         clipboard: rdp.Clipboard.new(.Client)
         copied: .None
+        sound_channel
+        sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
+        sound: rdp.Sound.new(.Client)
+        sound_via_dvc: false
+        sound_events: []
         session
         screen
         reason: 0
@@ -189,6 +203,36 @@ pub fn Client.take_pointer(mut c: Client) -> Option<rdp.Pointer> { std.mem.take(
 /// New clipboard text from the server, if any arrived since the last call.
 pub fn Client.take_clipboard(mut c: Client) -> Option<str> { std.mem.take(mut c.copied) }
 
+/// Pending audio events decoded from `rdpsnd` or `AUDIO_PLAYBACK_DVC`.
+pub fn Client.take_sound(mut c: Client) -> Vec<rdp.SoundEvent> { std.mem.take(mut c.sound_events) }
+
+/// Confirms playback of a wave with the honest timestamp (arrival + buffered delay in ms).
+pub fn Client.confirm_sound(mut c: Client, timestamp: u16, block: u8) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    let out: Vec<Vec<u8>> = []
+    c.sound.confirm(timestamp, block, mut out)
+    for msg in out { c.send_sound_message(msg, c.sound_via_dvc) }
+    if out.len() > 0 { c.link.flush()? }
+}
+
+priv fn Client.send_sound_message(mut c: Client, msg: [u8], via_dvc: bool) {
+    if via_dvc {
+        c.pipeline.send_sound(msg, mut c.link.tx)
+    } else if c.sound_channel is .Some(channel) {
+        rdp.push_message(mut c.link.tx, c.session.sender, channel, msg)
+    }
+}
+
+priv fn Client.on_sound_message(mut c: Client, message: [u8], via_dvc: bool) {
+    c.sound_via_dvc = via_dvc
+    let out: Vec<Vec<u8>> = []
+    if (try c.sound.receive(message, mut out)) is .Ok(.Some(event)) {
+        // Send the first WaveConfirm immediately so the server can measure network RTT.
+        if event is .Wave { timestamp, block, .. } { c.sound.confirm(timestamp, block, mut out) }
+        c.sound_events.push(event)
+    }
+    for msg in out { c.send_sound_message(msg, via_dvc) }
+}
+
 /// Records local clipboard text and announces it to the server when ready.
 pub fn Client.set_clipboard(mut c: Client, text: str) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
     let .Some(channel) = c.clip_channel else { return }
@@ -218,7 +262,9 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
             }
         }
         .Data { channel, payload } if c.pipeline.carries(channel) => {
-            c.pipeline.receive(payload, mut c.screen, mut c.link.tx)?
+            let sound_msgs: Vec<Vec<u8>> = []
+            c.pipeline.receive(payload, mut c.screen, mut c.link.tx, mut sound_msgs)?
+            for msg in sound_msgs { c.on_sound_message(msg, true) }
             c.session.desktop = rdp.Desktop { width: c.screen.image.width.to_u16(), height: c.screen.image.height.to_u16() }
         }
         .Data { channel, payload } if c.clip_channel == .Some(channel) => {
@@ -228,6 +274,10 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
                 if (try c.clipboard.receive(message, mut out)) is .Ok(.Some(text)) { c.copied = .Some(text) }
                 for msg in out { rdp.push_message(mut c.link.tx, c.session.sender, channel, msg) }
             }
+        }
+        .Data { channel, payload } if c.sound_channel == .Some(channel) => {
+            let whole = try c.sound_joiner.take(payload)
+            if whole is .Ok(.Some(message)) { c.on_sound_message(message, false) }
         }
         _ => {} // other channels are not used yet
     }

@@ -75,6 +75,12 @@ pub linear struct Peer {
     priv clip_joiner: rdp.Joiner
     priv clipboard: rdp.Clipboard
     priv copied: Option<str>
+    priv sound_channel: Option<rdp.ChannelId>
+    priv sound_joiner: rdp.Joiner
+    priv sound: rdp.Sound
+    priv sound_started: bool
+    priv sound_compressed: bool
+    priv sound_plenty_since: u64
     /// True after Deactivate All while waiting for a non-pipeline client to reactivate.
     priv reactivating: bool
     pub session: rdp.Session
@@ -105,7 +111,11 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     let (width, height) = (session.desktop.width.to_u64(), session.desktop.height.to_u64())
     let pipeline = Pipeline.start(session, client, mut link.tx)
     let clip_channel: Option<rdp.ChannelId> = .None
-    for channel in session.channels { if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) } }
+    let sound_channel: Option<rdp.ChannelId> = .None
+    for channel in session.channels {
+        if channel.name == rdp.CLIPBOARD_CHANNEL { clip_channel = .Some(channel.id) }
+        if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
+    }
     let clipboard = rdp.Clipboard.new(.Server)
     if clip_channel is .Some(channel) {
         let out: Vec<Vec<u8>> = []
@@ -143,6 +153,12 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         clip_joiner: rdp.Joiner.new(rdp.MAX_CLIPBOARD_MESSAGE)
         clipboard
         copied: .None
+        sound_channel
+        sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
+        sound: rdp.Sound.new(.Server)
+        sound_started: false
+        sound_compressed: false
+        sound_plenty_since: 0
         reactivating: false
         session
         info
@@ -214,6 +230,48 @@ pub fn Peer.set_clipboard(mut p: Peer, text: str) needs { std.sys.Net, rdp.tls.S
     let .Some(channel) = p.clip_channel else { return }
     let out: Vec<Vec<u8>> = []
     p.clipboard.set_local(text, mut out)
+    for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
+    if out.len() > 0 { p.link.flush()? }
+}
+
+/// Where a picture may cost no more than this, plain sound would take too large a part of the network.
+const TIGHT: u64 = 32 * 1024
+
+/// Starts the `rdpsnd` handshake once the server has a live sound source.
+pub fn Peer.start_sound(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if p.sound_started { return }
+    let .Some(channel) = p.sound_channel else { return }
+    p.sound_started = true
+    let out: Vec<Vec<u8>> = []
+    p.sound.start(mut out)
+    for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
+    if out.len() > 0 { p.link.flush()? }
+}
+
+/// Sends one chunk of interleaved 16-bit LE stereo PCM at `src_rate` when ready and not backed up.
+/// On a slow network it goes as IMA ADPCM, a quarter of the size, if the client can play that.
+pub fn Peer.send_audio(mut p: Peer, pcm: [u8], src_rate: u32) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error } {
+    let .Some(channel) = p.sound_channel else { return }
+    if !p.sound.is_ready() || p.link.is_full() { return }
+    let now = p.clock.elapsed_ms()
+    if p.pipeline.pace.budget() is .Some(budget) && budget < TIGHT {
+        p.sound_compressed = p.sound.has_adpcm()
+        p.sound_plenty_since = now
+    } else if p.sound_compressed && now - p.sound_plenty_since >= 1500 {
+        p.sound_compressed = false
+    }
+    let out: Vec<Vec<u8>> = []
+    if !p.sound.send_pcm(pcm, src_rate, now.to_u16(), p.sound_compressed, mut out) { return }
+    for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
+    if out.len() > 0 { p.link.flush()? }
+}
+
+/// Tells the client that playback has stopped so it can clear its buffer.
+pub fn Peer.close_audio(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    let .Some(channel) = p.sound_channel else { return }
+    if !p.sound.is_ready() || p.link.is_full() { return }
+    let out: Vec<Vec<u8>> = []
+    p.sound.close_stream(mut out)
     for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
     if out.len() > 0 { p.link.flush()? }
 }
@@ -565,6 +623,17 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
             if whole is .Ok(.Some(message)) {
                 let out: Vec<Vec<u8>> = []
                 if (try p.clipboard.receive(message, mut out)) is .Ok(.Some(text)) { p.copied = .Some(text) }
+                for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
+            }
+        }
+        .Data { channel, payload } if p.sound_channel == .Some(channel) => {
+            let whole = try p.sound_joiner.take(payload)
+            if whole is .Ok(.Some(message)) {
+                let was_ready = p.sound.is_ready()
+                let out: Vec<Vec<u8>> = []
+                if (try p.sound.receive(message, mut out)) is .Ok(_) && !was_ready && p.sound.is_ready() {
+                    p.sound.send_training(p.clock.elapsed_ms().to_u16(), 0, mut out)
+                }
                 for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
             }
         }
