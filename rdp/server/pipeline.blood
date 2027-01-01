@@ -316,10 +316,11 @@ priv fn Pipeline.wrap(mut p: Pipeline, mut tx: Vec<u8>) {
     p.commands.clear()
 }
 
-/// Resets the graphics output to `size` with a fresh surface.
-fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) {
+/// Resets the graphics output to `size` with a fresh surface. Returns false if the client has yet to hear of the size
+/// another way. The pipeline still begins with it if it opens later.
+fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) -> bool {
     p.size = size
-    if !p.is_ready() { return }
+    if !p.is_ready() { return false }
     p.plain.clear()
     if p.in_frame {
         p.in_frame = false
@@ -331,6 +332,7 @@ fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) {
     p.push(.CreateSurface { surface: SURFACE, width: size.width, height: size.height })
     p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
     p.wrap(mut tx)
+    true
 }
 
 /// Whether a frame is open, with more to come.

@@ -442,9 +442,7 @@ pub fn Peer.resize(mut p: Peer, size: rdp.Desktop) needs { std.sys.Net, rdp.tls.
     p.left = 0
     p.span = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
     p.fresh = false
-    if p.pipeline.is_ready() {
-        p.pipeline.resize(size, mut p.link.tx)
-    } else {
+    if !p.pipeline.resize(size, mut p.link.tx) {
         let sender = p.session.sender
         let caps = rdp.Capabilities { width: size.width, height: size.height, surface_commands: true }
         rdp.Share.Deactivate.encode(sender, mut p.link.tx)
