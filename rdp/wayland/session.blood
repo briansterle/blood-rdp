@@ -55,9 +55,9 @@ pub fn Session.has_own_screen(s: Session) -> bool { s.is_own }
 /// Becomes readable when something happens, also on the clipboard.
 pub fn Session.fd(s: Session) -> i32 { s.line.group.fd() }
 
-/// Replaces `areas` with what changed since the last call.
-pub fn Session.changes(mut s: Session, mut areas: Vec<rdp.codec.Rect>) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
-    let result = try s.cast.changes(mut areas)
+/// Takes the newest picture, which `renew` copies.
+pub fn Session.take(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+    let result = try s.cast.take()
     if s.has_ended || result == .Err(.Ended) {
         s.begin_again()?
         fail .Resized
@@ -77,10 +77,10 @@ priv fn Session.begin_again(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } 
     s.board.offer_again(mut s.line)
 }
 
-/// Copies `areas` of the desktop into `image`, which must have its size.
-pub fn Session.grab(mut s: Session, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { rdp.cast.Sys } { s.cast.grab(areas, mut image) }
+/// Brings `image`, which must have its size, up to the picture that `take` took, and adds to `areas` what differed.
+pub fn Session.renew(mut s: Session, mut image: rdp.codec.Image, mut areas: Vec<rdp.codec.Rect>) needs { rdp.cast.Sys, std.tasks.Tasks } { s.cast.renew(mut image, mut areas) }
 
-/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+/// What the pointer looks like, if that changed since the last call. `take` notices it.
 pub fn Session.take_pointer(mut s: Session) -> Option<rdp.Pointer> needs { rdp.cast.Sys } { s.cast.take_pointer() }
 
 /// Plays `events` at once, as if they came from this machine's own keyboard and mouse.
@@ -119,7 +119,7 @@ priv fn Session.perform(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb }
 priv fn Session.flush(mut s: Session) needs { rdp.bus.Sys } fails { Error } { s.line.bus.flush() catch { _ => fail .Lost } }
 
 /// What somebody copied here since the last call. This also moves on what programs paste, and hears what else the
-/// desktop says. So call it before `changes`, and whenever `fd` is readable.
+/// desktop says. So call it before `take`, and whenever `fd` is readable.
 pub fn Session.take_clip(mut s: Session) -> Option<rdp.Clip> needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } fails { Error } {
     s.listen() catch { _ => fail .Lost }
     s.board.take_clip()

@@ -233,11 +233,12 @@ priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Op
             continue
         }
         if peer.is_open() {
+            let is_whole = screen.renew(mut image, mut later)
             for area in later { peer.mark(area) }
             later.clear()
             if peer.is_behind() {
                 peer.begin(mut areas)
-                screen.grab(areas, mut image)?
+                if !is_whole { screen.grab(areas, mut image)? }
                 begun = std.time.Timer.start()
                 totals.bytes += peer.draw(image)?
                 totals.frames += 1

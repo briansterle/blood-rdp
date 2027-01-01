@@ -15,7 +15,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, BAND = 64 };
+enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, TILE = 64, MOST_TILES = 256 };
 
 typedef struct { uint32_t x, y, w, h; } rect;
 
@@ -35,6 +35,8 @@ typedef struct cast {
     uint64_t number; /* of the last buffer */
     rect changed[MOST_RECTS];
     uint32_t changes;
+    int is_due; /* whether any tile of `due` is */
+    uint8_t due[MOST_TILES][MOST_TILES]; /* rows of tiles that may be out of date in the caller's copy */
     int has_pointer; /* 1 if the pointer changed since the last call */
     uint32_t pointer[4]; /* width, height, hot x, hot y */
     uint32_t pixels[MOST_POINTER * MOST_POINTER];
@@ -114,25 +116,6 @@ static const uint32_t *row_of(const struct pw_buffer *b, uint32_t y) {
     return (const uint32_t *)SPA_PTROFF(d->data, d->chunk->offset + (size_t)d->chunk->stride * y, uint8_t);
 }
 
-/* Notes where `b` differs from the picture before, one rectangle for each row of BAND pixels. */
-static void note_differences(cast *c, const struct pw_buffer *b) {
-    for (uint32_t top = 0; top < c->height; top += BAND) {
-        uint32_t first = UINT32_MAX, last = 0, left = c->width, right = 0;
-        for (uint32_t y = top; y < SPA_MIN(top + BAND, c->height); y++) {
-            const uint32_t *old = row_of(c->newest, y), *now = row_of(b, y);
-            if (memcmp(old, now, c->width * 4) == 0) continue;
-            first = SPA_MIN(first, y);
-            last = y;
-            uint32_t x = 0, end = c->width;
-            while (x < left && old[x] == now[x]) x++;
-            while (end > right && old[end - 1] == now[end - 1]) end--;
-            left = SPA_MIN(left, x);
-            right = SPA_MAX(right, end);
-        }
-        if (first != UINT32_MAX) note(c, left, first, right - left, last - first + 1);
-    }
-}
-
 /* While all buffers are in use, a desktop leaves out pictures, and GNOME forgets what changed in them. The numbers show
  * that. A desktop that does not count is never trusted. */
 static void count(cast *c, const struct spa_buffer *b) {
@@ -151,19 +134,13 @@ static void note_damage(cast *c, const struct pw_buffer *b) {
         return;
     }
     if (has_missed || !damage) {
-        note_differences(c, b);
+        note_all(c);
         return;
     }
     struct spa_meta_region *r;
     spa_meta_for_each(r, damage) {
         if (!spa_meta_region_is_valid(r)) break;
         int64_t x = r->region.position.x, y = r->region.position.y, w = r->region.size.width, h = r->region.size.height;
-        /* A desktop that always draws everything also says that everything changed, as GNOME does without a real
-         * monitor. Looking for what did is cheaper than to copy all of it. */
-        if (x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height) {
-            note_differences(c, b);
-            return;
-        }
         int64_t left = SPA_MAX(x, 0), top = SPA_MAX(y, 0);
         if (x + w > left && y + h > top) note(c, (uint32_t)left, (uint32_t)top, (uint32_t)(x + w - left), (uint32_t)(y + h - top));
     }
@@ -331,7 +308,7 @@ cast *rc_open(int32_t remote, uint32_t node, uint32_t width, uint32_t height, ui
 
 void rc_close(cast *c) { finish(c); }
 
-/* Readable when `rc_changes` has something to do. */
+/* Readable when `rc_take` has something to do. */
 int32_t rc_fd(cast *c) { return c->news; }
 
 static uint32_t read_locked(cast *c, const uint32_t *value) {
@@ -344,11 +321,17 @@ static uint32_t read_locked(cast *c, const uint32_t *value) {
 uint32_t rc_width(cast *c) { return read_locked(c, &c->width); }
 uint32_t rc_height(cast *c) { return read_locked(c, &c->height); }
 
-/* Writes the rectangles that changed since the last call as x, y, width, height, and returns their number, -1 if the
- * pictures ended, or -2 if they have another size now. */
-int64_t rc_changes(cast *c, uint32_t *out, size_t n) {
+/* Notes which tiles of the caller's copy `r` makes out of date. */
+static void make_due(cast *c, rect r) {
+    for (uint32_t y = r.y / TILE; y <= (r.y + r.h - 1) / TILE && y < MOST_TILES; y++)
+        for (uint32_t x = r.x / TILE; x <= (r.x + r.w - 1) / TILE && x < MOST_TILES; x++) c->due[y][x] = 1;
+    c->is_due = 1;
+}
+
+/* Takes the newest picture. Returns 0, -1 if the pictures ended, or -2 if they have another size now. */
+int32_t rc_take(cast *c) {
     eventfd_t ignored;
-    int64_t result;
+    int32_t result = 0;
     pw_thread_loop_lock(c->loop);
     (void)eventfd_read(c->news, &ignored);
     if (c->has_failed) {
@@ -360,10 +343,8 @@ int64_t rc_changes(cast *c, uint32_t *out, size_t n) {
         /* The caller copies from the picture that these changes lead to, even if a newer one comes. */
         if (c->taken && c->taken != c->newest) pw_stream_queue_buffer(c->stream, c->taken);
         c->taken = c->newest;
-        size_t count = SPA_MIN((size_t)c->changes, n / 4);
-        memcpy(out, c->changed, count * sizeof(rect));
+        for (uint32_t i = 0; i < c->changes; i++) make_due(c, c->changed[i]);
         c->changes = 0;
-        result = (int64_t)count;
     }
     pw_thread_loop_unlock(c->loop);
     return result;
@@ -377,16 +358,54 @@ static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint3
     }
 }
 
-/* Copies rectangles of the picture that `rc_changes` took to the same places in `pixels`. */
-void rc_grab(cast *c, const uint32_t *rects, size_t n, uint32_t *pixels, size_t room) {
+/* Begins to bring the caller's copy of the picture up to date, if there is anything to do. Then `rc_renew` has to follow
+ * for all rows, and `rc_renewed`. */
+int32_t rc_hold(cast *c, size_t room) {
     pw_thread_loop_lock(c->loop);
-    int is_there = !c->is_resized && c->taken && has_picture(c, c->taken->buffer) && room >= (size_t)c->width * c->height;
-    for (size_t i = 0; is_there && i + 4 <= n; i += 4) {
-        uint32_t x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
-        if (x > c->width || w > c->width - x || y > c->height || h > c->height - y) continue;
-        for (uint32_t row = y; row < y + h; row++) copy_row(pixels + (size_t)row * c->width + x, row_of(c->taken, row) + x, w, c->format);
-    }
+    if (c->is_due && !c->is_resized && c->taken && has_picture(c, c->taken->buffer) && room == (size_t)c->width * c->height
+        && c->width <= TILE * MOST_TILES && c->height <= TILE * MOST_TILES) return 1;
     pw_thread_loop_unlock(c->loop);
+    return 0;
+}
+
+/* Renews a row of tiles, the first line of which is `top`, and leaves those in `due` that differed. Several threads may
+ * do that at once for different rows, while the one that called `rc_hold` keeps the lock. */
+void rc_renew(cast *c, uint32_t top, uint32_t *pixels, size_t n) {
+    uint8_t due[MOST_TILES], *differs = c->due[top / TILE];
+    memcpy(due, differs, sizeof due);
+    memset(differs, 0, sizeof due);
+    for (uint32_t y = 0; y < n / c->width; y++) {
+        const uint32_t *from = row_of(c->taken, top + y);
+        uint32_t *to = pixels + (size_t)y * c->width, line[TILE];
+        for (uint32_t x = 0; x < c->width; x += TILE) {
+            if (!due[x / TILE]) continue;
+            uint32_t w = SPA_MIN((uint32_t)TILE, c->width - x);
+            copy_row(line, from + x, w, c->format);
+            if (memcmp(line, to + x, w * 4) == 0) continue;
+            memcpy(to + x, line, w * 4);
+            differs[x / TILE] = 1;
+        }
+    }
+}
+
+/* Ends that. Writes what changed as x, y, width, height, and returns the number of rectangles. */
+int64_t rc_renewed(cast *c, uint32_t *out, size_t n) {
+    size_t count = 0;
+    for (uint32_t y = 0; y < c->height; y += TILE) {
+        const uint8_t *differs = c->due[y / TILE];
+        for (uint32_t x = 0; x < c->width; x += TILE) {
+            if (!differs[x / TILE]) continue;
+            uint32_t end = x;
+            while (end < c->width && differs[end / TILE]) end += TILE;
+            rect r = {x, y, SPA_MIN(end, c->width) - x, SPA_MIN((uint32_t)TILE, c->height - y)};
+            if (count < n / 4) memcpy(out + count++ * 4, &r, sizeof r);
+            x = end;
+        }
+    }
+    memset(c->due, 0, sizeof c->due);
+    c->is_due = 0;
+    pw_thread_loop_unlock(c->loop);
+    return (int64_t)count;
 }
 
 /* Writes the pointer's width, height and hot spot, and its pixels with the alpha multiplied in. Returns 0 if that

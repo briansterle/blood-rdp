@@ -11,8 +11,10 @@ pub shareable extern service Sys {
     priv fn fd(c: Handle) -> i32 = "rc_fd"
     priv fn width(c: Handle) -> u32 = "rc_width"
     priv fn height(c: Handle) -> u32 = "rc_height"
-    priv fn changes(c: Handle, mut rects: [u32]) -> i64 = "rc_changes"
-    priv fn grab(c: Handle, rects: [u32], mut pixels: [u32]) = "rc_grab"
+    priv fn take(c: Handle) -> i32 = "rc_take"
+    priv fn hold(c: Handle, room: u64) -> i32 = "rc_hold"
+    priv fn renew(c: Handle, top: u32, mut pixels: [u32]) = "rc_renew"
+    priv fn renewed(c: Handle, mut rects: [u32]) -> i64 = "rc_renewed"
     priv fn pointer(c: Handle, mut head: [u32], mut pixels: [u32]) -> i32 = "rc_pointer"
 }
 
@@ -23,8 +25,8 @@ pub enum Error {
     Resized,
 }
 
-/// Most rectangles to take at once, as in the shim.
-const MAX_RECTS: u64 = 256
+/// Every second tile of a row may differ, and a picture has at most 256 by 256 tiles.
+const MAX_RECTS: u64 = 128 * 256
 
 /// What a client would like to see.
 @derive(Copy, Eq, Show)
@@ -37,9 +39,8 @@ pub struct Wish {
 /// The pictures of one monitor.
 pub linear struct Cast {
     priv handle: Handle
-    /// What the shim reports and what it is asked for, as x, y, width, height.
+    /// What the shim reports, as x, y, width, height.
     priv raw: Vec<u32>
-    priv rects: Vec<u32>
     /// Room for the largest pointer.
     priv pointer: Vec<u32>
 }
@@ -51,7 +52,7 @@ const BEGIN_MS: i32 = 5000
 /// `.None` if no pictures come from there. A screen that the desktop makes for them becomes like `wish`.
 pub fn Cast.open(remote: Option<i32>, node: u32, wish: Wish) -> Option<Cast> needs { Sys } {
     let handle = Sys.open(remote ?? -1, node, wish.size.width.to_u32(), wish.size.height.to_u32(), wish.scale, BEGIN_MS)?
-    .Some(Cast { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], pointer: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0) })
+    .Some(Cast { handle, raw: Vec.filled(MAX_RECTS * 4, 0), pointer: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0) })
 }
 
 pub fn Cast.close(move c: Cast) needs { Sys } {
@@ -64,16 +65,18 @@ pub fn Cast.size(c: Cast) -> rdp.Desktop needs { Sys } {
     rdp.Desktop { width: Sys.width(c.handle).to_u16(), height: Sys.height(c.handle).to_u16() }
 }
 
-/// Becomes readable when `changes` has something to do.
+/// Becomes readable when `take` has something to do.
 pub fn Cast.fd(c: Cast) -> i32 needs { Sys } { Sys.fd(c.handle) }
 
-/// Replaces `areas` with what changed since the last call.
-pub fn Cast.changes(mut c: Cast, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
-    areas.clear()
-    let count = Sys.changes(c.handle, mut c.raw)
-    if count == -2 { fail .Resized }
-    if count < 0 { fail .Ended }
-    for i in 0..count.to_u64() {
+/// Takes the newest picture, which `renew` copies.
+pub fn Cast.take(mut c: Cast) needs { Sys } fails { Error } {
+    let result = Sys.take(c.handle)
+    if result == -2 { fail .Resized }
+    if result < 0 { fail .Ended }
+}
+
+priv fn Cast.append(c: Cast, count: u64, mut areas: Vec<rdp.codec.Rect>) {
+    for i in 0..count {
         let at = i * 4
         areas.push(rdp.codec.Rect {
             x: c.raw[at].to_u64()
@@ -84,16 +87,15 @@ pub fn Cast.changes(mut c: Cast, mut areas: Vec<rdp.codec.Rect>) needs { Sys } f
     }
 }
 
-/// Copies `areas` of the picture that `changes` saw into `image`, which must have its size.
-pub fn Cast.grab(mut c: Cast, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } {
-    c.rects.clear()
-    for area in areas {
-        for value in [area.x, area.y, area.width, area.height] { c.rects.push(value.to_u32()) }
-    }
-    Sys.grab(c.handle, c.rects, mut image.pixels)
+/// Brings `image`, which must have its size, up to the picture that `take` took, and adds to `areas` what differed.
+pub fn Cast.renew(mut c: Cast, mut image: rdp.codec.Image, mut areas: Vec<rdp.codec.Rect>) needs { Sys, std.tasks.Tasks } {
+    if Sys.hold(c.handle, image.pixels.len()) == 0 { return }
+    let handle = c.handle
+    std.tasks.par_for_chunks_mut(mut image.pixels, image.width * rdp.codec.TILE) { i, mut rows => Sys.renew(handle, (i * rdp.codec.TILE).to_u32(), mut rows) }
+    c.append(Sys.renewed(handle, mut c.raw).to_u64(), mut areas)
 }
 
-/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+/// What the pointer looks like, if that changed since the last call. `take` notices it.
 pub fn Cast.take_pointer(mut c: Cast) -> Option<rdp.Pointer> needs { Sys } {
     let head: [u32; 4] = [0; 4]
     if Sys.pointer(c.handle, mut head, mut c.pointer) == 0 { return .None }

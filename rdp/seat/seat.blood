@@ -119,15 +119,26 @@ pub fn watch_clipboard(clip: Option<rdp.selection.SelectionWait>, waker: std.sys
     }
 }
 
-/// Replaces `areas` with what changed since the last call.
+/// Replaces `areas` with what changed since the last call, unless `renew` is to tell.
 pub fn Seat.changes(mut s: Seat, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
     if s.is_x11() { s.screens[0].changes(mut areas) catch { e => fail from_x11(e) } }
-    else { s.desktops[0].changes(mut areas) catch { e => fail from_wayland(e) } }
+    else {
+        areas.clear()
+        s.desktops[0].take() catch { e => fail from_wayland(e) }
+    }
 }
 
-/// Copies `areas` of the screen into `image`, which must have its size.
+/// Brings `image`, which must have the size of the screen, up to date, adds to `areas` what differed, and returns true.
+/// X11 screens return false, as `changes` has told what changed there, and `grab` copies it.
+pub fn Seat.renew(mut s: Seat, mut image: rdp.codec.Image, mut areas: Vec<rdp.codec.Rect>) -> bool needs { Sys, std.tasks.Tasks } {
+    if s.is_x11() { return false }
+    s.desktops[0].renew(mut image, mut areas)
+    true
+}
+
+/// Copies `areas` of an X11 screen into `image`, which must have its size.
 pub fn Seat.grab(mut s: Seat, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } fails { Error } {
-    if s.is_x11() { s.screens[0].grab(areas, mut image) catch { e => fail from_x11(e) } } else { s.desktops[0].grab(areas, mut image) }
+    if s.is_x11() { s.screens[0].grab(areas, mut image) catch { e => fail from_x11(e) } }
 }
 
 /// What the pointer looks like, if that changed since the last call. `changes` notices it.
