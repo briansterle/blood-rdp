@@ -22,6 +22,9 @@ const PROBES: u64 = 4
 @derive(Copy, Eq, Show)
 pub struct Move { pub to: Rect, pub x: u64, pub y: u64 }
 
+/// What moved. If that `is_exact`, each copy gives what the new picture has there.
+struct Found { moves: Vec<Move>, is_exact: bool }
+
 /// Scratch tables, kept between pictures so that looking for moves does not allocate.
 struct Matcher {
     /// Keys of the old rows, and a hash table from key to row, counted from 1. In both, 0 stands for none.
@@ -98,16 +101,17 @@ const LARGE: u64 = 400_000
 /// look at the result again: where several distances mix, one may read what another wrote.
 /// `sound` tells which tiles the peer has as `old` shows them.
 /// Only a `thorough` search, which costs more, finds all that a quick one may miss.
-fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: bool, sound: Sound) -> Vec<Move> needs { std.tasks.Tasks } {
+fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: bool, sound: Sound) -> Found needs { std.tasks.Tasks } {
     let moves: Vec<Move> = []
     let columns = (area.width + TILE - 1) / TILE
-    if area.height < LEAST_ROWS { return moves }
+    if area.height < LEAST_ROWS { return Found { moves, is_exact: false } }
     // Nothing can be copied while every tile is missing.
-    if !sound.tiles.contains(true) { return moves }
+    if !sound.tiles.contains(true) { return Found { moves, is_exact: false } }
     let is_large = area.width * area.height >= LARGE
     if is_large {
-        drag_moves(mut m.places, old, new, area, sound, mut moves)
-        if moves.len() > 0 || !thorough { return moves }
+        let dragged = m.places.drag_moves(old, new, area, sound)
+        if dragged.len() > 0 { return Found { moves: dragged, is_exact: true } }
+        if !thorough { return Found { moves, is_exact: false } }
     }
     let asked: u64 = columns
     for probe in 0..PROBES {
@@ -116,11 +120,11 @@ fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: b
         asked = column
         if m.distance(old, new, column_of(area, column)) is .Some(distance) {
             for i in 0..columns { push_moves(mut moves, old, new, column_of(area, i), distance) { source => sound.covers(source.x, source.y, source.width) } }
-            if moves.len() > 0 { return moves }
+            if moves.len() > 0 { return Found { moves, is_exact: false } }
         }
     }
-    if thorough && !is_large { drag_moves(mut m.places, old, new, area, sound, mut moves) }
-    moves
+    if thorough && !is_large { return Found { moves: m.places.drag_moves(old, new, area, sound), is_exact: true } }
+    Found { moves, is_exact: false }
 }
 
 priv fn column_of(area: Rect, i: u64) -> Rect { Rect { x: area.x + i * TILE, width: std.num.min(TILE, area.width - i * TILE), ..area } }

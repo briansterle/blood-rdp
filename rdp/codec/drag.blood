@@ -11,6 +11,9 @@ const SNIPPET: u64 = 24
 const MESH: u64 = 32
 /// Most places to remember. Large areas get fewer lines.
 const MOST_PLACES: u64 = 1 << 16
+/// Every how many columns are asked first, and how many of their snippets must agree so that the others need not be.
+const SPARSE: u64 = 5
+const CLEAR: u64 = 12
 /// Snippets that must agree on a distance.
 const LEAST_AGREED: u64 = 6
 /// Room to count distances in. Text has many snippets that look alike, so most of them are wrong and come up once.
@@ -170,18 +173,22 @@ priv fn count(mut ballot: Vec<u64>, vote: u64) -> u64 {
 priv fn drag_distance(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound) -> Option<(i64, i64)> needs { std.tasks.Tasks } {
     fill_table(mut p.known, old, area, sound)
     let known: [u64] = p.known
-    let columns = [area.x + i * MESH for i in 0..(area.width - SNIPPET) / MESH + 1]
-    let asked = std.tasks.par_map_dynamic(columns, 4) { x => ask_column(known, old, new, area, x) }
+    let all: Vec<u64> = [i for i in 0..(area.width - SNIPPET) / MESH + 1]
     wipe(mut p.ballot, BALLOT)
     let (best, most) = (packed(0, 0), LEAST_AGREED - 1)
-    for votes in asked {
-        for vote in votes {
-            let count = count(mut p.ballot, vote)
-            if count > most {
-                best = vote
-                most = count
+    for is_first in [true, false] {
+        let columns = [area.x + i * MESH for i in all if (i % SPARSE == SPARSE / 2) == is_first]
+        let asked = std.tasks.par_map_dynamic(columns, 2) { x => ask_column(known, old, new, area, x) }
+        for votes in asked {
+            for vote in votes {
+                let count = count(mut p.ballot, vote)
+                if count > most {
+                    best = vote
+                    most = count
+                }
             }
         }
+        if most >= CLEAR { break }
     }
     if best == packed(0, 0) { .None } else { .Some(unpacked(best)) }
 }
@@ -200,7 +207,7 @@ priv fn runs_of(old: Image, new: Image, area: Rect, y: u64, height: u64, dx: i64
     let x = area.x
     while x < end {
         let width = std.num.min(CELL, end - x)
-        let gained = gain_of(old, new, Rect { x, y, width, height }, x.to_i64() + dx, from.to_u64(), sound)
+        let gained = gain_of(old, new, Rect { x, y, width, height }, x.to_i64() + dx, from.to_u64(), gain < LEAST_GAIN, sound)
         if gained is .Some(more) { gain += more } else {
             if x - start >= LEAST_WIDTH && gain >= LEAST_GAIN { runs.push(Run { from: start, to: x }) }
             start = x + width
@@ -213,7 +220,8 @@ priv fn runs_of(old: Image, new: Image, area: Rect, y: u64, height: u64, dx: i64
 }
 
 /// How many pixels of changed rows a copy from `from_x`, `from_y` puts right, or `.None` if it would not be exact.
-priv fn gain_of(old: Image, new: Image, cell: Rect, from_x: i64, from_y: u64, sound: Sound) -> Option<u64> {
+/// They are counted only if that `matters`.
+priv fn gain_of(old: Image, new: Image, cell: Rect, from_x: i64, from_y: u64, matters: bool, sound: Sound) -> Option<u64> {
     if from_x < 0 || from_x + cell.width.to_i64() > old.width.to_i64() { return .None }
     let x = from_x.to_u64()
     if !sound.covers(x, from_y, cell.width) || !sound.covers(x, from_y + cell.height - 1, cell.width) { return .None }
@@ -221,16 +229,16 @@ priv fn gain_of(old: Image, new: Image, cell: Rect, from_x: i64, from_y: u64, so
     for i in 0..cell.height {
         let row = new.row(cell.x, cell.y + i, cell.width)
         if row != old.row(x, from_y + i, cell.width) { return .None }
-        if row != old.row(cell.x, cell.y + i, cell.width) { gain += cell.width }
+        if matters && row != old.row(cell.x, cell.y + i, cell.width) { gain += cell.width }
     }
     .Some(gain)
 }
 
-/// Appends the copies that bring what was dragged within `area` to its new place, in an order in which none reads what
+/// The copies that bring what was dragged within `area` to its new place, in an order in which none reads what
 /// another wrote.
-fn drag_moves(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound, mut moves: Vec<Move>) needs { std.tasks.Tasks } {
-    if area.width < 2 * MESH || area.height < 2 * MESH || old.width > 0xFFFF || old.height > 0xFFFF { return }
-    let .Some((dx, dy)) = drag_distance(mut p, old, new, area, sound) else { return }
+fn Places.drag_moves(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound) -> Vec<Move> needs { std.tasks.Tasks } {
+    if area.width < 2 * MESH || area.height < 2 * MESH || old.width > 0xFFFF || old.height > 0xFFFF { return [] }
+    let .Some((dx, dy)) = drag_distance(mut p, old, new, area, sound) else { return [] }
     let bands: Vec<u64> = [i for i in 0..(area.height + BAND - 1) / BAND]
     let found = std.tasks.par_map_dynamic(bands, 8) { i =>
         let y = area.y + i * BAND
@@ -256,7 +264,7 @@ fn drag_moves(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound, m
         }
         open = next
     }
-    for to in in_order(whole, dx, dy) { moves.push(Move { to, x: (to.x.to_i64() + dx).to_u64(), y: (to.y.to_i64() + dy).to_u64() }) }
+    [Move { to, x: (to.x.to_i64() + dx).to_u64(), y: (to.y.to_i64() + dy).to_u64() } for to in in_order(whole, dx, dy)]
 }
 
 /// Most copies to put in order. Small ones beyond that are not worth it.

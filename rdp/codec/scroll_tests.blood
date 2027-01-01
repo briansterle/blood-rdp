@@ -182,6 +182,7 @@ test "a large window of text is copied however it is dragged" {
         let t = showing(old)
         let sent = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
         assert old.pixels == new.pixels
+        assert t.shown.pixels == new.pixels && t.is_clean()
         assert sent < 900 * 700 / 3
     }
 }

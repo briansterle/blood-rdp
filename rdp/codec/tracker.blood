@@ -101,13 +101,46 @@ pub fn Tracker.wanted(t: Tracker, limit: u64, mut areas: Vec<Rect>) {
 /// them in this order. Only a `thorough` search, which costs more, finds what moved sideways too.
 pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, thorough: bool) -> Vec<Move> needs { std.tasks.Tasks } requires image.width == t.shown.width && image.height == t.shown.height {
     let matcher = std.mem.replace(mut t.matcher, Matcher.new())
-    let moves = matcher.moves(t.shown, image, t.shown.clip(area), thorough, Sound { tiles: [state != .Missing for state in t.states], columns: t.columns })
+    let found = matcher.moves(t.shown, image, t.shown.clip(area), thorough, Sound { tiles: [state != .Missing for state in t.states], columns: t.columns })
     t.matcher = matcher
-    for move_ in moves {
-        t.shown.shift_with(move_, mut t.line)
-        t.mark(move_.to)
+    if found.is_exact { t.take_over(found.moves, image) } else {
+        for moved in found.moves {
+            t.shown.shift_with(moved, mut t.line)
+            t.mark(moved.to)
+        }
     }
-    moves
+    found.moves
+}
+
+/// Notes that the peer makes these copies, which give what `image` has there.
+priv fn Tracker.take_over(mut t: Tracker, moves: [Move], image: Image) needs { std.tasks.Tasks } {
+    let width = image.width
+    std.tasks.par_for_chunks_mut(mut t.shown.pixels, width * TILE) { i, mut rows =>
+        let top = i * TILE
+        for moved in moves {
+            let to = moved.to
+            for y in std.num.max(to.y, top)..std.num.min(to.y + to.height, top + rows.len() / width) {
+                let at = (y - top) * width + to.x
+                let _ = std.slice.copy_from(mut rows[at..at + to.width], image.row(to.x, y, to.width))
+            }
+        }
+    }
+    for moved in moves {
+        t.mark(moved.to)
+        t.settle(moved.to)
+    }
+}
+
+/// Notes that the peer has the tiles that lie in `area` as a whole.
+priv fn Tracker.settle(mut t: Tracker, area: Rect) {
+    for row in area.y / TILE..(area.y + area.height - 1) / TILE + 1 {
+        for column in area.x / TILE..(area.x + area.width - 1) / TILE + 1 {
+            let i = row * t.columns + column
+            if t.states[i] == .Shown || t.bounds(i).intersection(area) != t.bounds(i) { continue }
+            t.states[i] = .Shown
+            t.open -= 1
+        }
+    }
 }
 
 priv fn Tracker.index(t: Tracker, tile: Rect) -> u64 { tile.y / TILE * t.columns + tile.x / TILE }
