@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD };
+enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED };
 
 typedef struct rw_event {
     uint32_t kind;
@@ -221,7 +221,15 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         out->down = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         out->locks = locks();
         break;
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: prepare(w); out->kind = EV_EXPOSED; break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+        int pw = 0, ph = 0;
+        prepare(w);
+        SDL_GetWindowSizeInPixels(w->window, &pw, &ph);
+        out->kind = EV_RESIZED;
+        out->x = pw;
+        out->y = ph;
+        break;
+    }
     case SDL_EVENT_WINDOW_EXPOSED: w->stale = true; out->kind = EV_EXPOSED; break;
     case SDL_EVENT_CLIPBOARD_UPDATE: out->kind = EV_CLIPBOARD; break;
     default: out->kind = EV_NONE; break;

@@ -1,0 +1,162 @@
+/// The Display Control dynamic virtual channel (`Microsoft::Windows::RDS::DisplayControl`, [MS-RDPEDISP]).
+///
+/// Allows a client to ask the server to change the desktop size without reconnecting.
+namespace rdp
+
+/// Dynamic virtual channel name for display control.
+pub const DISPLAY_CHANNEL: str = "Microsoft::Windows::RDS::DisplayControl"
+
+const DISPLAYCONTROL_PDU_TYPE_MONITOR_LAYOUT: u32 = 2
+const DISPLAYCONTROL_PDU_TYPE_CAPS: u32 = 5
+const DISPLAYCONTROL_HEADER_SIZE: u64 = 8
+const MONITOR_LAYOUT_SIZE: u32 = 40
+
+/// Marks the primary monitor in a layout request.
+pub const DISPLAY_MONITOR_PRIMARY: u32 = 1
+
+/// Smallest and largest monitor side allowed by [MS-RDPEDISP].
+pub const MIN_DISPLAY_SIDE: u32 = 200
+pub const MAX_DISPLAY_SIDE: u32 = 8192
+
+/// Upper bound on monitors accepted from a peer.
+const MAX_DISPLAY_MONITORS: u32 = 16
+
+/// Capabilities advertised by the server after the channel opens.
+@derive(Copy, Eq, Show)
+pub struct DisplayCaps {
+    pub max_monitors: u32
+    pub max_area_a: u32
+    pub max_area_b: u32
+}
+
+/// One monitor in a display control layout request.
+@derive(Copy, Eq, Show)
+pub struct MonitorLayout {
+    pub flags: u32
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub physical_width: u32
+    pub physical_height: u32
+    pub orientation: u32
+    pub desktop_scale: u32
+    pub device_scale: u32
+}
+
+/// Rounds a desktop side into the valid [MS-RDPEDISP] range, keeping width even as xrdp requires.
+pub fn normalize_desktop(desktop: Desktop) -> Desktop {
+    let w = std.num.clamp(desktop.width.to_u32(), MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE)
+    let even_w = w - (w % 2)
+    let h = std.num.clamp(desktop.height.to_u32(), MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE)
+    Desktop { width: even_w.to_u16(), height: h.to_u16() }
+}
+
+/// Builds a single primary monitor entry for `desktop`.
+pub fn MonitorLayout.primary(desktop: Desktop) -> MonitorLayout {
+    let size = normalize_desktop(desktop)
+    let width = size.width.to_u32()
+    let height = size.height.to_u32()
+    // Estimate physical millimeters at ~75 DPI, matching FreeRDP's X11 client.
+    let phys_w = std.num.clamp((width * 254 + 375) / 750, 10, 10000)
+    let phys_h = std.num.clamp((height * 254 + 375) / 750, 10, 10000)
+    MonitorLayout {
+        flags: DISPLAY_MONITOR_PRIMARY
+        left: 0
+        top: 0
+        width
+        height
+        physical_width: phys_w
+        physical_height: phys_h
+        orientation: 0
+        desktop_scale: 100
+        device_scale: 100
+    }
+}
+
+/// Appends a `DISPLAYCONTROL_CAPS_PDU` message to `out`.
+pub fn DisplayCaps.encode(c: DisplayCaps, mut out: Vec<u8>) {
+    out.push_u32_le(DISPLAYCONTROL_PDU_TYPE_CAPS)
+    out.push_u32_le(20)
+    out.push_u32_le(c.max_monitors)
+    out.push_u32_le(c.max_area_a)
+    out.push_u32_le(c.max_area_b)
+}
+
+/// Decodes a `DISPLAYCONTROL_CAPS_PDU` message from the server.
+pub fn DisplayCaps.decode(message: [u8]) -> DisplayCaps fails { Error } {
+    let r = Reader.new(message)
+    let kind = r.u32_le()?
+    let length = r.u32_le()?.to_u64()
+    if kind != DISPLAYCONTROL_PDU_TYPE_CAPS { fail Error.Unsupported { part: .Channel } }
+    if length < 20 || length > message.len() { fail Error.Malformed { part: .Channel } }
+    let max_monitors = r.u32_le()?
+    let max_area_a = r.u32_le()?
+    let max_area_b = r.u32_le()?
+    DisplayCaps { max_monitors, max_area_a, max_area_b }
+}
+
+/// Appends a `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` message to `out`.
+pub fn encode_monitor_layout(monitors: [MonitorLayout], mut out: Vec<u8>) {
+    let total = DISPLAYCONTROL_HEADER_SIZE + 8 + monitors.len() * MONITOR_LAYOUT_SIZE.to_u64()
+    out.push_u32_le(DISPLAYCONTROL_PDU_TYPE_MONITOR_LAYOUT)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(MONITOR_LAYOUT_SIZE)
+    out.push_u32_le(monitors.len().to_u32())
+    for m in monitors {
+        out.push_u32_le(m.flags)
+        out.push_u32_le(m.left.to_u32())
+        out.push_u32_le(m.top.to_u32())
+        out.push_u32_le(m.width)
+        out.push_u32_le(m.height)
+        out.push_u32_le(m.physical_width)
+        out.push_u32_le(m.physical_height)
+        out.push_u32_le(m.orientation)
+        out.push_u32_le(m.desktop_scale)
+        out.push_u32_le(m.device_scale)
+    }
+}
+
+/// Decodes and validates a `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` message.
+pub fn decode_monitor_layout(message: [u8]) -> Vec<MonitorLayout> fails { Error } {
+    let r = Reader.new(message)
+    let kind = r.u32_le()?
+    let length = r.u32_le()?.to_u64()
+    if kind != DISPLAYCONTROL_PDU_TYPE_MONITOR_LAYOUT { fail Error.Unsupported { part: .Channel } }
+    if length < DISPLAYCONTROL_HEADER_SIZE || length > message.len() { fail Error.Malformed { part: .Channel } }
+    let body = Reader.new(r.take(length - DISPLAYCONTROL_HEADER_SIZE)?)
+    let layout_size = body.u32_le()?
+    if layout_size != MONITOR_LAYOUT_SIZE { fail Error.Malformed { part: .Channel } }
+    let count = body.u32_le()?
+    if count > MAX_DISPLAY_MONITORS { fail Error.Malformed { part: .Channel } }
+    if count.to_u64() * MONITOR_LAYOUT_SIZE.to_u64() > body.remaining() { fail Error.Malformed { part: .Channel } }
+    let out: Vec<MonitorLayout> = []
+    for _ in 0..count {
+        let flags = body.u32_le()?
+        let left = body.u32_le()?.to_i32()
+        let top = body.u32_le()?.to_i32()
+        let width = body.u32_le()?
+        let height = body.u32_le()?
+        let physical_width = body.u32_le()?
+        let physical_height = body.u32_le()?
+        let orientation = body.u32_le()?
+        let desktop_scale = body.u32_le()?
+        let device_scale = body.u32_le()?
+        if width < MIN_DISPLAY_SIDE || width > MAX_DISPLAY_SIDE || width % 2 != 0 { fail Error.Malformed { part: .Channel } }
+        if height < MIN_DISPLAY_SIDE || height > MAX_DISPLAY_SIDE { fail Error.Malformed { part: .Channel } }
+        if orientation != 0 && orientation != 90 && orientation != 180 && orientation != 270 { fail Error.Malformed { part: .Channel } }
+        out.push(MonitorLayout {
+            flags
+            left
+            top
+            width
+            height
+            physical_width
+            physical_height
+            orientation
+            desktop_scale
+            device_scale
+        })
+    }
+    out
+}

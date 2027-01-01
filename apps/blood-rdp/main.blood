@@ -87,6 +87,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
     let client = connect(args)?
     defer client.close()
     let size = client.session.desktop
+    let requested_size = size
     let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
     defer window.close()
     let events: Vec<rdp.window.Event> = []
@@ -96,6 +97,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
     while true {
         if client.session.desktop != size {
             size = client.session.desktop
+            requested_size = size
             window.resize(size)?
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
@@ -106,15 +108,28 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
         events.clear()
         input.clear()
         window.wait(mut events)
+        let want_resize: Option<rdp.Desktop> = .None
         for event in events {
             match event {
                 .Quit => return,
                 .Input(one) => input.push(one),
+                .Resized(next) => want_resize = .Some(next),
                 .Readable | .Exposed | .Clipboard => {} // handled below and on the next turn
             }
         }
         // Input leaves before pictures are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
+        if want_resize is .Some(next) {
+            let w = next.width.to_u32()
+            let h = next.height.to_u32()
+            if w >= rdp.MIN_DISPLAY_SIDE && h >= rdp.MIN_DISPLAY_SIDE {
+                let target = rdp.normalize_desktop(next)
+                if target != requested_size {
+                    requested_size = target
+                    let _ = client.request_resize(target)?
+                }
+            }
+        }
         if events.contains(.Clipboard) {
             if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
         }

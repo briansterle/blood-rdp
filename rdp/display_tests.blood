@@ -1,0 +1,76 @@
+namespace rdp
+
+test "display caps survive the wire and reject short or wrong messages" {
+    let caps = DisplayCaps { max_monitors: 16, max_area_a: 4096, max_area_b: 2048 }
+    let wire: Vec<u8> = []
+    caps.encode(mut wire)
+    assert wire.len() == 20
+    assert DisplayCaps.decode(wire)? == caps
+
+    // Extra trailing bytes are allowed as long as the header length stays within the message.
+    let padded = wire.clone()
+    padded.push_u32_le(0)
+    assert DisplayCaps.decode(padded)? == caps
+
+    let short = try DisplayCaps.decode(wire[0..19])
+    assert short is .Err(_)
+
+    let wrong = wire.clone()
+    wrong[0] = 2
+    assert (try DisplayCaps.decode(wrong)) is .Err(_)
+}
+
+test "primary monitor layout normalizes size and survives the wire" {
+    let normalized = normalize_desktop(Desktop { width: 1365, height: 150 })
+    assert normalized == Desktop { width: 1364, height: 200 }
+
+    let clamped = normalize_desktop(Desktop { width: 9999, height: 9999 })
+    assert clamped == Desktop { width: 8192, height: 8192 }
+
+    let layout = MonitorLayout.primary(Desktop { width: 1281, height: 720 })
+    assert layout.flags == DISPLAY_MONITOR_PRIMARY
+    assert layout.width == 1280
+    assert layout.height == 720
+    assert layout.orientation == 0
+    assert layout.desktop_scale == 100
+    assert layout.device_scale == 100
+
+    let wire: Vec<u8> = []
+    encode_monitor_layout([layout], mut wire)
+    assert wire.len() == 56
+    let decoded = decode_monitor_layout(wire)?
+    assert decoded == [layout]
+}
+
+test "monitor layout decoder rejects odd width, bad size, and invalid orientation" {
+    let base = MonitorLayout.primary(Desktop { width: 1024, height: 768 })
+    let wire: Vec<u8> = []
+    encode_monitor_layout([base], mut wire)
+
+    // Odd width (offset: 8 header + 8 counts + 12 flags/left/top = 28).
+    let odd = wire.clone()
+    odd.put_u32_le(28, 1025)
+    assert (try decode_monitor_layout(odd)) is .Err(_)
+
+    // Wrong MonitorLayoutSize (offset 8).
+    let bad_struct = wire.clone()
+    bad_struct.put_u32_le(8, 36)
+    assert (try decode_monitor_layout(bad_struct)) is .Err(_)
+
+    // Unsupported orientation (offset 8 + 8 + 28 = 44).
+    let bad_orient = wire.clone()
+    bad_orient.put_u32_le(44, 45)
+    assert (try decode_monitor_layout(bad_orient)) is .Err(_)
+
+    // Truncated body.
+    assert (try decode_monitor_layout(wire[0..55])) is .Err(_)
+}
+
+test "no display control decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let body: Vec<u8> = []
+    for i in 0..tape.pick(120) {
+        body.push(if i < 16 && tape.pick(3) > 0 { tape.pick(6).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    let _ = try DisplayCaps.decode(body)
+    let _ = try decode_monitor_layout(body)
+}

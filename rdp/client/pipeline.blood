@@ -1,8 +1,11 @@
-/// The client's end of the dynamic channels, of which it uses one: the graphics pipeline.
+/// The client's end of the dynamic channels: graphics pipeline and display control.
 namespace rdp.client
 
-/// Most bytes of one message from the server.
+/// Most bytes of one graphics message from the server.
 const MAX_MESSAGE: u64 = 1 << 28
+
+/// Most bytes of one display control message from the server.
+const MAX_DISPLAY_MESSAGE: u64 = 4096
 
 linear struct Pipeline {
     priv from: rdp.Sender
@@ -16,6 +19,13 @@ linear struct Pipeline {
     priv bulk: rdp.graphics.Bulk
     priv commands: Vec<u8>
     priv canvas: Canvas
+    /// The display control channel, its server caps, and any fragmented message.
+    priv disp_channel: Option<u32>
+    priv disp_caps: Option<rdp.DisplayCaps>
+    priv disp_parts: Vec<u8>
+    priv disp_expected: u64
+    /// Latest resize asked before the server sent display control caps.
+    priv pending_resize: Option<rdp.Desktop>
 }
 
 fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
@@ -31,6 +41,11 @@ fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
         bulk: rdp.graphics.Bulk.new()
         commands: []
         canvas: Canvas.open()
+        disp_channel: .None
+        disp_caps: .None
+        disp_parts: []
+        disp_expected: 0
+        pending_resize: .None
     }
 }
 
@@ -52,17 +67,32 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
             p.answer(answer, mut tx)
         }
         .Open { channel, name } => {
-            let wanted = name == std.bytes.of_str(rdp.graphics.CHANNEL)
+            let is_graphics = name == std.bytes.of_str(rdp.graphics.CHANNEL)
+            let is_display = name == std.bytes.of_str(rdp.DISPLAY_CHANNEL)
             let answer: Vec<u8> = []
-            rdp.push_dynamic_answer(mut answer, channel, wanted)
+            rdp.push_dynamic_answer(mut answer, channel, is_graphics || is_display)
             p.answer(answer, mut tx)
-            if wanted {
+            if is_graphics {
                 p.channel = .Some(channel)
                 p.bulk = rdp.graphics.Bulk.new()
                 p.report(.Versions(rdp.graphics.offered_versions(p.canvas.has_h264())), mut tx)
+            } else if is_display {
+                p.disp_channel = .Some(channel)
+                p.disp_caps = .None
+                p.disp_parts.clear()
+                p.disp_expected = 0
             }
         }
-        .Close { channel } => if p.channel == .Some(channel) { p.channel = .None },
+        .Close { channel } => {
+            if p.channel == .Some(channel) { p.channel = .None }
+            if p.disp_channel == .Some(channel) {
+                p.disp_channel = .None
+                p.disp_caps = .None
+                p.disp_parts.clear()
+                p.disp_expected = 0
+                p.pending_resize = .None
+            }
+        }
         .First { channel, total, data } if p.channel == .Some(channel) => {
             if total > MAX_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
             p.parts.clear()
@@ -76,8 +106,50 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
             p.parts.push_bytes(data)
             p.finish_parts(mut screen, mut tx)?
         }
+        .First { channel, total, data } if p.disp_channel == .Some(channel) => {
+            if total > MAX_DISPLAY_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
+            p.disp_parts.clear()
+            p.disp_parts.push_bytes(data)
+            p.disp_expected = total
+            p.finish_display_parts(mut tx)
+        }
+        .Data { channel, data } if p.disp_channel == .Some(channel) => {
+            if p.disp_expected == 0 { return p.receive_display(data, mut tx) }
+            if p.disp_parts.len() + data.len() > p.disp_expected { fail rdp.Error.Malformed { part: .Channel } }
+            p.disp_parts.push_bytes(data)
+            p.finish_display_parts(mut tx)
+        }
         .First { .. } | .Data { .. } => {} // a channel that was turned down
     }
+}
+
+/// Asks the server to resize the desktop over DisplayControl, or remembers it until caps arrive.
+fn Pipeline.resize(mut p: Pipeline, desktop: rdp.Desktop, mut tx: Vec<u8>) -> bool {
+    let .Some(via) = p.via else { return false }
+    let .Some(channel) = p.disp_channel else { return false }
+    let .Some(caps) = p.disp_caps else {
+        p.pending_resize = .Some(desktop)
+        return false
+    }
+    if caps.max_monitors == 0 { return false }
+    let message: Vec<u8> = []
+    rdp.encode_monitor_layout([rdp.MonitorLayout.primary(desktop)], mut message)
+    rdp.push_dynamic(mut tx, p.from, via, channel, message)
+    true
+}
+
+priv fn Pipeline.finish_display_parts(mut p: Pipeline, mut tx: Vec<u8>) {
+    if p.disp_parts.len() < p.disp_expected { return }
+    let whole = std.mem.take(mut p.disp_parts)
+    p.disp_expected = 0
+    p.receive_display(whole, mut tx)
+    p.disp_parts = whole
+}
+
+priv fn Pipeline.receive_display(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) {
+    let .Ok(caps) = (try rdp.DisplayCaps.decode(message)) else { return }
+    p.disp_caps = .Some(caps)
+    if std.mem.take(mut p.pending_resize) is .Some(desktop) { let _ = p.resize(desktop, mut tx) }
 }
 
 priv fn Pipeline.answer(p: Pipeline, message: [u8], mut tx: Vec<u8>) { if p.via is .Some(via) { rdp.push_message(mut tx, p.from, via, message) } }

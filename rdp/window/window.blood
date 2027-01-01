@@ -37,6 +37,8 @@ pub enum Event {
     Exposed,
     /// The local clipboard changed.
     Clipboard,
+    /// The window changed size, in pixels.
+    Resized(rdp.Desktop),
 }
 
 pub linear struct Window {
@@ -149,6 +151,14 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) {
         }
         8 => events.push(.Exposed),
         9 => events.push(.Clipboard),
+        10 => {
+            if !events.contains(.Exposed) { events.push(.Exposed) }
+            if raw.x > 0 && raw.y > 0 && raw.x <= 65535 && raw.y <= 65535 {
+                let last = events.len()
+                if last > 0 && events[last - 1] is .Resized { events.truncate(last - 1) }
+                events.push(.Resized(rdp.Desktop { width: raw.x.to_u16(), height: raw.y.to_u16() }))
+            }
+        }
         _ => {} // events SDL sends that nothing here uses
     }
 }

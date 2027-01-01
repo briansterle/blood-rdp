@@ -197,6 +197,13 @@ pub fn Client.set_clipboard(mut c: Client, text: str) needs { std.sys.Net, rdp.t
     if out.len() > 0 { c.link.flush()? }
 }
 
+/// Asks the server to resize the desktop to `desktop` if DisplayControl is open.
+pub fn Client.request_resize(mut c: Client, desktop: rdp.Desktop) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if !c.pipeline.resize(desktop, mut c.link.tx) { return false }
+    c.link.flush()?
+    true
+}
+
 priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
     match rdp.Mcs.decode(body)? {
