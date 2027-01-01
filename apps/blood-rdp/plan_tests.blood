@@ -78,9 +78,11 @@ test "places may hold IPv6 addresses" {
 }
 
 test "a new certificate needs a reason" {
-    assert judge(.None, .None, "a") == .Yes
-    assert judge(.Some("a"), .None, "a") == .Yes
-    assert judge(.Some("a"), .None, "b") == .IfVouched
-    assert judge(.Some("a"), .Some("b"), "b") == .Yes
-    assert judge(.None, .Some("b"), "a") == .IfVouched
+    for stranger in [rdp.link.Trust.Yes, .IfVouched] {
+        assert judge(.None, .None, "a", stranger) == stranger
+        assert judge(.Some("a"), .None, "a", stranger) == .Yes
+        assert judge(.Some("a"), .None, "b", stranger) == .IfVouched
+        assert judge(.Some("a"), .Some("b"), "b", stranger) == .Yes
+        assert judge(.None, .Some("b"), "a", stranger) == .IfVouched
+    }
 }

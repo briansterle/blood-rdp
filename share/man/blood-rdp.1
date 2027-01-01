@@ -17,7 +17,8 @@ and pointer input.
 With a password, it authenticates using Network Level Authentication (NLA).
 Without one, it uses plain TLS, leaving login to the server's own screen.
 On the first connection to a server or gateway, the SHA-256 fingerprint of its
-TLS certificate is recorded; later connections fail if it changes unless
+TLS certificate is recorded. Later connections fail if it changes, and the first
+one to a gateway fails, unless
 .B \-\-replace\-pin
 names the new fingerprint or a trusted certificate authority vouches for it.
 .PP
@@ -53,7 +54,7 @@ The user's domain.
 .TP
 .BI \-\-gateway " HOST" \fR[\fB:\fIPORT\fR]
 Remote Desktop Gateway to connect through (default port: 443).
-The gateway must support WebSocket with NTLM, Basic, or a web-page token.
+It logs in with NTLM, Basic, or a web-page token, over WebSocket if the gateway has that.
 .TP
 .BI \-\-gateway\-user " NAME"
 User to log on to the gateway as, if different from the server user.
@@ -93,7 +94,8 @@ How long to keep drawing before taking
 How long connecting may take (default: 15).
 .TP
 .BI \-\-replace\-pin " SHA256"
-Accept this certificate fingerprint instead of the one recorded earlier.
+Accept this certificate fingerprint instead of the one recorded earlier, or for a
+gateway that is new.
 .TP
 .B \-\-no\-sound
 Disable sound playback.

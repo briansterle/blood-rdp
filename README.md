@@ -68,8 +68,9 @@ goes through a Remote Desktop Gateway, with the same login or with another one, 
 which it asks or takes the password from BLOOD_RDP_GATEWAY_PASSWORD. It uses WebSocket
 when the gateway offers it and falls back to the older HTTP transport otherwise, with
 NTLM, Basic or a token from the gateway's web page, which comes in an .rdp file or in
-BLOOD_RDP_GATEWAY_TOKEN. This has been tried with rdpgw, not yet with the gateway of
-Windows.
+BLOOD_RDP_GATEWAY_TOKEN. An authority that your computer trusts has to vouch for a new
+gateway, or you name its certificate with --replace-pin. This has been tried with rdpgw,
+not yet with the gateway of Windows.
 
 Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
 server, also those that your own desktop would act on, such as Alt+Tab. With
