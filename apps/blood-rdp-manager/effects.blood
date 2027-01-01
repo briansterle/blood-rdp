@@ -1,0 +1,78 @@
+/// Carries out what the state asks for, and says what came of it.
+namespace blood_rdp_manager
+
+/// The name that this app's passwords have in the system's credential store.
+priv const VAULT: str = "blood-rdp"
+
+/// Does `effect`. `folder` holds the saved list, or is `.None` if the list could not be read and
+/// must not be replaced.
+pub fn perform(effect: Effect, folder: Option<str>) -> Vec<Msg>
+    needs { Sessions, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match effect {
+        .Save(library) => match folder {
+            .Some(place) => match try save_library(place, library) {
+                .Ok(_) => [],
+                .Err(std.sys.IoError { path, kind }) => [.Trouble("The list of computers is not saved: cannot write $path ($kind).")],
+            },
+            .None => [.Trouble("The list of computers is not saved, because it could not be read when the app started.")],
+        },
+        .FindPassword { id, key } => {
+            let secret = try ui.desktop.CredentialHost.get(VAULT, key)
+            match move secret {
+                .Ok(bytes) => [.Password { id, found: .Some(bytes.into_str_lossy()) }],
+                .Err(_) => [.Password { id, found: .None }],
+            }
+        }
+        .KeepPassword { key, password } => match try ui.desktop.CredentialHost.set(VAULT, key, password) {
+            .Ok(_) => [],
+            .Err(error) => [.Trouble("The password is not saved: the system's credential store reports $error.")],
+        },
+        .ForgetPassword { key } => match try ui.desktop.CredentialHost.delete(VAULT, key) {
+            .Ok(_) | .Err(.NotFound) => [],
+            .Err(error) => [.Trouble("The old password is still saved: the system's credential store reports $error.")],
+        },
+        .Start { id, order } => match try Sessions.start(id, order) {
+            .Ok(_) => [.Poll],
+            .Err(.NoProgram) => [.Heard(Report { id, news: .Failed { reason: NO_PROGRAM } })],
+            .Err(.Failed { reason }) => [.Heard(Report { id, news: .Failed { reason } })],
+        },
+        .Stop { id } => { Sessions.stop(id); [] }
+        .Poll => {
+            let news: Vec<Msg> = [.Now(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)]
+            for report in Sessions.poll() { news.push(.Heard(report.clone())) }
+            news
+        }
+        .ReadTheme => [.SystemTheme(system_theme())],
+    }
+}
+
+/// What the app can do on this machine.
+pub fn look_around() -> Machine needs { ui.desktop.CredentialHost, std.sys.Process } {
+    let vault = (try ui.desktop.CredentialHost.get(VAULT, "probe")) is .Err(.Unsupported)
+    Machine { theme: system_theme(), vault: !vault }
+}
+
+/// Asks the system whether it is light or dark. `ui` cannot tell, so this runs the tool that
+/// comes with each system.
+pub fn system_theme() -> Option<ui.tokens.Theme> needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        // The key exists only while the system is dark.
+        let (ok, out) = ask("/usr/bin/defaults", ["read", "-g", "AppleInterfaceStyle"])
+        return .Some(if ok && out.contains("Dark") { .Dark } else { .Light })
+    }
+    let (ok, out) = ask("busctl", [
+        "--user", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme",
+    ])
+    if !ok { return .None }
+    .Some(if out.trim().ends_with("u 1") { .Dark } else { .Light })
+}
+
+/// Runs a small tool. Returns whether it succeeded, and what it printed.
+priv fn ask(program: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = move args
+    command.timeout_ns = 1_000_000_000
+    let output = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return (false, "") }
+    (output.status is .Code { code: 0 }, output.stdout.clone())
+}

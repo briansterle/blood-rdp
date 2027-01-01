@@ -1,0 +1,163 @@
+/// The window: a sidebar with the pages, and the open page under its toolbar.
+namespace blood_rdp_manager
+
+priv const SIDEBAR_W: f32 = 221.0
+priv const TOOLBAR_H: f32 = 52.0
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let skin = Skin.of(s.theme())
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let page = v.style(ui.Style { bg: .Some(skin.colors.page) })
+        v.row("main", ui.Box { style: page, ..ui.Box.fill() }) { mut v =>
+            shortcuts(mut v)
+            sidebar(mut v, s, skin)
+            let edge = v.style(ui.Style { bg: .Some(skin.colors.line) })
+            v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: edge })
+            v.col("page", ui.Box.fill()) { mut v =>
+                toolbar(mut v, s, skin)
+                if !s.notice.is_empty() { notice(mut v, s.notice, skin) }
+                match s.page {
+                    .Settings => settings_page(mut v, s, skin),
+                    _ => devices_page(mut v, s, skin),
+                }
+            }
+        }
+        if s.sheet is .Some(sheet) { draw_sheet(mut v, s, sheet, skin) }
+        if s.menu is .Some(menu) { draw_menu(mut v, s, menu, skin) }
+    }
+}
+
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'n' }, cmd, .Add)
+    v.key(.Char { ch: 'f' }, cmd, .Focus(SEARCH_ID))
+    v.key(.Char { ch: '1' }, cmd, .Go(.Favorites))
+    v.key(.Char { ch: '2' }, cmd, .Go(.Devices))
+    v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State, skin: Skin) {
+    let c = skin.colors
+    // The window buttons of macOS lie over the top of the sidebar.
+    let top: f32 = if std.os.target() is .MacOs { 52.0 } else { 14.0 }
+    let style = v.style(ui.Style { bg: .Some(c.sidebar), pad: ui.Insets { left: 10.0, top, right: 10.0, bottom: 10.0 } })
+    v.col("side", ui.Box { w: pt(SIDEBAR_W), h: .Fill, style }) { mut v =>
+        v.stack("search", ui.Box { h: pt(28.0) }) { mut v =>
+            let look = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                pad: ui.Insets { left: 28.0, top: 5.0, right: 8.0, bottom: 5.0 }
+                radius: 6.0
+                bg: .Some(c.hover)
+                border_w: 1.0
+                border: .Some(c.hover)
+                pressed_border: .Some(c.accent_ink)
+                color: .Some(if s.search.is_empty() { c.faint } else { c.text })
+            })
+            v.field("input", "Search", s.search, ui.FieldSpec { w: .Fill, h: .Fill, style: look }) { move text => .Type { field: .Search, text } }
+            v.on_key(.Escape, ui.Mods {}, .Type { field: .Search, text: "" })
+            let over = v.style(ui.Style { pad: ui.Insets { left: 7.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.row("over", ui.Box { w: pt(24.0), h: .Fill, align: .Center, style: over }) { mut v => icon(mut v, "glass", .Search, 14.0, c.soft) }
+        }
+        v.spacer("gap", .Fill, pt(18.0))
+        nav(mut v, "favorites", .Star, "Favorites", .Favorites, s.page, skin)
+        nav(mut v, "devices", .Monitor, "Devices", .Devices, s.page, skin)
+        v.spacer("rest", .Fill, .Fill)
+        nav(mut v, "settings", .Gear, "Settings", .Settings, s.page, skin)
+    }
+}
+
+priv fn nav(mut v: ui.View<Msg>, key: str, symbol: Icon, label: str, page: Page, current: Page, skin: Skin) {
+    let c = skin.colors
+    let on = page == current
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(7.0, 0.0)
+        radius: 5.0
+        bg: .Some(if on { c.accent } else { ui.Color.clear() })
+        hover_bg: .Some(if on { c.accent } else { c.hover })
+        border_w: 2.0
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(if on { c.text } else { c.accent_ink })
+    })
+    v.row(key, ui.Box { h: pt(30.0), align: .Center, gap: 8.0, style }) { mut v =>
+        v.on_click(.Go(page))
+        v.describe_label(label)
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        icon(mut v, "icon", symbol, 15.0, if on { c.on_accent } else { c.accent_ink })
+        line(mut v, "label", label, 13.0, ui.FACE_REGULAR, if on { c.on_accent } else { c.text })
+    }
+}
+
+priv fn toolbar(mut v: ui.View<Msg>, s: State, skin: Skin) {
+    let c = skin.colors
+    let style = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } })
+    v.row("bar", ui.Box { h: pt(TOOLBAR_H), align: .Center, gap: 6.0, style }) { mut v =>
+        line(mut v, "title", match s.page { .Favorites => "Favorites", .Devices => "Devices", .Settings => "Settings" }, 15.0, ui.FACE_SEMIBOLD, c.text)
+        v.describe_heading()
+        if s.page is .Settings { return }
+        let grid = s.settings.layout is .Grid
+        tool(mut v, "grid", [.Grid], "Show as grid", grid, skin)
+        v.on_click(.Arrange(.Grid))
+        v.describe_radio(grid)
+        tool(mut v, "list", [.List], "Show as list", !grid, skin)
+        v.on_click(.Arrange(.List))
+        v.describe_radio(!grid)
+        tool(mut v, "sort", [.Sort, .Down], "Sort by", false, skin)
+        opens_menu(mut v, .Sort)
+        tool(mut v, "add", [.Plus], "Add PC", false, skin)
+        v.on_click(.Add)
+    }
+}
+
+/// A toolbar button that shows only icons. The caller says what it does.
+priv fn tool(mut v: ui.View<Msg>, key: str, icons: [Icon], label: str, on: bool, skin: Skin) {
+    let c = skin.colors
+    let style = v.style(skin.ringed(ui.Style {
+        radius: 6.0
+        bg: .Some(if on { c.hover } else { ui.Color.clear() })
+        hover_bg: .Some(c.hover)
+        pressed_bg: .Some(c.press)
+    }))
+    v.row(key, ui.Box { w: pt(44.0), h: pt(28.0), align: .Center, justify: .Center, gap: 5.0, style }) { mut v =>
+        for i in 0..icons.len() {
+            v.stack_ix(i, ui.Box.hug()) { mut v => icon(mut v, "icon", icons[i], if icons[i] is .Down { 9.0 } else { 16.0 }, if on { c.text } else { c.soft }) }
+        }
+    }
+    v.describe_label(label)
+}
+
+/// A strip under the toolbar with something the user should know.
+priv fn notice(mut v: ui.View<Msg>, text: str, skin: Skin) {
+    let c = skin.colors
+    let outer = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 10.0 } })
+    v.col("notice", ui.Box { style: outer }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(c.warning.with_alpha(0.14)), radius: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 } })
+        v.row("strip", ui.Box { gap: 10.0, style }) { mut v =>
+            let ink = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(c.text) })
+            v.text("text", text, ink)
+            v.describe_live_polite()
+            close_button(mut v, "close", "Close this message", skin)
+            v.on_click(.CloseNotice)
+        }
+    }
+}
+
+priv fn close_button(mut v: ui.View<Msg>, key: str, label: str, skin: Skin) {
+    let style = v.style(skin.ringed(ui.Style { radius: 5.0, hover_bg: .Some(skin.colors.hover), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(3.0) }))
+    v.stack(key, ui.Box { w: pt(20.0), h: pt(20.0), style }) { mut v => icon(mut v, "cross", .Close, 14.0, skin.colors.soft) }
+    v.describe_label(label)
+}
+
+/// The control that opens a menu, to give it the focus again.
+pub fn State.place_of(s: State, kind: MenuKind) -> Option<ui.Id> {
+    match kind {
+        .Device { id } => s.card_of(id),
+        .Sort => .Some(PAGE_ID.child("bar").child("sort")),
+        .User => .Some(PANEL_ID.child("user").child("combo").child("input")),
+        .Group => .Some(PANEL_ID.child("tabs").child("fields").child("group").child("combo").child("input")),
+        .Size => .Some(PANEL_ID.child("tabs").child("fields").child("size").child("input")),
+        .DefaultSize => .Some(PAGE_ID.child("settings").child("all").child("display").child("box").child("size").child("box").child("choice")),
+    }
+}
+
+priv const PAGE_ID: ui.Id = ui.key("root").child("main").child("page")
+pub const SEARCH_ID: ui.Id = ui.key("root").child("main").child("side").child("search").child("input")

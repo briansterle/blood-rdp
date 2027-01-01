@@ -1,0 +1,314 @@
+/// How each message changes the state.
+namespace blood_rdp_manager
+
+/// The state after reading the saved list.
+pub fn State.open(opened: Opened, move machine: Machine) -> State {
+    let state = State { machine }
+    match opened {
+        .Ready(library) => {
+            state.settings = library.settings
+            for pc in library.computers { state.add(pc.clone()) }
+        }
+        .Damaged { kept, reason } => state.notice = "The list of computers was damaged, so this one starts empty. The old file is kept as $kept. ($reason)"
+    }
+    state
+}
+
+/// Applies `msg`. When that closes a menu or a dialog, the keyboard focus goes back to what it
+/// belongs to, because `ui` forgets it.
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let (menu, sheet) = (s.menu, s.sheet.clone())
+    change(mut s, move msg, mut cmds)
+    if s.menu is .Some(_) { return }
+    if menu is .Some(closed) && (s.sheet is .Some(_)) == (sheet is .Some(_)) {
+        if s.place_of(closed.kind) is .Some(place) { cmds.focus(place) }
+    } else if s.sheet is .None && sheet is .Some(closed) {
+        let id = closed.device() ?? s.next_id - 1 // a new computer is the last one
+        if s.card_of(id) is .Some(card) { cmds.focus(card) }
+    }
+}
+
+/// The computer that a dialog is about, if it is on the list already.
+priv fn Sheet.device(sheet: Sheet) -> Option<u64> {
+    match sheet {
+        .Editor(editor) => editor.target,
+        .Logon(logon) => .Some(logon.id),
+        .Remove { id } => .Some(id),
+        .Problem(problem) => .Some(problem.id),
+    }
+}
+
+priv fn change(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Go(page) => s.page = page,
+        .Arrange(layout) => { s.settings.layout = layout; s.save() }
+        .SortBy(sort) => { s.settings.sort = sort; s.save() }
+        .Wear(look) => { s.settings.look = look; s.save() }
+        .SetDefaultSize(size) => { s.settings.size = size; s.save() }
+        .Fold(group) => match try s.folded.index_of(group) {
+            .Ok(at) => { let _ = s.folded.try_remove(at) }
+            .Err(_) => s.folded.push(group.clone()),
+        },
+        .CloseNotice => s.notice = "",
+        .Focus(id) => cmds.focus(id),
+
+        .Connect { id } => connect(mut s, id, mut cmds),
+        .Disconnect { id } => if s.find(id) is .Some(at) && !(s.devices[at].phase is .Idle) {
+            s.devices[at].phase = .Idle
+            s.todo.push(.Stop { id })
+        },
+        .Add => s.ask(.Editor(Editor {}), mut cmds),
+        .Edit { id } => if s.find(id) is .Some(at) {
+            s.sheet = .None
+            s.ask(.Editor(Editor.of(s.devices[at])), mut cmds)
+        },
+        .Duplicate { id } => if s.find(id) is .Some(at) {
+            let pc = s.devices[at].pc
+            s.add(Computer { name: "${pc.title()} copy", favorite: false, last_connected: .None, ..pc.clone() })
+            s.save()
+        },
+        .Remove { id } => if s.find(id) is .Some(at) && s.devices[at].phase is .Idle { s.ask(.Remove { id }, mut cmds) },
+        .ToggleFavorite { id } => if s.find(id) is .Some(at) {
+            s.devices[at].pc.favorite = !s.devices[at].pc.favorite
+            s.save()
+        },
+
+        // A press also arrives as a click, which knows no spot.
+        .OpenMenu { kind, at } => if at is .Some(_) || s.menu is .None { s.menu = .Some(Menu { kind, at }) },
+        .CloseMenu => s.menu = .None,
+        .MoveCursor { down } => if s.menu is .Some(menu) {
+            s.menu = .Some(Menu { cursor: next_row(s.items(menu.kind), menu.cursor, down), ..menu })
+        },
+        .Choose(row) => if s.menu is .Some(menu) {
+            s.menu = .None
+            let items = s.items(menu.kind)
+            if row < items.len() && items[row].enabled { change(mut s, items[row].msg.clone(), mut cmds) }
+        },
+
+        .Type { field: .Search, text } => {
+            s.search = text.clone()
+            if s.page is .Settings { s.page = .Devices }
+        }
+        .Type { .. } | .TypePassword(_) | .ShowTab(_) | .SetSize(_) | .SetRemember(_) => if s.sheet.take() is .Some(sheet) {
+            s.sheet = .Some(fill(move sheet, msg))
+        },
+        .Submit => submit(mut s, mut cmds),
+        .Dismiss => close_sheet(mut s),
+
+        .Password { id, found } => if s.find(id) is .Some(at) {
+            let pc = s.devices[at].pc.clone()
+            match found {
+                .Some(password) => start(mut s, at, pc.account, password.clone()),
+                .None => s.ask(.Logon(Logon.of(s.devices[at])), mut cmds),
+            }
+        },
+        .Heard(report) => hear(mut s, report),
+        .Now(now) => s.now = now,
+        .SystemTheme(theme) => s.machine.theme = theme,
+        .Trouble(text) => s.notice = text.clone(),
+        .Poll => s.todo.push(.Poll),
+        .WindowFocused(focused) => {
+            // The user may have changed the theme while in another window.
+            if focused && !s.focused { s.todo.push(.ReadTheme) }
+            s.focused = focused
+        }
+    }
+}
+
+/// Adds a computer to the end of the list.
+priv fn State.add(mut s: State, move pc: Computer) {
+    s.devices.push(Device { id: s.next_id, pc })
+    s.next_id += 1
+}
+
+priv fn State.save(mut s: State) {
+    s.todo.push(.Save(Library { computers: [d.pc.clone() for d in s.devices], settings: s.settings }))
+}
+
+/// Opens a dialog with the cursor in its first empty field. A failure on the screen waits again.
+priv fn State.ask(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
+    if s.sheet.take() is .Some(.Problem(problem)) { s.problems.push(problem) }
+    match sheet {
+        .Editor(_) => cmds.focus(HOST_ID),
+        .Logon(logon) => cmds.focus(if logon.user.is_empty() { USER_ID } else { PASSWORD_ID }),
+        .Remove { .. } | .Problem(_) => cmds.focus(SUBMIT_ID),
+    }
+    s.sheet = .Some(sheet)
+}
+
+priv fn close_sheet(mut s: State) {
+    s.sheet = .None
+    next_problem(mut s)
+}
+
+/// Shows the failure that waited longest, unless another dialog is open. An open menu belongs to
+/// what the dialog covers, so it closes.
+priv fn next_problem(mut s: State) {
+    if s.sheet is .None && s.problems.try_remove(0) is .Some(problem) {
+        s.sheet = .Some(.Problem(problem))
+        s.menu = .None
+    }
+}
+
+/// Where a saved password is filed. It names the computer too, so that changing the address never
+/// sends a password to another machine.
+pub fn vault_key(address: Address, account: Account) -> str { "${account.text()} at ${address.host}:${address.port}" }
+
+priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = s.find(id) else { return }
+    if !(s.devices[at].phase is .Idle) { return }
+    let pc = s.devices[at].pc
+    match pc.account {
+        .Some(account) if s.machine.vault => s.todo.push(.FindPassword { id, key: vault_key(pc.address, account) }),
+        _ => s.ask(.Logon(Logon.of(s.devices[at])), mut cmds),
+    }
+}
+
+priv fn start(mut s: State, at: u64, move account: Option<Account>, move password: str) {
+    let d = s.devices[at].clone()
+    if !(d.phase is .Idle) { return }
+    s.devices[at].phase = .Connecting
+    s.todo.push(.Start { id: d.id, order: Order { address: d.pc.address, account, size: d.pc.size ?? s.settings.size, password } })
+}
+
+priv fn hear(mut s: State, report: Report) {
+    let .Some(at) = s.find(report.id) else { return }
+    if s.devices[at].phase is .Idle { return } // the user ended it first
+    match report.news {
+        .Connected => {
+            s.devices[at].phase = .Connected
+            s.devices[at].pc.last_connected = .Some(s.now)
+            s.save()
+        }
+        .Ended => s.devices[at].phase = .Idle,
+        .Failed { reason } => {
+            s.devices[at].phase = .Idle
+            s.problems.push(Problem { id: report.id, reason: reason.clone() })
+            next_problem(mut s)
+        }
+    }
+}
+
+/// The dialog with what the user typed or chose put into it.
+priv fn fill(move sheet: Sheet, msg: Msg) -> Sheet {
+    match move sheet {
+        .Editor(editor) => {
+            match msg {
+                .Type { field: .Host, text } => editor.host = text.clone(),
+                .Type { field: .User, text } => editor.user = text.clone(),
+                .Type { field: .Name, text } => editor.name = text.clone(),
+                .Type { field: .Group, text } => editor.group = text.clone(),
+                .TypePassword(change) => editor.password.edit(change),
+                .ShowTab(tab) => editor.tab = tab,
+                .SetSize(size) => editor.size = size,
+                _ => {}
+            }
+            .Editor(editor)
+        }
+        .Logon(logon) => {
+            match msg {
+                .Type { field: .User, text } => logon.user = text.clone(),
+                .TypePassword(change) => logon.password.edit(change),
+                .SetRemember(remember) => logon.remember = remember,
+                _ => {}
+            }
+            .Logon(logon)
+        }
+        other => other,
+    }
+}
+
+/// Does what the default button of the open dialog says.
+priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    match s.sheet.clone() {
+        .None => {}
+        .Some(.Editor(editor)) => if editor.ready() is .Some(pc) {
+            keep(mut s, editor, pc)
+            close_sheet(mut s)
+        },
+        .Some(.Logon(logon)) => if s.find(logon.id) is .Some(at) {
+            let account = Account.parse(logon.user)
+            if logon.remember && account is .Some(known) {
+                s.devices[at].pc.account = account.clone()
+                s.save()
+                if s.machine.vault && !logon.password.is_empty() {
+                    s.todo.push(.KeepPassword { key: vault_key(s.devices[at].pc.address, known), password: logon.password.text() })
+                }
+            }
+            close_sheet(mut s)
+            start(mut s, at, account, logon.password.text())
+        },
+        .Some(.Remove { id }) => {
+            if s.find(id) is .Some(at) && s.devices.try_remove(at) is .Some(gone) {
+                forget(mut s, gone.pc)
+                s.save()
+            }
+            close_sheet(mut s)
+        }
+        .Some(.Problem(problem)) => {
+            s.sheet = .None
+            if s.find(problem.id) is .Some(at) && advise(s.devices[at].pc, problem.reason).login {
+                s.ask(.Logon(Logon.of(s.devices[at])), mut cmds)
+            } else {
+                connect(mut s, problem.id, mut cmds)
+            }
+            next_problem(mut s)
+        }
+    }
+}
+
+/// Saves what the form holds as `pc`.
+priv fn keep(mut s: State, editor: Editor, pc: Computer) {
+    match editor.target {
+        .None => s.add(pc.clone()),
+        .Some(id) => if s.find(id) is .Some(at) {
+            let old = s.devices[at].pc.clone()
+            s.devices[at].pc = Computer { favorite: old.favorite, last_connected: old.last_connected, ..pc.clone() }
+            forget(mut s, old)
+        },
+    }
+    s.save()
+    if s.machine.vault && !editor.password.is_empty() && pc.account is .Some(account) {
+        s.todo.push(.KeepPassword { key: vault_key(pc.address, account), password: editor.password.text() })
+    }
+}
+
+/// Drops the saved password of `pc` if no entry on the list uses it.
+priv fn forget(mut s: State, pc: Computer) {
+    let .Some(account) = pc.account else { return }
+    let used = s.devices.find_index(|d| d.pc.address == pc.address && d.pc.account == pc.account) is .Some(_)
+    if s.machine.vault && !used { s.todo.push(.ForgetPassword { key: vault_key(pc.address, account) }) }
+}
+
+/// The form for changing `d`.
+pub fn Editor.of(d: Device) -> Editor {
+    Editor {
+        target: .Some(d.id)
+        host: d.pc.address.text()
+        user: if d.pc.account is .Some(account) { account.text() } else { "" }
+        name: d.pc.name.clone()
+        group: d.pc.group.clone()
+        size: d.pc.size
+    }
+}
+
+/// The computer that the form describes, or `.None` while the address is not usable.
+pub fn Editor.ready(e: Editor) -> Option<Computer> {
+    let address = Address.parse(e.host) catch { BadAddress {} => return .None }
+    .Some(Computer { address, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size })
+}
+
+pub fn Logon.of(d: Device) -> Logon {
+    Logon { id: d.id, user: if d.pc.account is .Some(account) { account.text() } else { "" } }
+}
+
+/// The next row that can be chosen, around the ends.
+priv fn next_row(items: Vec<Item>, cursor: Option<u64>, down: bool) -> Option<u64> {
+    let n = items.len()
+    let at = cursor ?? if down { n - 1 } else { 0 }
+    for _ in 0..n {
+        at = if down { (at + 1) % n } else { (at + n - 1) % n }
+        if items[at].enabled { return .Some(at) }
+    }
+    .None
+}

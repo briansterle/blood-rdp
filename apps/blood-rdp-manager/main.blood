@@ -1,0 +1,60 @@
+/// The app: its window, and the loop that carries messages between the state and the machine.
+namespace blood_rdp_manager
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Blood-RDP", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1170.0, h: 720.0 }, min: .Some(ui.Size { w: 680.0, h: 620.0 }), toolbar: .Unified { sidebar_w: SIDEBAR_W } }
+        theme: s.theme()
+        capacity: 1024
+    })
+    sh.on_change { info => .WindowFocused(info.focused) }
+    sh.every("poll", s.pace(), .Poll)
+}
+
+/// What the app reaches outside of itself.
+pub bundle Outside = { ui.WindowHost, Sessions, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Process }
+
+/// How often to look at the sessions and the clock.
+priv fn State.pace(s: State) -> std.time.Duration {
+    if s.devices.find_index(|d| d.phase is .Connecting) is .Some(_) { return std.time.millis(150) }
+    if s.devices.find_index(|d| d.phase is .Connected) is .Some(_) { return std.time.seconds(1) }
+    std.time.seconds(20)
+}
+
+priv fn run(mut state: State, folder: Option<str>) needs { Outside } {
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    while runner.next(mut state, shell, |_, s, mut v| draw(s, mut v), on) {
+        for effect in std.mem.replace(mut state.todo, []) {
+            for msg in perform(effect, folder) { let _ = runner.send(mut state, ui.app.MAIN, msg.clone(), on) }
+        }
+    }
+}
+
+/// The state to start with, and the folder to save in unless that would lose what is there.
+pub fn load(move machine: Machine) -> (State, Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = library_folder() else {
+        let state = State.open(.Ready(Library {}), machine)
+        state.notice = "HOME is not set, so there is no place for the list of computers. Changes will not be saved."
+        return (state, .None)
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    machine.folder = if !home.is_empty() && folder.starts_with("$home/") { "~${folder[home.len()..folder.len()]}" } else { folder.clone() }
+    match try open_library(folder) {
+        .Ok(opened) => (State.open(opened, machine), .Some(folder)),
+        .Err(std.sys.IoError { path, kind }) => {
+            let state = State.open(.Ready(Library {}), machine)
+            state.notice = "The list of computers cannot be read: $path ($kind). Changes will not be saved."
+            (state, .None)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, Sessions.Live } {
+        let (state, folder) = load(look_around())
+        state.todo.push(.Poll)
+        run(mut state, folder)
+        0
+    }
+}

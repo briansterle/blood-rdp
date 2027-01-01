@@ -1,0 +1,118 @@
+/// What the window derives from the state: the cards in their groups, and the rows of each menu.
+namespace blood_rdp_manager
+
+/// A heading with its cards. The computers without a group have the name "".
+pub struct Section { pub name: str, pub devices: Vec<Device> }
+
+pub fn State.find(s: State, id: u64) -> Option<u64> { s.devices.find_index(|d| d.id == id) }
+
+/// The theme to draw.
+pub fn State.theme(s: State) -> ui.tokens.Theme {
+    match s.settings.look {
+        .System => s.machine.theme ?? .Light,
+        .Light => .Light,
+        .Dark => .Dark,
+    }
+}
+
+priv fn earlier(a: Device, b: Device, sort: Sort) -> bool {
+    let (one, two) = (a.pc.last_connected ?? 0, b.pc.last_connected ?? 0)
+    if sort is .LastConnected && one != two { return one > two }
+    a.pc.title().lower() < b.pc.title().lower()
+}
+
+/// The cards of the open page that the search finds, sorted.
+pub fn State.shown(s: State) -> Vec<Device> {
+    let found = [d.clone() for d in s.devices if (d.pc.favorite || !(s.page is .Favorites)) && d.pc.matches(s.search)]
+    found.sort_by(|a, b| if earlier(a, b, s.settings.sort) { .Less } else if earlier(b, a, s.settings.sort) { .Greater } else { .Equal })
+    found
+}
+
+/// The cards under their headings: first those without a group, then the groups by name.
+pub fn State.sections(s: State) -> Vec<Section> {
+    let shown = s.shown()
+    if s.page is .Favorites { return if shown.is_empty() { [] } else { [Section { name: "", devices: shown }] } }
+    let names = distinct([d.pc.group.clone() for d in shown])
+    [Section { name: name.clone(), devices: [d.clone() for d in shown if d.pc.group == name] } for name in names]
+}
+
+/// `texts` sorted, each once.
+priv fn distinct(move texts: Vec<str>) -> Vec<str> {
+    texts.sort()
+    let out: Vec<str> = []
+    for text in texts {
+        if out.is_empty() || out[out.len() - 1] != text { out.push(text.clone()) }
+    }
+    out
+}
+
+pub fn State.groups(s: State) -> Vec<str> { distinct([d.pc.group.clone() for d in s.devices if !d.pc.group.is_empty()]) }
+
+/// The user names in use, to choose from for another computer.
+pub fn State.users(s: State) -> Vec<str> {
+    let users: Vec<str> = []
+    for d in s.devices {
+        if d.pc.account is .Some(account) { users.push(account.text()) }
+    }
+    distinct(move users)
+}
+
+priv const SIZES: [Size; 9] = [
+    Size { width: 1024, height: 768 }, Size { width: 1280, height: 720 }, Size { width: 1280, height: 800 },
+    Size { width: 1440, height: 900 }, Size { width: 1600, height: 900 }, Size { width: 1920, height: 1080 },
+    Size { width: 1920, height: 1200 }, Size { width: 2560, height: 1440 }, Size { width: 3840, height: 2160 },
+]
+
+/// The sizes to offer, with `current` among them even if the file holds an unusual one.
+priv fn sizes_with(current: Size) -> Vec<Size> {
+    let sizes = [size for size in SIZES]
+    if !sizes.contains(current) { sizes.push(current) }
+    sizes
+}
+
+pub fn size_label(size: Size) -> str { "${size.width} × ${size.height}" }
+
+/// The name of a shortcut with the platform's command key.
+pub fn chord(key: str) -> str { if std.os.target() is .MacOs { "⌘$key" } else { "Ctrl+$key" } }
+
+/// The rows of a menu.
+pub fn State.items(s: State, kind: MenuKind) -> Vec<Item> {
+    match kind {
+        .Device { id } => if s.find(id) is .Some(at) { device_items(s.devices[at]) } else { [] },
+        .Sort => [
+            Item { label: "Name", msg: .SortBy(.Name), checked: s.settings.sort is .Name },
+            Item { label: "Last Connected", msg: .SortBy(.LastConnected), checked: s.settings.sort is .LastConnected },
+        ],
+        .User => choices(.User, "Ask when required", s.users()),
+        .Group => choices(.Group, "Saved Devices", s.groups()),
+        .Size => size_items(s),
+        .DefaultSize => [Item { label: size_label(size), msg: .SetDefaultSize(size), checked: size == s.settings.size } for size in sizes_with(s.settings.size)],
+    }
+}
+
+priv fn device_items(d: Device) -> Vec<Item> {
+    let id = d.id
+    [
+        if d.phase is .Idle { Item { label: "Connect", msg: .Connect { id } } } else { Item { label: "Disconnect", msg: .Disconnect { id } } },
+        Item { label: "Edit…", msg: .Edit { id }, shortcut: chord("E"), line: true },
+        Item { label: "Duplicate", msg: .Duplicate { id }, shortcut: chord("D") },
+        Item { label: if d.pc.favorite { "Remove from Favorites" } else { "Add to Favorites" }, msg: .ToggleFavorite { id }, shortcut: chord("T") },
+        Item { label: "Delete…", msg: .Remove { id }, enabled: d.phase is .Idle, line: true },
+    ]
+}
+
+/// Rows that fill `field` with one of `texts`, after one that empties it.
+priv fn choices(field: Field, empty: str, texts: Vec<str>) -> Vec<Item> {
+    let items = [Item { label: empty.clone(), msg: .Type { field, text: "" } }]
+    for text in texts { items.push(Item { label: text.clone(), msg: .Type { field, text: text.clone() }, line: items.len() == 1 }) }
+    items
+}
+
+priv fn size_items(s: State) -> Vec<Item> {
+    let .Some(.Editor(editor)) = s.sheet else { return [] }
+    let items = [Item { label: "Default (${size_label(s.settings.size)})", msg: .SetSize(.None), checked: editor.size is .None }]
+    for size in sizes_with(editor.size ?? s.settings.size) {
+        items.push(Item { label: size_label(size), msg: .SetSize(.Some(size)), checked: editor.size == .Some(size), line: items.len() == 1 })
+    }
+    items
+}

@@ -1,0 +1,50 @@
+/// The page with the settings of the app.
+namespace blood_rdp_manager
+
+priv fn settings_page(mut v: ui.View<Msg>, s: State, skin: Skin) {
+    v.scroll("settings", ui.Box.fill()) { mut v =>
+        v.col("all", ui.Box { gap: 22.0, pad: ui.Insets { left: MARGIN, top: 10.0, right: MARGIN, bottom: MARGIN } }) { mut v =>
+            part(mut v, "looks", "Personalization", skin) { mut v =>
+                let chosen = match s.settings.look { .System => 0, .Light => 1, .Dark => 2 }
+                setting(mut v, "theme", "Theme", if s.machine.theme is .None { "This system does not say whether it is light or dark, so System means light." } else { "System follows the theme of your desktop." }, skin) { mut v =>
+                    segments(mut v, "choice", ["System", "Light", "Dark"], chosen, 76.0, skin) { i => .Wear(match i { 0 => .System, 1 => .Light, _ => .Dark }) }
+                }
+            }
+            part(mut v, "display", "Display", skin) { mut v =>
+                setting(mut v, "size", "Default resolution", "For every PC that has no resolution of its own.", skin) { mut v =>
+                    v.col("box", ui.Box { w: pt(170.0) }) { mut v => pop_up(mut v, "choice", "Default resolution", size_label(s.settings.size), .DefaultSize, skin) }
+                }
+            }
+            part(mut v, "data", "Your data", skin) { mut v =>
+                setting(mut v, "list", "Saved PCs", "${s.machine.folder}/computers.json", skin) { mut _v => }
+                setting(mut v, "passwords", "Passwords", if s.machine.vault { "Kept in the credential store of your system, and only if you ask for it." } else { "Never saved. Blood-RDP asks for the password each time." }, skin) { mut _v => }
+            }
+        }
+    }
+}
+
+/// A heading with a box of settings under it.
+@inline
+priv fn part(mut v: ui.View<Msg>, key: str, title: str, skin: Skin, body: |mut ui.View<Msg>| -> ()) {
+    let c = skin.colors
+    v.col(key, ui.Box { gap: 8.0, max_w: 640.0 }) { mut v =>
+        words(mut v, "title", title, 15.0, ui.FACE_BOLD, c.text)
+        v.describe_heading()
+        let style = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c.page, c.text, 0.04)), radius: 9.0, pad: ui.Insets.xy(14.0, 4.0) })
+        v.col("box", ui.Box { style }) { mut v => body(mut v) }
+    }
+}
+
+/// A setting with its explanation on the left and its control on the right.
+@inline
+priv fn setting(mut v: ui.View<Msg>, key: str, title: str, text: str, skin: Skin, control: |mut ui.View<Msg>| -> ()) {
+    let c = skin.colors
+    v.row(key, ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            line(mut v, "title", title, 13.0, ui.FACE_MEDIUM, c.text)
+            let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.soft) })
+            v.text("text", text, small)
+        }
+        control(mut v)
+    }
+}

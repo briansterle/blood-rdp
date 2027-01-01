@@ -1,0 +1,197 @@
+/// Running remote sessions. The live layer starts one `blood-rdp` process for each. Only this file
+/// knows that, so sessions can move into this process later.
+namespace blood_rdp_manager
+
+/// What a session needs to start.
+@derive(Eq)
+pub struct Order {
+    pub address: Address
+    pub account: Option<Account>
+    pub size: Size
+    /// Empty lets the computer ask for it on its own logon screen.
+    pub password: str
+}
+
+@derive(Eq, Show)
+pub enum StartError {
+    /// The `blood-rdp` program is neither beside this one nor on `PATH`.
+    NoProgram
+    Failed { reason: str }
+}
+
+/// News of a session. After `Ended` or `Failed` it is gone.
+@derive(Eq, Show)
+pub enum News {
+    Connected
+    Ended
+    Failed { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct Report { pub id: u64, pub news: News }
+
+pub service Sessions {
+    /// Starts session `id`, which must not be running.
+    fn start(id: u64, order: Order) fails { StartError }
+    /// What happened since the last call. Never waits.
+    fn poll() -> Vec<Report>
+    /// Ends session `id`, if it is running, without a report.
+    fn stop(id: u64)
+}
+
+/// Starts each line on stderr that explains why the program stops.
+priv const COMPLAINT: str = "blood-rdp: "
+
+priv struct Running {
+    priv id: u64
+    priv child: std.sys.IoChild
+    /// What it wrote to stderr after the last finished line.
+    priv unread: std.bytes.Bytes
+    /// The last problem it reported.
+    priv complaint: str
+}
+
+/// Sessions as child processes. They outlive this program, as the windows they are.
+pub layer Sessions.Live: Sessions needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let running: Shared<Mutex<Vec<Running>>> = Shared.new_mutex(Vec.new<Running>())
+    defer let_go(move running)
+
+    fn start(id: u64, order: Order) fails { StartError } {
+        let .Some(program) = session_program() else { fail .NoProgram }
+        let command = std.sys.command(program)
+        command.args = session_args(order)
+        command.env = .Some(session_env(order.password))
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true }
+        let child = std.sys.spawn_io(command, options) catch {
+            std.sys.IoError { kind, .. } => fail .Failed { reason: "cannot start $program: $kind" }
+        }
+        running.with_mutex { mut all => all.push(Running { id, child, unread: std.bytes.Bytes.new(), complaint: "" }) }
+    }
+
+    fn poll() -> Vec<Report> {
+        running.with_mutex { mut all =>
+            let news: Vec<Report> = []
+            for _ in 0..all.len() {
+                let .Some(one) = all.try_remove(0) else { break }
+                if listen(mut one) { news.push(Report { id: one.id, news: .Connected }) }
+                if (one.child.try_wait() ?? .Some(.Unknown)) is .Some(exit) {
+                    let _ = listen(mut one) // the last words
+                    news.push(Report { id: one.id, news: finish(move one, exit) })
+                } else {
+                    all.push(move one)
+                }
+            }
+            news
+        }
+    }
+
+    fn stop(id: u64) {
+        running.with_mutex { mut all =>
+            if all.find_index(|one| one.id == id) is .Some(at) {
+                if all.try_remove(at) is .Some(one) {
+                    let Running { child, .. } = move one
+                    child.abort()
+                }
+            }
+        }
+    }
+}
+
+priv fn let_go(move running: Shared<Mutex<Vec<Running>>>) needs { std.sys.Process } {
+    running.release_mutex_with { move all =>
+        all.drain_with { move one =>
+            let Running { child, .. } = move one
+            match move child.detach() {
+                .Ok(_) => {},
+                .Err(std.sys.IoDetachError { child, .. }) => child.abort(),
+            }
+        }
+    }
+}
+
+/// The session program: beside this one, or else on `PATH`.
+priv fn session_program() -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let here = std.sys.Process.self_path() ?? ""
+    let beside = std.path.join(std.path.parent(here) ?? ".", "blood-rdp${std.os.EXE_SUFFIX}")
+    if !here.is_empty() && (std.sys.Fs.exists(beside) ?? false) { return .Some(beside) }
+    std.sys.which("blood-rdp", .BinaryOnly)
+}
+
+/// The command line for `order`. It never holds the password.
+priv fn session_args(order: Order) -> Vec<str> {
+    let args = [order.address.host.clone(), "--port", "${order.address.port}", "--size", order.size.text()]
+    if order.account is .Some(account) {
+        args.push("-u")
+        args.push(account.user.clone())
+        if !account.domain.is_empty() {
+            args.push("-d")
+            args.push(account.domain.clone())
+        }
+    }
+    args
+}
+
+/// This program's environment, and the password for the session alone.
+priv fn session_env(password: str) -> Vec<str> needs { std.sys.Env } {
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "BLOOD_RDP_PASSWORD"]
+    if !password.is_empty() { env.push("BLOOD_RDP_PASSWORD=$password") }
+    env
+}
+
+/// Reads what the program wrote, without waiting. Returns whether it says that it connected.
+priv fn listen(mut one: Running) -> bool {
+    while (one.child.read_stderr_within(mut one.unread, 0) ?? 0) > 0 {}
+    let connected = false
+    while std.bytes.find_byte_opt(one.unread.view_of(), '\n') is .Some(end) {
+        let line = std.text.from_utf8_lossy(one.unread.view_of()[0..end])
+        one.unread.consume(end + 1)
+        if line.starts_with("connected in ") { connected = true }
+        if line.starts_with(COMPLAINT) { one.complaint = line[COMPLAINT.len()..line.len()].clone() }
+    }
+    connected
+}
+
+priv fn finish(move one: Running, exit: std.sys.Exit) -> News needs { std.sys.Process } {
+    let Running { child, complaint, .. } = move one
+    child.close_exit() catch { std.sys.IoError { .. } => exit } // the exit is known already
+    match exit {
+        .Code { code: 0 } => .Ended,
+        .Code { code } => .Failed { reason: if complaint.is_empty() { "blood-rdp stopped with status $code" } else { complaint } },
+        .Signal { number } => .Failed { reason: "blood-rdp was ended by signal $number" },
+        .Unknown => .Failed { reason: "blood-rdp stopped" },
+    }
+}
+
+/// Drives the sessions of `Sessions.Memory`.
+pub service SessionsControl {
+    /// The orders so far.
+    fn orders() -> Vec<Order>
+    /// Queues news for the next `poll`.
+    fn report(id: u64, move news: News)
+    /// Makes the next `start` fail.
+    fn refuse(move error: StartError)
+    fn stopped() -> Vec<u64>
+}
+
+priv struct Script { priv orders: Vec<Order>, priv news: Vec<Report>, priv refusal: Option<StartError>, priv stopped: Vec<u64> }
+
+priv fn drop_script(move script: Shared<Mutex<Script>>) { script.release_mutex() }
+
+/// Sessions that exist only in a test.
+pub layer Sessions.Memory: Sessions, SessionsControl {
+    let script: Shared<Mutex<Script>> = Shared.new_mutex(Script { orders: [], news: [], refusal: .None, stopped: [] })
+    defer drop_script(move script)
+
+    fn start(id: u64, order: Order) fails { StartError } {
+        script.with_mutex { mut s =>
+            if s.refusal.take() is .Some(error) { fail error }
+            s.orders.push(order.clone())
+        }
+    }
+    fn poll() -> Vec<Report> { script.with_mutex { mut s => std.mem.replace(mut s.news, []) } }
+    fn stop(id: u64) { script.with_mutex { mut s => s.stopped.push(id) } }
+    fn orders() -> Vec<Order> { script.with_mutex { mut s => s.orders.clone() } }
+    fn report(id: u64, move news: News) { script.with_mutex { mut s => s.news.push(Report { id, news }) } }
+    fn refuse(move error: StartError) { script.with_mutex { mut s => s.refusal = .Some(error) } }
+    fn stopped() -> Vec<u64> { script.with_mutex { mut s => s.stopped.clone() } }
+}

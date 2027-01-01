@@ -1,0 +1,212 @@
+/// The dialogs in front of the window, and its menus.
+namespace blood_rdp_manager
+
+priv const SHEET_W: f32 = 470.0
+priv const FORM_LABEL_W: f32 = 112.0
+priv const FORM_FIELD_W: f32 = 270.0
+
+priv const PANEL_ID: ui.Id = ui.key("root").child("sheet").child("center").child("panel")
+pub const HOST_ID: ui.Id = PANEL_ID.child("host").child("input")
+pub const USER_ID: ui.Id = PANEL_ID.child("user").child("input")
+pub const PASSWORD_ID: ui.Id = PANEL_ID.child("password").child("input")
+pub const SUBMIT_ID: ui.Id = PANEL_ID.child("buttons").child("submit")
+
+priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
+    let c = skin.colors
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.32)) })
+    v.stack("sheet", ui.Box { style: scrim, ..ui.Box.fill() }) { mut v =>
+        v.col("center", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
+            let width = match sheet { .Editor(_) | .Logon(_) => SHEET_W, _ => 420.0 }
+            let style = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(c.panel), radius: 11.0, border_w: 1.0, border: .Some(c.field_line)
+                pad: ui.Insets.all(20.0), shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.35
+            })
+            v.col("panel", ui.Box { w: pt(width), gap: 8.0, style }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                v.key(.Enter, ui.Mods {}, .Submit)
+                match sheet {
+                    .Editor(editor) => editor_form(mut v, s, editor, skin),
+                    .Logon(logon) => logon_form(mut v, s, logon, skin),
+                    .Remove { id } => remove_question(mut v, s, id, skin),
+                    .Problem(problem) => problem_report(mut v, s, problem, skin),
+                }
+            }
+        }
+    }
+}
+
+priv fn heading_and_text(mut v: ui.View<Msg>, title: str, text: str, skin: Skin) {
+    let bold = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_BOLD), color: .Some(skin.colors.text) })
+    v.text("title", title, bold)
+    v.describe_heading()
+    if text.is_empty() { return }
+    let plain = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(skin.colors.text) })
+    v.text("text", text, plain)
+}
+
+/// The buttons of a dialog, with the default one last. `extra` goes to the left.
+priv fn buttons(mut v: ui.View<Msg>, submit: str, enabled: bool, skin: Skin, extra: || -> Option<(str, Msg)>) {
+    v.row("buttons", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if extra() is .Some((label, msg)) {
+            push(mut v, "extra", label, .Plain, true, skin, msg.clone())
+            v.on_key(.Enter, ui.Mods {}, msg)
+        }
+        v.spacer("rest", .Fill, pt(1.0))
+        push(mut v, "cancel", "Cancel", .Plain, true, skin, .Dismiss)
+        v.on_key(.Enter, ui.Mods {}, .Dismiss)
+        push(mut v, "submit", submit, .Default, enabled, skin, .Submit)
+    }
+}
+
+/// A line of a form: a label on the left and what `field` draws on the right.
+@inline
+priv fn form_row(mut v: ui.View<Msg>, key: str, label: str, skin: Skin, field: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(skin.colors.text) })
+        v.text_box("label", "$label:", pt(FORM_LABEL_W), .Hug, style)
+        field(mut v)
+        v.spacer("rest", pt(36.0), pt(1.0))
+    }
+}
+
+priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
+    let c = skin.colors
+    let adding = e.target is .None
+    heading_and_text(mut v, if adding { "Add PC" } else { "Edit PC" }, "", skin)
+    v.spacer("gap", .Fill, pt(4.0))
+    form_row(mut v, "host", "PC name", skin) { mut v => entry(mut v, Blank { field: .Host, label: "PC name", hint: "Host name or IP address", value: e.host.clone() }, skin) }
+    form_row(mut v, "user", "Credentials", skin) { mut v => combo(mut v, Blank { field: .User, label: "User name", hint: "Ask when required", value: e.user.clone() }, .User, s.users().len(), skin) }
+    if s.machine.vault && Account.parse(e.user) is .Some(_) {
+        form_row(mut v, "password", "Password", skin) { mut v => password_entry(mut v, if adding { "Ask when required" } else { "Unchanged" }, e.password, skin) }
+    }
+    v.spacer("gap2", .Fill, pt(2.0))
+    // The tabs sit on the upper edge of the box with their fields.
+    v.stack("tabs", ui.Box { h: pt(128.0) }) { mut v =>
+        v.col("back", ui.Box.fill()) { mut v =>
+            v.spacer("half", .Fill, pt(12.0))
+            let well = v.style(ui.Style { radius: 7.0, bg: .Some(c.well), border_w: 1.0, border: .Some(c.line.scale_alpha(0.7)) })
+            v.rect("well", ui.Box { w: .Fill, h: .Fill, style: well })
+        }
+        v.row("strip", ui.Box { justify: .Center }) { mut v =>
+            segments(mut v, "tab", ["General", "Display"], if e.tab is .General { 0 } else { 1 }, 92.0, skin) { i => .ShowTab(if i == 0 { .General } else { .Display }) }
+        }
+        v.col("fields", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 42.0, right: 0.0, bottom: 0.0 }, ..ui.Box.fill() }) { mut v =>
+            match e.tab {
+                .General => {
+                    form_row(mut v, "name", "Friendly name", skin) { mut v => entry(mut v, Blank { field: .Name, label: "Friendly name", hint: "Optional", value: e.name.clone() }, skin) }
+                    form_row(mut v, "group", "Group", skin) { mut v => combo(mut v, Blank { field: .Group, label: "Group", hint: "Saved Devices", value: e.group.clone() }, .Group, s.groups().len(), skin) }
+                }
+                .Display => form_row(mut v, "size", "Resolution", skin) { mut v =>
+                    pop_up(mut v, "input", "Resolution", if e.size is .Some(size) { size_label(size) } else { "Default (${size_label(s.settings.size)})" }, .Size, skin)
+                },
+            }
+        }
+    }
+    buttons(mut v, if adding { "Add" } else { "Save" }, e.ready() is .Some(_), skin) { .None }
+}
+
+priv fn logon_form(mut v: ui.View<Msg>, s: State, logon: Logon, skin: Skin) {
+    let .Some(at) = s.find(logon.id) else { return }
+    let pc = s.devices[at].pc
+    heading_and_text(mut v, "Enter Your Credentials", "They will be used to connect to ${pc.title()}.", skin)
+    v.spacer("gap", .Fill, pt(4.0))
+    form_row(mut v, "user", "User name", skin) { mut v => entry(mut v, Blank { field: .User, label: "User name", hint: "user, DOMAIN\\user or user@domain", value: logon.user.clone() }, skin) }
+    form_row(mut v, "password", "Password", skin) { mut v => password_entry(mut v, "", logon.password, skin) }
+    if s.machine.vault || pc.account is .None {
+        v.row("keep", ui.Box { pad: ui.Insets { left: FORM_LABEL_W + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            tick(mut v, "remember", if s.machine.vault { "Save user name and password" } else { "Save user name" }, logon.remember, skin, .SetRemember(!logon.remember))
+        }
+    }
+    buttons(mut v, "Continue", true, skin) { .None }
+}
+
+priv fn remove_question(mut v: ui.View<Msg>, s: State, id: u64, skin: Skin) {
+    let .Some(at) = s.find(id) else { return }
+    heading_and_text(mut v, "Delete “${s.devices[at].pc.title()}”?", "This takes the PC off your list. Nothing changes on the PC itself.", skin)
+    buttons(mut v, "Delete", true, skin) { .None }
+}
+
+priv fn problem_report(mut v: ui.View<Msg>, s: State, problem: Problem, skin: Skin) {
+    let .Some(at) = s.find(problem.id) else { return }
+    let advice = advise(s.devices[at].pc, problem.reason)
+    heading_and_text(mut v, advice.title, advice.text, skin)
+    let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(skin.colors.soft) })
+    v.text("reason", "Details: ${problem.reason}", small)
+    buttons(mut v, "Try Again", true, skin) { .Some(("Edit PC…", .Edit { id: problem.id })) }
+}
+
+priv const ROW_H: f32 = 24.0
+priv const LINE_H: f32 = 9.0
+priv const MENU_PAD: f32 = 5.0
+
+priv fn draw_menu(mut v: ui.View<Msg>, s: State, menu: Menu, skin: Skin) {
+    let c = skin.colors
+    let items = s.items(menu.kind)
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let (width, height): (f32, f32) = (150.0, 2.0 * MENU_PAD + ROW_H * items.len().to_f32())
+    for item in items {
+        let shortcut = if item.shortcut.is_empty() { 0.0 } else { v.measure_text(item.shortcut, font) + 28.0 }
+        width = std.f32.max(width, v.measure_text(item.label, font) + shortcut + 46.0)
+        if item.line { height += LINE_H }
+    }
+    width = std.f32.min(width, 340.0)
+    let window = v.vp()
+    let at = menu.at ?? Spot { x: (window.w - width) / 2.0, y: (window.h - height) / 2.0 }
+    let x = std.f32.max(8.0, std.f32.min(at.x, window.w - width - 8.0))
+    let y = std.f32.max(8.0, std.f32.min(at.y, window.h - height - 8.0))
+
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("menu", ui.Box { style: cover, ..ui.Box.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.key(.Up, ui.Mods {}, .MoveCursor { down: false })
+        v.key(.Down, ui.Mods {}, .MoveCursor { down: true })
+        if menu.cursor is .Some(row) {
+            v.key(.Enter, ui.Mods {}, .Choose(row))
+            v.key(.Space, ui.Mods {}, .Choose(row))
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.col("place", ui.Box { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, ..ui.Box.fill() }) { mut v =>
+            let style = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(c.menu), radius: 7.0, border_w: 1.0, border: .Some(c.field_line)
+                pad: ui.Insets.all(MENU_PAD), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.28
+            })
+            v.col("rows", ui.Box { w: pt(width), h: pt(height), style }) { mut v =>
+                for i in 0..items.len() {
+                    let shortcut_w = if items[i].shortcut.is_empty() { 0.0 } else { v.measure_text(items[i].shortcut, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 5.0 }
+                    let label_w = width - 2.0 * MENU_PAD - 2.0 - 15.0 - 17.0 - shortcut_w
+                    if items[i].line { section_line(mut v, i, skin) }
+                    menu_row(mut v, i, items[i], label_w, menu.cursor == .Some(i), skin)
+                }
+            }
+        }
+    }
+}
+
+priv fn section_line(mut v: ui.View<Msg>, i: u64, skin: Skin) {
+    v.row_at("line", i, ui.Box { h: pt(LINE_H), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(skin.colors.field_line) })
+        v.rect("line", ui.Box { w: .Fill, h: pt(1.0), style })
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, i: u64, item: Item, width: f32, on: bool, skin: Skin) {
+    let c = skin.colors
+    let ink = if on { c.on_accent } else if item.enabled { c.text } else { c.faint }
+    let style = v.style(ui.Style {
+        radius: 5.0
+        bg: .Some(if on { c.accent } else { ui.Color.clear() })
+        hover_bg: .Some(if on { c.accent } else if item.enabled { c.press } else { ui.Color.clear() })
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 9.0, bottom: 0.0 }
+    })
+    v.row_ix(i, ui.Box { h: pt(ROW_H), align: .Center, gap: 5.0, style }) { mut v =>
+        if item.enabled { v.on_click(.Choose(i)) } else { v.describe(ui.DISABLED, "") }
+        v.describe_label(item.label)
+        v.stack("check", ui.Box { w: pt(12.0), h: pt(12.0) }) { mut v => if item.checked { icon(mut v, "mark", .Check, 12.0, ink) } }
+        clipped(mut v, "label", item.label, width, 13.0, ui.FACE_REGULAR, ink)
+        if !item.shortcut.is_empty() { words(mut v, "shortcut", item.shortcut, 12.0, ui.FACE_REGULAR, if on { c.on_accent } else { c.soft }) }
+    }
+}

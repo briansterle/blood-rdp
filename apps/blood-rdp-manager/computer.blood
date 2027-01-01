@@ -1,0 +1,143 @@
+/// A computer on the list, and the small values it is made of. Each has one text form, which is
+/// both what the user types and what the saved file holds.
+namespace blood_rdp_manager
+
+pub const DEFAULT_PORT: u16 = 3389
+
+/// Where a computer answers, typed as `host`, `host:port` or `[ipv6]:port`.
+@derive(Eq, Show)
+pub struct Address { pub host: str, pub port: u16 = DEFAULT_PORT }
+
+@derive(Copy, Eq, Show)
+pub struct BadAddress {}
+
+pub fn Address.parse(typed: str) -> Address fails { BadAddress } {
+    let text = typed.trim()
+    let port = DEFAULT_PORT
+    // More than one colon and no brackets is an IPv6 address alone.
+    if text.starts_with("[") || text.split(":").len() == 2 {
+        let split = try text.rsplit_once(if text.starts_with("[") { "]:" } else { ":" })
+        if split is .Ok(parts) {
+            let number = std.num.parse_u64(parts.after) ?? 0
+            if number == 0 || number > 65535 { fail BadAddress {} }
+            port = number.to_u16()
+            text = parts.before.clone()
+        }
+    }
+    let host = text.trim_matches("[]")
+    // A leading dash would reach the session program as an option.
+    if host.is_empty() || host.starts_with("-") || host.contains(" ") || host.contains("/") { fail BadAddress {} }
+    Address { host, port }
+}
+
+pub fn Address.text(a: Address) -> str {
+    if a.port == DEFAULT_PORT { return a.host.clone() }
+    if a.host.contains(":") { "[${a.host}]:${a.port}" } else { "${a.host}:${a.port}" }
+}
+
+/// Who to log on as, typed as `user`, `DOMAIN\user` or `user@domain`.
+@derive(Eq, Show)
+pub struct Account { pub user: str, pub domain: str = "" }
+
+/// The account in `typed`, or `.None` if it is blank.
+pub fn Account.parse(typed: str) -> Option<Account> {
+    let text = typed.trim()
+    let account = match try text.split_once("\\") {
+        .Ok(parts) => Account { user: parts.after.clone(), domain: parts.before.clone() },
+        .Err(_) => Account { user: text },
+    }
+    if account.user.is_empty() { .None } else { .Some(account) }
+}
+
+pub fn Account.text(a: Account) -> str {
+    if a.domain.is_empty() { a.user.clone() } else { "${a.domain}\\${a.user}" }
+}
+
+/// The size of the remote desktop in pixels, within what RDP and the session program accept.
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: u32, pub height: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct BadSize {}
+
+pub fn Size.parse(text: str) -> Size fails { BadSize } {
+    let sides = [(std.num.parse_u64(side) ?? 0) for side in text.split("x")]
+    if sides.len() != 2 { fail BadSize {} }
+    for side in sides {
+        if side < 200 || side > 8192 { fail BadSize {} }
+    }
+    Size { width: sides[0].to_u32(), height: sides[1].to_u32() }
+}
+
+pub fn Size.text(s: Size) -> str { "${s.width}x${s.height}" }
+
+/// A computer as the user saved it.
+@derive(Eq, Show, std.Json)
+pub struct Computer {
+    pub address: Address
+    /// What to call it. Empty shows the address.
+    @std.Json(omit_empty: true) pub name: str = ""
+    /// `.None` asks each time.
+    @std.Json(omit_empty: true) pub account: Option<Account> = .None
+    @std.Json(omit_empty: true) pub group: str = ""
+    /// `.None` follows the settings.
+    @std.Json(omit_empty: true) pub size: Option<Size> = .None
+    pub favorite: bool = false
+    /// Unix seconds.
+    @std.Json(omit_empty: true) pub last_connected: Option<u64> = .None
+}
+
+pub fn Computer.title(c: Computer) -> str {
+    if c.name.is_empty() { c.address.text() } else { c.name.clone() }
+}
+
+/// Whether a search for `words` finds this computer: every word is in its name or address.
+pub fn Computer.matches(c: Computer, words: str) -> bool {
+    let text = "${c.name} ${c.address.text()}".lower()
+    for word in words.lower().split(" ") {
+        if !text.contains(word) { return false }
+    }
+    true
+}
+
+/// Reads a JSON string that `parse` understands. `expected` describes it in an error message.
+@inline
+priv fn read_text<T>(bytes: [u8], mut at: u64, expected: str, parse: |str| -> Option<T>) -> T fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let text = std.json.get_str(bytes, mut at)?
+    let .Some(value) = parse(text) else {
+        fail std.json.Bad { at: start, field: .None, expected: expected.clone(), found: .Str }
+    }
+    value
+}
+
+priv fn missing(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Missing }
+}
+
+impl std.Json for Address {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_text(bytes, mut at, "a host name or address") { text => try Address.parse(text) }?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail missing("an address") }
+}
+
+impl std.Json for Account {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_text(bytes, mut at, "a user name") { text => Account.parse(text) }?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail missing("a user name") }
+}
+
+impl std.Json for Size {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_text(bytes, mut at, "a size such as 1920x1080") { text => try Size.parse(text) }?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail missing("a size") }
+}

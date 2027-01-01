@@ -1,0 +1,266 @@
+/// The pages with computers, as cards or as rows.
+namespace blood_rdp_manager
+
+priv const CARD_MIN_W: f32 = 300.0
+priv const CARD_MAX_W: f32 = 360.0
+priv const CARD_GAP: f32 = 16.0
+priv const MARGIN: f32 = 14.0
+
+priv fn devices_page(mut v: ui.View<Msg>, s: State, skin: Skin) {
+    let sections = s.sections()
+    if sections.is_empty() { return nothing_here(mut v, s, skin) }
+    let width = v.width() - SIDEBAR_W - 1.0 - 2.0 * MARGIN
+    let columns = std.num.max<u64>(1, ((width + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).to_u64())
+    let card_w = std.f32.min(CARD_MAX_W, (width - CARD_GAP * (columns - 1).to_f32()) / columns.to_f32())
+    v.scroll("list", ui.Box.fill()) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets { left: MARGIN - RING, top: 6.0, right: MARGIN - RING, bottom: MARGIN } })
+        v.col("all", ui.Box { gap: 10.0, style: pad }) { mut v =>
+            for i in 0..sections.len() {
+                let section = sections[i]
+                let open = !s.folded.contains(section.name) || s.page is .Favorites
+                v.col_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                    if !(s.page is .Favorites) { heading(mut v, section.name, open, skin) }
+                    if open {
+                        match s.settings.layout {
+                            .Grid => v.grid("cards", ui.Box { gap: CARD_GAP - 2.0 * RING }, [ui.GridTrack.Fixed { pt: card_w + 2.0 * RING } for _ in 0..columns]) { mut v =>
+                                for at in 0..section.devices.len() { card(mut v, section.devices, at, columns, card_w, s.now, skin) }
+                            },
+                            .List => v.col("rows", ui.Box {}) { mut v =>
+                                for at in 0..section.devices.len() { entry_row(mut v, section.devices, at, width, s.now, skin) }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The card or row of computer `id` on the open page.
+pub fn State.card_of(s: State, id: u64) -> Option<ui.Id> {
+    if s.page is .Settings { return .None }
+    let sections = s.sections()
+    let .Some(at) = sections.find_index(|one| one.devices.find_index(|d| d.id == id) is .Some(_)) else { return .None }
+    .Some(PAGE_ID.child("list").child("all").index(at).child(if s.settings.layout is .Grid { "cards" } else { "rows" }).index(id))
+}
+
+/// The name of a group, which folds its cards.
+priv fn heading(mut v: ui.View<Msg>, group: str, open: bool, skin: Skin) {
+    let name = if group.is_empty() { "Saved Devices" } else { group }
+    let style = v.style(skin.ringed(ui.Style { radius: 6.0, pad: ui.Insets { left: 1.0 + RING, top: 0.0, right: 8.0, bottom: 0.0 } }))
+    v.row("heading", ui.Box { w: .Hug, h: pt(36.0), align: .Center, gap: 8.0, style }) { mut v =>
+        v.on_click(.Fold(group.clone()))
+        v.describe_label(name)
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        icon(mut v, "arrow", if open { .Down } else { .Right }, 12.0, skin.colors.soft)
+        words(mut v, "name", name, 18.0, ui.FACE_BOLD, skin.colors.text)
+    }
+}
+
+/// What the keyboard does on a computer. The arrow keys go to its neighbors, `down` places apart.
+priv fn device_keys(mut v: ui.View<Msg>, devices: [Device], at: u64, down: u64) {
+    let id = devices[at].id
+    let cmd = ui.Mods { cmd: true }
+    v.on_key(.Char { ch: 'e' }, cmd, .Edit { id })
+    v.on_key(.Char { ch: 'd' }, cmd, .Duplicate { id })
+    v.on_key(.Char { ch: 't' }, cmd, .ToggleFavorite { id })
+    v.on_key(.Delete, ui.Mods {}, .Remove { id })
+    v.on_key(.Backspace, ui.Mods {}, .Remove { id })
+    let here = v.scope_id()
+    if at > 0 { v.on_key(.Left, ui.Mods {}, .Focus(here.index(devices[at - 1].id))) }
+    if at + 1 < devices.len() { v.on_key(.Right, ui.Mods {}, .Focus(here.index(devices[at + 1].id))) }
+    if at >= down { v.on_key(.Up, ui.Mods {}, .Focus(here.index(devices[at - down].id))) }
+    if at + down < devices.len() { v.on_key(.Down, ui.Mods {}, .Focus(here.index(devices[at + down].id))) }
+}
+
+/// Opens the menu of a computer where the pointer pressed the right button.
+priv fn right_click(mut v: ui.View<Msg>, id: u64) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(.OpenMenu { kind: .Device { id }, at: .Some(Spot { x: e.rect.x + e.x, y: e.rect.y + e.y }) }),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, devices: [Device], at: u64, columns: u64, width: f32, now: u64, skin: Skin) {
+    let d = devices[at]
+    let height = std.f32.round(width * 0.608)
+    let ring = v.style(skin.ringed(ui.Style { radius: 12.0 + RING, pad: ui.Insets.all(RING) }))
+    v.stack_ix(d.id, ui.Box { w: pt(width + 2.0 * RING), h: pt(height + 2.0 * RING), style: ring }) { mut v =>
+        v.on_click(.Connect { id: d.id })
+        v.describe_label("${d.pc.title()}, ${status(d, now)}")
+        let style = v.style(ui.Style { radius: 12.0, clip_children: true })
+        v.stack("card", ui.Box { w: pt(width), h: pt(height), style }) { mut v => face(mut v, d, width, height, now) }
+    }
+    device_keys(mut v, devices, at, columns)
+    right_click(mut v, d.id)
+}
+
+/// What a card shows: the picture of the computer, and its name over a shade.
+priv fn face(mut v: ui.View<Msg>, d: Device, width: f32, height: f32, now: u64) {
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    picture(mut v, "picture", d.pc, width, height)
+    let shade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.82), vertical: true }) })
+    v.col("shade", ui.Box.fill()) { mut v =>
+        v.spacer("clear", .Fill, pt(height * 0.4))
+        v.rect("dark", ui.Box { w: .Fill, h: .Fill, style: shade })
+    }
+    let glow = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(white.with_alpha(0.08)), inherit_hover: true })
+    v.rect("glow", ui.Box { w: .Fill, h: .Fill, style: glow })
+    v.col("front", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 11.0, top: 9.0, right: 9.0, bottom: 10.0 } }) { mut v =>
+        v.row("top", ui.Box { h: pt(26.0), align: .Center, gap: 6.0 }) { mut v =>
+            badge(mut v, d)
+            v.spacer("rest", .Fill, pt(1.0))
+            if d.pc.favorite { icon(mut v, "star", .FullStar, 14.0, white) }
+            more(mut v, d, white, ui.Color.from_rgb(0x000000, 0.35))
+        }
+        v.spacer("rest", .Fill, .Fill)
+        clipped(mut v, "name", d.pc.title(), width - 20.0, 15.0, ui.FACE_SEMIBOLD, white)
+        line(mut v, "status", status(d, now), 11.5, ui.FACE_REGULAR, white.with_alpha(0.88))
+    }
+}
+
+/// A mark on a card with a session.
+priv fn badge(mut v: ui.View<Msg>, d: Device) {
+    if d.phase is .Idle { return }
+    let style = v.style(ui.Style { corners: .Capsule, radius: 11.0, bg: .Some(ui.Color.from_rgb(0x000000, 0.5)), pad: ui.Insets { left: 8.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    v.row("badge", ui.Box { w: .Hug, h: pt(22.0), align: .Center, gap: 6.0, style }) { mut v =>
+        session_mark(mut v, d.phase, ui.Color.from_rgb(0xffffff, 1.0))
+        words(mut v, "text", if d.phase is .Connected { "Connected" } else { "Connecting" }, 11.5, ui.FACE_MEDIUM, ui.Color.from_rgb(0xffffff, 1.0))
+    }
+}
+
+/// A green dot for a session, or a spinner for one that is starting.
+priv fn session_mark(mut v: ui.View<Msg>, phase: Phase, ink: ui.Color) {
+    match phase {
+        .Idle => {}
+        .Connecting => ui.kit.spinner(mut v, "spinner", 11.0, ink),
+        .Connected => {
+            let dot = v.style(ui.Style { corners: .Circle, radius: 4.0, bg: .Some(Palette.of(.Dark).good) })
+            v.rect("dot", ui.Box { w: pt(8.0), h: pt(8.0), style: dot })
+        }
+    }
+}
+
+/// The button that opens the menu of a computer.
+priv fn more(mut v: ui.View<Msg>, d: Device, ink: ui.Color, bg: ui.Color) {
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, ink, 0.25)), border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(ink) })
+    v.row("more", ui.Box { w: pt(28.0), h: pt(22.0), align: .Center, justify: .Center, style }) { mut v => icon(mut v, "dots", .Dots, 14.0, ink) }
+    opens_menu(mut v, .Device { id: d.id })
+    v.describe_label("More actions for ${d.pc.title()}")
+}
+
+priv fn entry_row(mut v: ui.View<Msg>, devices: [Device], at: u64, width: f32, now: u64, skin: Skin) {
+    let c = skin.colors
+    let d = devices[at]
+    let style = v.style(skin.ringed(ui.Style { radius: 6.0, bg: .Some(if at % 2 == 0 { c.hover.scale_alpha(0.6) } else { ui.Color.clear() }), hover_bg: .Some(c.press), pad: ui.Insets.xy(10.0, 0.0) }))
+    v.row_ix(d.id, ui.Box { h: pt(38.0), align: .Center, gap: 10.0, style }) { mut v =>
+        v.on_click(.Connect { id: d.id })
+        v.describe_label("${d.pc.title()}, ${status(d, now)}")
+        v.row("mark", ui.Box { w: pt(16.0), h: .Hug, align: .Center, justify: .Center }) { mut v =>
+            if d.phase is .Idle { icon(mut v, "icon", .Monitor, 15.0, c.accent_ink) } else { session_mark(mut v, d.phase, c.text) }
+        }
+        let user = if d.pc.account is .Some(account) { account.text() } else { "" }
+        // A narrow window has no room for all of it.
+        let cells: Vec<str> = if width < 560.0 { [status(d, now)] } else if width < 760.0 { [d.pc.address.text(), status(d, now)] } else { [d.pc.address.text(), user, status(d, now)] }
+        let cell = (width - 88.0 - 10.0 * cells.len().to_f32()) / (cells.len() + 1).to_f32()
+        clipped(mut v, "name", d.pc.title(), cell, 13.0, ui.FACE_MEDIUM, c.text)
+        for i in 0..cells.len() {
+            v.stack_ix(i, ui.Box.hug()) { mut v => clipped(mut v, "cell", cells[i], cell, 13.0, ui.FACE_REGULAR, c.soft) }
+        }
+        v.row("star", ui.Box { w: pt(14.0), h: pt(14.0) }) { mut v => if d.pc.favorite { icon(mut v, "icon", .FullStar, 13.0, c.accent_ink) } }
+        more(mut v, d, c.soft, ui.Color.clear())
+    }
+    device_keys(mut v, devices, at, 1)
+    right_click(mut v, d.id)
+}
+
+/// The line under the name of a computer.
+pub fn status(d: Device, now: u64) -> str {
+    match d.phase {
+        .Connecting => "Connecting…",
+        .Connected => "Connected",
+        .Idle => match d.pc.last_connected {
+            .None => "Never connected",
+            .Some(at) => "Last connected ${ago(if now > at { now - at } else { 0 })}",
+        },
+    }
+}
+
+/// A span of time in its largest unit.
+pub fn ago(secs: u64) -> str {
+    if secs < 60 { return "just now" }
+    for (size, unit) in [(365u64 * 86400, "year"), (30 * 86400, "month"), (86400, "day"), (3600, "hour"), (60, "minute")] {
+        let n = secs / size
+        if n == 1 { return "1 $unit ago" }
+        if n > 1 { return "$n ${unit}s ago" }
+    }
+    "just now"
+}
+
+/// What to show on a page without cards.
+priv fn nothing_here(mut v: ui.View<Msg>, s: State, skin: Skin) {
+    let c = skin.colors
+    let (symbol, title, hint): (Icon, str, str) = if !s.search.trim().is_empty() {
+        (.Search, "No Results", "No PC has “${s.search}” in its name or address.")
+    } else if s.page is .Favorites {
+        (.Star, "No Favorites", "Mark a PC as a favorite to find it here.")
+    } else {
+        (.Monitor, "No Devices", "To add a remote PC, click the Add icon in the toolbar.")
+    }
+    v.col("empty", ui.Box { align: .Center, justify: .Center, gap: 10.0, ..ui.Box.fill() }) { mut v =>
+        icon(mut v, "icon", symbol, 48.0, c.faint)
+        v.spacer("gap", pt(1.0), pt(8.0))
+        line(mut v, "title", title, 26.0, ui.FACE_BOLD, c.text, .Center)
+        v.describe_heading()
+        line(mut v, "hint", hint, 13.0, ui.FACE_REGULAR, c.soft, .Center)
+        v.spacer("gap2", pt(1.0), pt(4.0))
+        if s.devices.is_empty() {
+            push(mut v, "add", "Add PC", .Default, true, skin, .Add)
+        } else if s.page is .Favorites && s.search.trim().is_empty() {
+            push(mut v, "go", "Go to Devices", .Plain, true, skin, .Go(.Devices))
+        }
+        v.spacer("lift", pt(1.0), pt(TOOLBAR_H))
+    }
+}
+
+/// An abstract picture of its own for each computer, from the name of its host.
+priv fn picture(mut v: ui.View<Msg>, key: str, pc: Computer, width: f32, height: f32) {
+    let seed = std.hash.fnv1a(pc.address.text())
+    // From the sky to the nearest wave. Neighbors blend well, so a picture can lie between two.
+    let hues: [[u32; 4]; 6] = [
+        [0x9fc3e8, 0x4f86d9, 0x2f5fc4, 0x1d3f94], [0xd9c8ee, 0x9a78d6, 0x6a49b8, 0x452c8a],
+        [0xe9c3d3, 0xcf6f97, 0xa8447a, 0x732a5c], [0xf0cdb8, 0xe08a5c, 0xc25c3c, 0x8a3a2f],
+        [0xc5d2df, 0x7e97b3, 0x546f8f, 0x364c69], [0xb9d9d2, 0x4fae9d, 0x1f8277, 0x125a57],
+    ]
+    let pick = (seed >> 24) % 600
+    let (one, two) = (hues[pick / 100], hues[(pick / 100 + 1) % 6])
+    let hue = [ui.Color.mix_srgb(ui.Color.from_rgb(one[i], 1.0), ui.Color.from_rgb(two[i], 1.0), (pick % 100).to_f32() / 100.0) for i in 0..4]
+    let sky = v.style(ui.Style { gradient: .Some(ui.Gradient { from: hue[0], to: ui.Color.mix_srgb(hue[0], hue[1], 0.6), vertical: true }) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: sky }) { mut v =>
+        v.decorative()
+        v.canvas_static("waves", ui.Size { w: width, h: height }) { mut c =>
+            for layer in 0..3 {
+                let phase = ((seed >> (8 * layer)) % 628).to_f32() / 100.0
+                wave(mut c, width, height, height * (0.38 + 0.2 * layer.to_f32()), height * 0.09, phase, hue[layer + 1])
+            }
+        }
+    }
+}
+
+/// Fills the area under a curve, with a lighter line along its edge.
+priv fn wave(mut c: ui.canvas.Ctx, width: f32, height: f32, level: f32, swing: f32, phase: f32, ink: ui.Color) {
+    let steps: u64 = 18
+    let crest = [{
+        let along = i.to_f32() / steps.to_f32()
+        ui.canvas.Pt.new(width * along, level + swing * std.f32.sin(phase + 4.4 * along))
+    } for i in 0..steps + 1]
+    let edge = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.over_srgb(ink, ui.Color.from_rgb(0xffffff, 1.0), 0.22), caps: ui.CAP_ROUND }
+    for i in 0..steps {
+        let (a, b) = (crest[i], crest[i + 1])
+        c.tri_solid(a, b, ui.canvas.Pt.new(a.x, height), ink, 0)
+        c.tri_solid(b, ui.canvas.Pt.new(b.x, height), ui.canvas.Pt.new(a.x, height), ink, 0)
+        c.line(a, b, edge)
+    }
+}

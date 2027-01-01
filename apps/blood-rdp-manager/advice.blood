@@ -1,0 +1,50 @@
+/// Turns the session program's reasons into something the user can act on.
+namespace blood_rdp_manager
+
+pub const NO_PROGRAM: str = "the blood-rdp program is missing"
+
+pub struct Advice {
+    pub title: str
+    pub text: str
+    /// Whether another user name or password may help, so that the next try asks for them.
+    pub login: bool = false
+}
+
+/// What to tell the user after the session with `pc` failed for `reason`.
+pub fn advise(pc: Computer, reason: str) -> Advice {
+    let name = pc.title()
+    if reason == NO_PROGRAM {
+        return Advice { title: "Blood-RDP is not complete", text: "The program that shows the remote desktop, blood-rdp, is missing. Put it in the same folder as this app, or in a folder on your PATH." }
+    }
+    if reason.starts_with("cannot reach") {
+        return Advice { title: "Unable to reach $name", text: "Make sure that the PC is on, that it is connected to the network, and that remote desktop is turned on. Also check the PC name and the port." }
+    }
+    if reason.contains("certificate is not the one seen before") {
+        return Advice { title: "The identity of $name has changed", text: "Its certificate is not the one from your last visit. That happens when the PC was set up again, but it can also mean that another machine answers in its place. If you expected the change, remove the line for ${pc.address.host}:${pc.address.port} from known_hosts in Blood-RDP's settings folder, then try again." }
+    }
+    if reason.starts_with("someone sits between") {
+        return Advice { title: "The connection to $name is not safe", text: "Another machine seems to sit between you and the PC. Blood-RDP stopped before it sent your password. Do not connect over this network." }
+    }
+    if reason.starts_with("the server wants a user name") {
+        return Advice { title: "$name needs a user name and password", text: "Try again and fill in both.", login: true }
+    }
+    if reason.starts_with("wrong user name") || reason.starts_with("the server hung up during the login") {
+        return Advice { title: "$name did not accept the login", text: "Check the user name and the password. For an account of a domain, write DOMAIN\\user.", login: true }
+    }
+    if reason.starts_with("the password has expired") {
+        return Advice { title: "Your password has expired", text: "Change it on the PC itself or on another computer that uses the same account, then try again.", login: true }
+    }
+    if reason.starts_with("the account") || reason.starts_with("the server refused the login") {
+        return Advice { title: "$name did not let you in", text: "The password may be right, but the PC does not accept this account now. Ask its administrator, or use another account.", login: true }
+    }
+    if reason.starts_with("the server refused") || reason.starts_with("the server only offers login") {
+        return Advice { title: "$name refused the connection", text: "The PC requires a kind of security that Blood-RDP does not support." }
+    }
+    if reason.starts_with("TLS failed") {
+        return Advice { title: "Unable to secure the connection to $name", text: "The PC answered, but the two sides could not agree on encryption. Check that the port belongs to remote desktop." }
+    }
+    if reason.starts_with("network error") || reason.starts_with("the server closed") || reason.starts_with("the server ended") {
+        return Advice { title: "The connection to $name was lost", text: "Check your network, then try again. The PC may also have ended the session." }
+    }
+    Advice { title: "Unable to connect to $name", text: "Something went wrong with the session. Try again, or check the settings of this PC." }
+}

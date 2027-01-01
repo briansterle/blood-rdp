@@ -1,0 +1,34 @@
+namespace blood_rdp_manager
+
+test "addresses read and write hosts, ports and IPv6" {
+    assert Address.parse(" build-server ")? == Address { host: "build-server" }
+    assert Address.parse("10.0.0.5:3390")? == Address { host: "10.0.0.5", port: 3390 }
+    assert Address.parse("fe80::1")? == Address { host: "fe80::1" }
+    assert Address.parse("[fe80::1]")? == Address { host: "fe80::1" }
+    assert Address.parse("[fe80::1]:3390")?.text() == "[fe80::1]:3390"
+    assert Address.parse("host:3389")?.text() == "host"
+}
+
+test "addresses that cannot work are refused" {
+    for text in ["", "  ", "-u", "two words", "host:", "host:0", "host:65536", "host:abc", "a/b", ":3389"] {
+        assert (try Address.parse(text)) is .Err(_)
+    }
+}
+
+test "accounts read a domain in front of the user" {
+    assert Account.parse("CORP\\ana") == .Some(Account { user: "ana", domain: "CORP" })
+    assert Account.parse("ana@corp.example") == .Some(Account { user: "ana@corp.example" })
+    assert Account.parse("  ") == .None
+    assert Account.parse("CORP\\") == .None
+}
+
+test "sizes stay within what the session program accepts" {
+    assert Size.parse("1920x1080")?.text() == "1920x1080"
+    for text in ["", "1920", "100x100", "9000x1000", "axb", "1x2x3"] { assert (try Size.parse(text)) is .Err(_) }
+}
+
+test "a search needs every word, in the name or the address" {
+    let pc = Computer { address: Address { host: "10.0.0.5" }, name: "Build Server" }
+    assert pc.matches("") && pc.matches("server build") && pc.matches("0.5 BUILD")
+    assert !pc.matches("build laptop")
+}

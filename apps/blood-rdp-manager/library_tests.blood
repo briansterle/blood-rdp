@@ -1,0 +1,52 @@
+namespace blood_rdp_manager
+
+priv fn sample() -> Library {
+    Library {
+        computers: [
+            Computer { address: Address { host: "build", port: 3390 }, name: "Build server", account: .Some(Account { user: "ana", domain: "CORP" }), group: "Work", size: .Some(Size { width: 1920, height: 1080 }), favorite: true, last_connected: .Some(1767200000) },
+            Computer { address: Address { host: "10.0.0.5" } },
+        ]
+        settings: Settings { look: .Dark, sort: .LastConnected }
+    }
+}
+
+test "a saved library reads back the same" {
+    provide { std.sys.MemFs } {
+        assert open_library("/config/blood-rdp")? is .Ready(first) && first == Library {}
+        save_library("/config/blood-rdp", sample())?
+        assert open_library("/config/blood-rdp")? is .Ready(again) && again == sample()
+    }
+}
+
+test "a file without the optional keys is fine" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/c/computers.json", "{\"computers\": [{\"address\": \"build\"}]}")?
+        let .Ready(library) = open_library("/c")? else { assert false; return }
+        assert library.computers == [Computer { address: Address { host: "build" } }]
+        assert library.settings == Settings {}
+    }
+}
+
+test "damaged files are kept, each under its own name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c")?
+        let n: u64 = 0
+        for text in ["{\"computers\": [{\"addr", "{\"computers\": [{\"address\": \"two words\"}]}"] {
+            n += 1
+            std.sys.write_text("/c/computers.json", text)?
+            let .Damaged { kept, .. } = open_library("/c")? else { assert false; return }
+            assert kept == "/c/computers.damaged-$n.json"
+            assert std.sys.Fs.read_text(kept)? == text
+            assert !std.sys.Fs.exists("/c/computers.json")?
+        }
+        save_library("/c", sample())?
+        assert std.sys.Fs.exists("/c/computers.damaged-1.json")? && std.sys.Fs.exists("/c/computers.damaged-2.json")?
+    }
+}
+
+test "a file that cannot be read stops the caller instead of looking empty" {
+    provide { std.sys.Fs.Empty } {
+        assert (try save_library("/c", sample())) is .Err(_)
+    }
+}

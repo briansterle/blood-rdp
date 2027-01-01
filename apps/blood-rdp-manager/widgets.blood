@@ -1,0 +1,195 @@
+/// The controls of the window, in the sizes of a desktop app.
+namespace blood_rdp_manager
+
+/// What every control needs to draw itself.
+pub struct Skin { pub theme: ui.tokens.Theme, pub colors: Palette }
+
+pub fn Skin.of(theme: ui.tokens.Theme) -> Skin { Skin { theme, colors: Palette.of(theme) } }
+
+pub fn pt(value: f32) -> ui.Sizing { .Fixed { pt: value } }
+
+/// How far a focus ring lies outside of what it surrounds.
+pub const RING: f32 = 3.0
+
+/// `style` with a ring on its edge while it has the keyboard focus. `ui` draws one by itself only
+/// around its own buttons.
+pub fn Skin.ringed(s: Skin, move style: ui.Style) -> ui.Style {
+    ui.Style { border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(s.colors.accent_ink), ..style }
+}
+
+/// Text as wide as it is.
+pub fn words<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let style = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text_box(key, text, .Hug, .Hug, style)
+}
+
+/// Text that fills the width, and wraps if it must.
+pub fn line<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, align: ui.TextAlign = .Left) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+/// Text in one line of `width` points, with an ellipsis where it is cut.
+pub fn clipped<Msg>(mut v: ui.View<Msg>, key: str, text: str, width: f32, size: f32, face: u8, color: ui.Color) {
+    let font = ui.Font.sized(size, face)
+    let style = v.style(ui.Style { font, color: .Some(color) })
+    let shown = text.clone()
+    if v.measure_text(text, font) > width {
+        let end: u64 = 0
+        while v.measure_text("${text[0..text.next_grapheme(end)]}…", font) <= width { end = text.next_grapheme(end) }
+        shown = "${text[0..end].trim()}…"
+    }
+    v.text_box(key, shown, pt(width), .Hug, style)
+}
+
+@derive(Copy, Eq)
+pub enum Push { Default, Plain }
+
+/// A push button with a text label.
+pub fn push<Msg>(mut v: ui.View<Msg>, key: str, label: str, look: Push, enabled: bool, skin: Skin, move msg: Msg) {
+    let c = skin.colors
+    let (bg, ink) = if look is .Default { (c.accent, c.on_accent) } else { (c.button, c.text) }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        pad: ui.Insets.xy(14.0, 4.0)
+        radius: 6.0
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, c.text, 0.08))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, c.text, 0.16))
+        border_w: if look is .Default { 2.0 } else { 1.0 }
+        border: .Some(if look is .Default { ui.Color.clear() } else { c.field_line })
+        pressed_border: .Some(if look is .Default { c.text } else { c.accent_ink })
+        color: .Some(ink)
+        opacity: if enabled { 1.0 } else { 0.45 }
+    })
+    v.button_box(key, label, .Hug, pt(26.0), style, msg)
+    if !enabled { v.describe(ui.DISABLED, "") }
+}
+
+/// A line to fill in. `hint` shows while it is empty.
+pub struct Blank { pub field: Field, pub label: str, pub hint: str, pub value: str }
+
+/// A field for one line of text.
+pub fn entry(mut v: ui.View<Msg>, blank: Blank, skin: Skin, right: f32 = 8.0) {
+    let field = blank.field
+    v.field("input", blank.hint, blank.value, entry_spec(mut v, skin, right, blank.value.is_empty())) { move text => .Type { field, text } }
+    v.describe_label(blank.label)
+}
+
+pub fn password_entry(mut v: ui.View<Msg>, hint: str, secret: Secret, skin: Skin) {
+    v.text_field("input", hint, secret.dots(), entry_spec(mut v, skin, 8.0, secret.is_empty())) { move change => .TypePassword(change) }
+    v.describe_label("Password")
+}
+
+priv fn entry_spec(mut v: ui.View<Msg>, skin: Skin, right: f32, empty: bool) -> ui.FieldSpec {
+    let c = skin.colors
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        pad: ui.Insets { left: 8.0, top: 3.0, right, bottom: 3.0 }
+        radius: 5.0
+        bg: .Some(c.field)
+        border_w: 1.0
+        border: .Some(c.field_line)
+        pressed_border: .Some(c.accent_ink)
+        color: .Some(if empty { c.faint } else { c.text })
+    })
+    ui.FieldSpec { w: .Fill, h: pt(25.0), style }
+}
+
+/// Opens `kind` below the control that was just closed, also from the keyboard. The menu starts
+/// `back` points left of the control.
+pub fn opens_menu(mut v: ui.View<Msg>, kind: MenuKind, back: f32 = 0.0) {
+    v.on_click(.OpenMenu { kind, at: .None })
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Key)) { move e =>
+        let below: Option<Spot> = .Some(Spot { x: e.rect.x - back, y: e.rect.y + e.rect.h + 4.0 })
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.OpenMenu { kind, at: below }),
+            .Key { key: .Enter, .. } | .Key { key: .Space, .. } | .Key { key: .Down, .. } => .Send(.OpenMenu { kind, at: below }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// A control that shows `value` and opens a menu to change it.
+pub fn pop_up(mut v: ui.View<Msg>, key: str, label: str, value: str, kind: MenuKind, skin: Skin) {
+    let c = skin.colors
+    let style = v.style(ui.Style {
+        pad: ui.Insets { left: 9.0, top: 0.0, right: 6.0, bottom: 0.0 }
+        radius: 5.0
+        bg: .Some(c.button)
+        hover_bg: .Some(ui.Color.over_srgb(c.button, c.text, 0.05))
+        border_w: 1.0
+        border: .Some(c.field_line)
+        pressed_border: .Some(c.accent_ink)
+    })
+    v.row(key, ui.Box { h: pt(25.0), align: .Center, gap: 6.0, style }) { mut v =>
+        line(mut v, "value", value, 13.0, ui.FACE_REGULAR, c.text)
+        icon(mut v, "arrows", .UpDown, 13.0, c.soft)
+    }
+    opens_menu(mut v, kind)
+    v.describe_label("$label: $value")
+}
+
+/// A field that also offers the texts in use. The menu `kind` fills it.
+pub fn combo(mut v: ui.View<Msg>, blank: Blank, kind: MenuKind, choices: u64, skin: Skin) {
+    v.stack("combo", ui.Box { h: pt(25.0) }) { mut v =>
+        entry(mut v, blank, skin, 26.0)
+        if choices > 0 {
+            v.row("over", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 3.0, bottom: 0.0 } }) { mut v =>
+                v.spacer("rest", .Fill, pt(1.0))
+                let style = v.style(skin.ringed(ui.Style { radius: 4.0, bg: .Some(skin.colors.hover), hover_bg: .Some(skin.colors.press) }))
+                v.row("open", ui.Box { w: pt(21.0), h: pt(19.0), align: .Center, justify: .Center, style }) { mut v => icon(mut v, "arrow", .Down, 9.0, skin.colors.soft) }
+                opens_menu(mut v, kind, FORM_FIELD_W - 24.0)
+                v.describe_label("Choose: ${blank.label}")
+            }
+        }
+    }
+}
+
+/// Cells side by side of which one is chosen.
+pub fn segments<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], chosen: u64, width: f32, skin: Skin, pick: |u64| -> Msg) {
+    let c = skin.colors
+    let style = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c.panel, c.text, 0.07)), radius: 6.0, pad: ui.Insets.all(1.5) })
+    v.row(key, ui.Box { w: .Hug, h: pt(25.0), style }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == chosen
+            let cell = v.style(ui.Style {
+                font: ui.Font.aligned(13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center)
+                pad: ui.Insets.zero()
+                radius: 5.0
+                bg: .Some(if on { c.accent } else { ui.Color.clear() })
+                hover_bg: .Some(if on { c.accent } else { c.hover })
+                border_w: 2.0
+                border: .Some(ui.Color.clear())
+                pressed_border: .Some(if on { c.text } else { c.accent_ink })
+                color: .Some(if on { c.on_accent } else { c.text })
+            })
+            v.stack_ix(i, ui.Box { w: pt(width), h: .Fill }) { mut v =>
+                v.button_box("cell", labels[i], .Fill, .Fill, cell, pick(i))
+                v.describe_radio(on)
+            }
+        }
+    }
+}
+
+/// A box to tick, with its label.
+pub fn tick<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, skin: Skin, move msg: Msg) {
+    let c = skin.colors
+    let edge = v.style(skin.ringed(ui.Style { radius: 5.0, pad: ui.Insets { left: 3.0, top: 0.0, right: 6.0, bottom: 0.0 } }))
+    v.row(key, ui.Box { w: .Hug, h: pt(23.0), align: .Center, gap: 7.0, style: edge }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        v.describe_label(label)
+        let box = v.style(ui.Style {
+            radius: 3.5
+            bg: .Some(if on { c.accent } else { c.field })
+            border_w: if on { 0.0 } else { 1.0 }
+            border: .Some(c.field_line)
+            pad: ui.Insets.all(2.0)
+        })
+        v.stack("box", ui.Box { w: pt(15.0), h: pt(15.0), style: box }) { mut v =>
+            if on { icon(mut v, "mark", .Check, 11.0, c.on_accent) }
+        }
+        words(mut v, "label", label, 13.0, ui.FACE_REGULAR, c.text)
+    }
+}

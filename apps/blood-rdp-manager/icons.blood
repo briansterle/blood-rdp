@@ -1,0 +1,111 @@
+/// The app's own icons, drawn with plain strokes on a grid of 16 by 16.
+namespace blood_rdp_manager
+
+@derive(Copy, Eq, Show)
+pub enum Icon { Search, Star, FullStar, Monitor, Gear, Grid, List, Sort, Plus, Down, Right, UpDown, Dots, Check, Close }
+
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, kind: Icon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| Pen { k: size / 16.0, ink }.draw(mut c, kind))
+    v.decorative()
+}
+
+/// Strokes on the grid, `k` points for each of its units.
+@derive(Copy)
+priv struct Pen { priv k: f32, priv ink: ui.Color, priv width: f32 = 1.2 }
+
+priv fn Pen.draw(pen: Pen, mut c: ui.canvas.Ctx, kind: Icon) {
+    let bold = Pen { width: 1.9, ..pen }
+    match kind {
+        .Search => {
+            pen.ring(mut c, 7.0, 7.0, 4.6)
+            pen.path(mut c, [(10.4, 10.4), (14.0, 14.0)])
+        }
+        .Star => pen.star(mut c),
+        .FullStar => {
+            for i in 0..10 { c.tri_solid(pen.at(8.0, 8.4), pen.star_corner(i), pen.star_corner(i + 1), pen.ink, 0) }
+            pen.star(mut c)
+        }
+        .Monitor => {
+            pen.frame(mut c, 1.5, 2.5, 13.0, 8.7, 1.6)
+            pen.path(mut c, [(8.0, 11.2), (8.0, 13.6)])
+            pen.path(mut c, [(5.2, 13.8), (10.8, 13.8)])
+        }
+        .Gear => {
+            pen.ring(mut c, 8.0, 8.0, 4.4)
+            pen.ring(mut c, 8.0, 8.0, 1.7)
+            for i in 0..8 {
+                let turn = i.to_f32() * 0.7853982
+                let (x, y) = (std.f32.cos(turn), std.f32.sin(turn))
+                bold.path(mut c, [(8.0 + x * 4.8, 8.0 + y * 4.8), (8.0 + x * 6.4, 8.0 + y * 6.4)])
+            }
+        }
+        .Grid => for i in 0..4 { pen.frame(mut c, 2.0 + (i % 2).to_f32() * 7.2, 2.0 + (i / 2).to_f32() * 7.2, 4.8, 4.8, 1.0) },
+        .List => for y in [3.5f32, 8.0, 12.5] {
+            pen.path(mut c, [(1.8, y), (2.4, y)])
+            pen.path(mut c, [(5.0, y), (14.2, y)])
+        },
+        .Sort => {
+            pen.path(mut c, [(4.6, 13.8), (4.6, 2.2)])
+            pen.path(mut c, [(1.6, 5.2), (4.6, 2.2), (7.6, 5.2)])
+            pen.path(mut c, [(11.4, 2.2), (11.4, 13.8)])
+            pen.path(mut c, [(8.4, 10.8), (11.4, 13.8), (14.4, 10.8)])
+        }
+        .Plus => {
+            pen.path(mut c, [(8.0, 2.2), (8.0, 13.8)])
+            pen.path(mut c, [(2.2, 8.0), (13.8, 8.0)])
+        }
+        .Down => bold.path(mut c, [(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)]),
+        .Right => bold.path(mut c, [(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)]),
+        .UpDown => {
+            pen.path(mut c, [(4.8, 6.2), (8.0, 3.0), (11.2, 6.2)])
+            pen.path(mut c, [(4.8, 9.8), (8.0, 13.0), (11.2, 9.8)])
+        }
+        .Dots => for x in [3.0f32, 8.0, 13.0] { Pen { width: 2.4, ..pen }.path(mut c, [(x, 8.0), (x + 0.01, 8.0)]) },
+        .Check => bold.path(mut c, [(3.0, 8.6), (6.4, 12.0), (13.0, 4.4)]),
+        .Close => {
+            pen.path(mut c, [(4.0, 4.0), (12.0, 12.0)])
+            pen.path(mut c, [(12.0, 4.0), (4.0, 12.0)])
+        }
+    }
+}
+
+priv fn Pen.at(pen: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * pen.k, y * pen.k) }
+
+priv fn Pen.stroke(pen: Pen) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: std.f32.max(pen.width * pen.k, 1.0), ink: pen.ink, caps: ui.CAP_ROUND }
+}
+
+priv fn Pen.path(pen: Pen, mut c: ui.canvas.Ctx, points: [(f32, f32)]) {
+    for i in 1..points.len() { c.line(pen.at(points[i - 1].0, points[i - 1].1), pen.at(points[i].0, points[i].1), pen.stroke()) }
+}
+
+/// Part of a circle, from one quarter turn to another.
+priv fn Pen.arc(pen: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    c.arc(pen.at(x, y), r * pen.k, from * 1.5707964, to * 1.5707964, pen.stroke())
+}
+
+priv fn Pen.ring(pen: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32) { pen.arc(mut c, x, y, r, 0.0, 4.0) }
+
+/// A rectangle with round corners.
+priv fn Pen.frame(pen: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let (right, bottom) = (x + w, y + h)
+    pen.path(mut c, [(x + r, y), (right - r, y)])
+    pen.path(mut c, [(right, y + r), (right, bottom - r)])
+    pen.path(mut c, [(right - r, bottom), (x + r, bottom)])
+    pen.path(mut c, [(x, bottom - r), (x, y + r)])
+    pen.arc(mut c, right - r, y + r, r, -1.0, 0.0)
+    pen.arc(mut c, right - r, bottom - r, r, 0.0, 1.0)
+    pen.arc(mut c, x + r, bottom - r, r, 1.0, 2.0)
+    pen.arc(mut c, x + r, y + r, r, 2.0, 3.0)
+}
+
+/// Corner `i` of a five-pointed star, which has ten.
+priv fn Pen.star_corner(pen: Pen, i: u64) -> ui.canvas.Pt {
+    let turn = i.to_f32() * 0.62831855 - 1.5707964
+    let reach = if i % 2 == 0 { 6.6 } else { 2.9 }
+    pen.at(8.0 + std.f32.cos(turn) * reach, 8.4 + std.f32.sin(turn) * reach)
+}
+
+priv fn Pen.star(pen: Pen, mut c: ui.canvas.Ctx) {
+    for i in 0..10 { c.line(pen.star_corner(i), pen.star_corner(i + 1), pen.stroke()) }
+}

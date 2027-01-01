@@ -1,0 +1,57 @@
+/// The colors of the window in both themes. `ui` blends in linear light, where a little white on
+/// a dark color goes a long way and black on a light one does not.
+namespace blood_rdp_manager
+
+pub struct Palette {
+    pub page: ui.Color
+    pub sidebar: ui.Color
+    /// Thin lines between areas.
+    pub line: ui.Color
+    pub text: ui.Color
+    /// Text of less weight, and icons.
+    pub soft: ui.Color
+    /// Hints in empty fields.
+    pub faint: ui.Color
+    /// What is chosen or the default button, with `on_accent` above it.
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    /// The same color as ink on `page` and `sidebar`.
+    pub accent_ink: ui.Color
+    /// Laid over what the pointer is on.
+    pub hover: ui.Color
+    pub press: ui.Color
+    /// Dialogs, and the box inside them.
+    pub panel: ui.Color
+    pub well: ui.Color
+    pub field: ui.Color
+    pub field_line: ui.Color
+    pub button: ui.Color
+    pub menu: ui.Color
+    pub good: ui.Color
+    pub warning: ui.Color
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn black(alpha: f32) -> ui.Color { ui.Color.from_rgb(0x000000, alpha) }
+priv fn white(alpha: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, alpha) }
+
+pub fn Palette.of(theme: ui.tokens.Theme) -> Palette {
+    match theme {
+        .Light => Palette {
+            page: ink(0xffffff), sidebar: ink(0xe3e4e6), line: black(0.2)
+            text: ink(0x262628), soft: ink(0x5f5f64), faint: ink(0x8a8a8f)
+            accent: ink(0x1a75e6), on_accent: ink(0xffffff), accent_ink: ink(0x1a75e6)
+            hover: black(0.10), press: black(0.19)
+            panel: ink(0xececed), well: ink(0xe2e2e4), field: ink(0xffffff), field_line: black(0.24)
+            button: ink(0xffffff), menu: ink(0xf4f4f5), good: ink(0x2fb457), warning: ink(0xb35900)
+        },
+        .Dark => Palette {
+            page: ink(0x1e1e20), sidebar: ink(0x2b2b2e), line: black(0.5)
+            text: ink(0xececee), soft: ink(0xa9a9b0), faint: ink(0x86868c)
+            accent: ink(0x1a75e6), on_accent: ink(0xffffff), accent_ink: ink(0x52a5ff)
+            hover: white(0.022), press: white(0.038)
+            panel: ink(0x2d2d30), well: ink(0x252528), field: ink(0x1e1e20), field_line: white(0.07)
+            button: ink(0x4b4b50), menu: ink(0x333337), good: ink(0x34c763), warning: ink(0xffb057)
+        },
+    }
+}

@@ -1,0 +1,159 @@
+/// What the app shows, and how each message changes it. Nothing here touches the machine: a
+/// change that should reach it is left in `State.todo` for `perform`.
+namespace blood_rdp_manager
+
+@derive(Copy, Eq, Show)
+pub enum Page { Favorites, Devices, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Connecting, Connected }
+
+/// A computer on the list while the app runs.
+@derive(Eq, Show)
+pub struct Device { pub id: u64, pub pc: Computer, pub phase: Phase = .Idle }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { General, Display }
+
+/// The form that adds or changes a computer, as typed.
+@derive(Eq)
+pub struct Editor {
+    /// `.None` adds a computer.
+    pub target: Option<u64> = .None
+    pub tab: Tab = .General
+    pub host: str = ""
+    pub user: str = ""
+    pub password: Secret = Secret {}
+    pub name: str = ""
+    pub group: str = ""
+    pub size: Option<Size> = .None
+}
+
+/// The question for a user name and password before a session starts.
+@derive(Eq)
+pub struct Logon { pub id: u64, pub user: str, pub password: Secret = Secret {}, pub remember: bool = false }
+
+/// A session that failed.
+@derive(Eq, Show)
+pub struct Problem { pub id: u64, pub reason: str }
+
+/// The dialog in front of the window.
+@derive(Eq)
+pub enum Sheet {
+    Editor(Editor)
+    Logon(Logon)
+    Remove { id: u64 }
+    Problem(Problem)
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuKind { Device { id: u64 }, Sort, User, Group, Size, DefaultSize }
+
+/// An open menu, with its corner at a spot or else in the middle of the window.
+@derive(Copy, Eq, Show)
+pub struct Menu { pub kind: MenuKind, pub at: Option<Spot>, pub cursor: Option<u64> = .None }
+
+/// A point of the window.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: f32, pub y: f32 }
+
+pub struct Item {
+    pub label: str
+    pub msg: Msg
+    pub shortcut: str = ""
+    pub checked: bool = false
+    pub enabled: bool = true
+    /// Starts a new section.
+    pub line: bool = false
+}
+
+/// What the app knows about the machine.
+pub struct Machine {
+    /// Where the list of computers is saved.
+    pub folder: str = ""
+    /// The theme of the system, or `.None` if it does not say.
+    pub theme: Option<ui.tokens.Theme> = .None
+    /// Whether there is a credential store for passwords.
+    pub vault: bool = false
+}
+
+pub struct State {
+    pub devices: Vec<Device> = []
+    pub next_id: u64 = 1
+    pub settings: Settings = Settings {}
+    pub machine: Machine = Machine {}
+    pub page: Page = .Devices
+    pub search: str = ""
+    /// The groups whose cards are hidden.
+    pub folded: Vec<str> = []
+    pub sheet: Option<Sheet> = .None
+    /// Failures that wait for the open dialog to close.
+    pub problems: Vec<Problem> = []
+    pub menu: Option<Menu> = .None
+    /// Trouble with the saved list, shown until the user closes it.
+    pub notice: str = ""
+    /// Unix seconds.
+    pub now: u64 = 0
+    /// Whether the window has the keyboard.
+    pub focused: bool = true
+    pub todo: Vec<Effect> = []
+}
+
+/// Something to do outside the window.
+@derive(Eq)
+pub enum Effect {
+    Save(Library)
+    /// Looks up the password filed under `key`, then answers `Msg.Password`.
+    FindPassword { id: u64, key: str }
+    KeepPassword { key: str, password: str }
+    ForgetPassword { key: str }
+    Start { id: u64, order: Order }
+    Stop { id: u64 }
+    /// Looks at the clock and the running sessions.
+    Poll
+    ReadTheme
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field { Search, Host, User, Name, Group }
+
+pub enum Msg {
+    Go(Page)
+    Arrange(Layout)
+    SortBy(Sort)
+    Wear(Look)
+    SetDefaultSize(Size)
+    Fold(str)
+    CloseNotice
+
+    Connect { id: u64 }
+    Disconnect { id: u64 }
+    Edit { id: u64 }
+    Duplicate { id: u64 }
+    Remove { id: u64 }
+    ToggleFavorite { id: u64 }
+    Add
+    Focus(ui.Id)
+
+    OpenMenu { kind: MenuKind, at: Option<Spot> }
+    MoveCursor { down: bool }
+    /// Does what a row of the open menu says.
+    Choose(u64)
+    CloseMenu
+
+    Type { field: Field, text: str }
+    TypePassword(ui.FieldChange)
+    ShowTab(Tab)
+    SetSize(Option<Size>)
+    SetRemember(bool)
+    Submit
+    Dismiss
+
+    Password { id: u64, found: Option<str> }
+    Heard(Report)
+    Now(u64)
+    SystemTheme(Option<ui.tokens.Theme>)
+    Trouble(str)
+    Poll
+    WindowFocused(bool)
+}
