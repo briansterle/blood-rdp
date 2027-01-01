@@ -502,7 +502,7 @@ priv fn Peer.push_tile(mut p: Peer, image: rdp.codec.Image, tile: rdp.codec.Rect
 pub fn Peer.fd(p: Peer) -> std.os.BorrowedFd { p.link.fd() }
 
 /// Sends what waits for room, and appends the input that has arrived to `events`. Never waits.
-pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     p.link.flush()?
     let _ = p.link.receive()?
     while p.link.take_buffered()? {}
@@ -528,7 +528,7 @@ pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net,
     p.link.flush()?
 }
 
-priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { std.sys.Clock } fails { rdp.link.Error, rdp.Error } {
+priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     match rdp.Mcs.decode(rdp.data_payload(pdu)?)? {
         .Disconnect => fail rdp.link.Error.Closed,
         .Data { channel, payload } if channel == p.session.sender.channel => {
@@ -558,7 +558,7 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
             }
         }
         .Data { channel, payload } if p.pipeline.carries(channel) => {
-            if p.pipeline.receive(payload, p.clock.elapsed_ms(), mut p.link.tx)? { p.tracker.reset() }
+            if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx)? { p.tracker.reset() }
         }
         .Data { channel, payload } if p.clip_channel == .Some(channel) => {
             let whole = try p.clip_joiner.take(payload)

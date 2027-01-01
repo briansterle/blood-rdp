@@ -1,0 +1,10 @@
+namespace rdp
+
+/// What is known about the network between two ends.
+@derive(Copy, Eq, Show)
+pub struct Way {
+    /// The bytes per millisecond that it has lately carried. It may well carry more.
+    pub rate: u64
+    /// By how many milliseconds a packet now takes longer than at best.
+    pub delay: u64
+}

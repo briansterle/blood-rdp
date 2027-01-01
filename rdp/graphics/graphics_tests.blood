@@ -50,15 +50,30 @@ test "a client that falls behind is given time" {
     let p = Pace.new(200)
     p.sent(1, 1000, 0)
     assert p.is_open(200)
-    p.shown(1, 100)
+    p.shown(1, 100, .None)
     p.sent(2, 1000, 100)
     p.sent(3, 1000, 116)
     assert p.is_open(240) // 100 ms is what the way there and back takes
     assert !p.is_open(241)
-    p.shown(2, 250)
+    p.shown(2, 250, .None)
     assert p.is_open(250)
     p.stop()
     assert p.is_open(100_000)
+}
+
+test "a near client that draws slowly gets the next frame meanwhile" {
+    let p = Pace.new(1)
+    p.sent(1, 1000, 0)
+    p.shown(1, 5, .None)
+    p.sent(2, 100_000, 100)
+    assert p.is_open(160)
+    p.sent(3, 100_000, 120)
+    assert !p.is_open(160)
+    p.shown(2, 170, .Some(rdp.Way { rate: 100_000, delay: 20 }))
+    assert p.is_open(170) && p.budget() == .None
+    // A queue shows a slow network, whatever it carried before.
+    p.shown(3, 400, .Some(rdp.Way { rate: 100_000, delay: 150 }))
+    assert p.budget() is .Some(_)
 }
 
 /// Sends pictures of `size` bytes, or less if the budget says so, over a link that takes `rate` bytes
@@ -70,7 +85,7 @@ priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
         last = std.num.min(size, p.budget() ?? size)
         p.sent(frame, last, now)
         now += way + last / rate
-        p.shown(frame, now)
+        p.shown(frame, now, .None)
     }
     last
 }
@@ -87,12 +102,12 @@ test "a link that recovers gets its budget back" {
     let p = Pace.new(40)
     for frame in 0u32..8 {
         p.sent(frame, p.budget() ?? 100_000, frame.to_u64() * 1000)
-        p.shown(frame, frame.to_u64() * 1000 + 600)
+        p.shown(frame, frame.to_u64() * 1000 + 600, .None)
     }
     assert (p.budget() ?? 1_000_000) < 20_000
     for frame in 8u32..30 {
         p.sent(frame, p.budget() ?? 100_000, frame.to_u64() * 1000)
-        p.shown(frame, frame.to_u64() * 1000 + 42)
+        p.shown(frame, frame.to_u64() * 1000 + 42, .None)
     }
     assert p.budget() == .None
 }

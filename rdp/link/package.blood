@@ -1,4 +1,6 @@
 /// `rdp.link`: a TLS connection that carries whole RDP PDUs, for clients and servers.
+///
+/// `way_shim.c` runs as trusted native code.
 Package {
     name: "rdp.link"
     caps: [.Net, .Random]
@@ -7,4 +9,11 @@ Package {
         Dep { name: "rdp.nla" },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
     ]
+    ffi: Ffi {
+        symbols: ["rl_*"]
+        common: Link {
+            c_sources: ["way_shim.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
 }

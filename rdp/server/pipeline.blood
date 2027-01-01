@@ -89,7 +89,7 @@ fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.stage != .A
 
 /// Takes what the client sent on the static channel. Returns whether the client starts afresh, with
 /// an empty surface.
-fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
     let .Some(message) = p.chunks.take(chunk)? else { return false }
     match rdp.DynamicReply.decode(message)? {
         .Capabilities { .. } => if p.stage == .Asked {
@@ -106,28 +106,28 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, mut tx: Vec<u8>) -> 
             p.parts.clear()
             p.parts.push_bytes(data)
             p.expected = total
-            if p.parts.len() == total { return p.finish_parts(now, mut tx)? }
+            if p.parts.len() == total { return p.finish_parts(now, way, mut tx)? }
         }
         .Data { channel: GRAPHICS, data } => {
-            if p.expected == 0 { return p.reports(data, now, mut tx)? }
+            if p.expected == 0 { return p.reports(data, now, way, mut tx)? }
             if p.parts.len() + data.len() > p.expected { fail rdp.Error.Malformed { part: .Channel } }
             p.parts.push_bytes(data)
-            if p.parts.len() == p.expected { return p.finish_parts(now, mut tx)? }
+            if p.parts.len() == p.expected { return p.finish_parts(now, way, mut tx)? }
         }
         _ => {} // a channel that was never asked for
     }
     false
 }
 
-priv fn Pipeline.finish_parts(mut p: Pipeline, now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+priv fn Pipeline.finish_parts(mut p: Pipeline, now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
     let whole = std.mem.take(mut p.parts)
     p.expected = 0
-    let fresh = p.reports(whole, now, mut tx)?
+    let fresh = p.reports(whole, now, way, mut tx)?
     p.parts = whole
     fresh
 }
 
-priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
     let r = rdp.Reader.new(message)
     let fresh = false
     while r.remaining() > 0 {
@@ -148,7 +148,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u
                 p.wrap(mut tx)
                 fresh = true
             }
-            .Shown { frame, silent } => if silent { p.pace.stop() } else { p.pace.shown(frame, now) },
+            .Shown { frame, silent } => if silent { p.pace.stop() } else { p.pace.shown(frame, now, way) },
             .CacheOffer => {
                 p.push(.DeclineCache)
                 p.wrap(mut tx)

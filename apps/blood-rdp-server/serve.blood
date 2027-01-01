@@ -25,7 +25,7 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -93,7 +93,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
 }
 
 /// Shows a moving test picture until the client leaves.
-pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error } {
+pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     let size = peer.session.desktop
     let demo = Demo.new(size)
     let events: Vec<rdp.Input> = []

@@ -120,6 +120,18 @@ pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc } fail
     std.os.set_option(link.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
 }
 
+/// What the system tells about a connection, from `way_shim.c`.
+pub shareable extern service Sys {
+    priv fn way(fd: i32, mut out: [u64]) -> i32 = "rl_way"
+}
+
+/// What the system knows about the way to the other end, if it tells.
+pub fn Link.way(link: Link) -> Option<rdp.Way> needs { Sys } {
+    let found: [u64; 2] = [0, 0]
+    if Sys.way(link.fd().raw_fd(), mut found) != 0 { return .None }
+    .Some(rdp.Way { rate: found[0] / 1000, delay: found[1] / 1000 })
+}
+
 /// Whether the network has yet to take data. Wait until the socket is writable, then `flush`.
 pub fn Link.is_full(link: Link) -> bool { link.waiting.len() > 0 }
 
