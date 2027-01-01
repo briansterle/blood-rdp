@@ -45,6 +45,6 @@ pub fn read_file(path: str) -> (File, Computer) needs { std.sys.Fs } fails { Bad
     let size: Option<Size> = if p.size is .Some(size) { .Some(Size { width: size.width.to_u32(), height: size.height.to_u32() }) } else { .None }
     (
         File { path: path.clone(), token: !p.gateway_token.is_empty(), routing: !p.routing.is_empty() },
-        Computer { address: Address { host, port }, gateway, account, size, full_screen: p.full_screen },
+        Computer { address: Address { host, port }, gateway, account, size, full_screen: p.full_screen, all_monitors: p.multimon },
     )
 }

@@ -106,6 +106,7 @@ pub struct Computer {
     /// `.None` follows the settings.
     @std.Json(omit_empty: true) pub size: Option<Size> = .None
     pub full_screen: bool = false
+    pub all_monitors: bool = false
     pub favorite: bool = false
     /// Unix seconds.
     @std.Json(omit_empty: true) pub last_connected: Option<u64> = .None

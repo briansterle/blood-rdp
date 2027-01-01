@@ -77,8 +77,8 @@ test "the password is in the child's environment and not on its command line" {
 
 test "a session goes through the gateway of its computer" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
-        let order = Order { gateway: .Some(Gateway { host: "gate" }), ..corp("") }
-        assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --gateway gate --size 800x600 --full-screen -u ana -d CORP --replace-pin bb")]
+        let order = Order { gateway: .Some(Gateway { host: "gate" }), all_monitors: true, ..corp("") }
+        assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --gateway gate --size 800x600 --full-screen --all-monitors -u ana -d CORP --replace-pin bb")]
     }
 }
 

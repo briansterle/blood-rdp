@@ -29,6 +29,7 @@ pub struct Editor {
     pub gateway: str = ""
     pub size: Option<Size> = .None
     pub full_screen: bool = false
+    pub all_monitors: bool = false
 }
 
 /// The question for a user name and password before a session starts.
@@ -171,6 +172,7 @@ pub enum Msg {
     ShowTab(Tab)
     SetSize(Option<Size>)
     SetFullScreen(bool)
+    SetAllMonitors(bool)
     SetRemember(bool)
     /// Accepts the new certificate that the open dialog shows.
     Trust
