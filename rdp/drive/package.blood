@@ -11,7 +11,7 @@ Package {
         Dep { name: "rdp" },
     ]
     ffi: Ffi {
-        symbols: ["rd_*", "ftruncate"]
+        symbols: ["rd_*"]
         common: Link {
             c_sources: ["drive_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]

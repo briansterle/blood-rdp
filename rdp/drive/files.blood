@@ -149,6 +149,7 @@ priv fn Handle.stat(h: Handle) -> std.sys.CStat needs { std.os.Libc } fails { st
     match h.body {
         .File(file) => file.fstat()?,
         .Folder(folder) => folder.borrow_dir().as_fd().fstat()?,
+        .Closed => fail std.os.Errno { code: std.os.EBADF },
     }
 }
 
@@ -156,6 +157,7 @@ priv fn Handle.raw(h: Handle) -> i32 {
     match h.body {
         .File(file) => file.borrow().raw_fd(),
         .Folder(folder) => folder.borrow_dir().raw_fd(),
+        .Closed => -1,
     }
 }
 
@@ -185,7 +187,12 @@ priv fn ticks(time: std.os.Timespec) -> u64 { rdp.windows_time(time.sec, time.ns
 fn volume(share: Share) -> rdp.VolumeFacts needs { std.os.Libc, Sys } fails { rdp.DriveFailure, std.os.Errno } {
     let folder = share.root.borrow_dir().as_fd()
     let (total, free) = (0u64, 0u64)
-    if Sys.room(folder.raw_fd(), mut total, mut free) < 0 { fail .Other }
+    let rc = if std.os.target() is .Windows {
+        Sys.room_path(std.bytes.of_str(share.path), mut total, mut free)
+    } else {
+        Sys.room(folder.raw_fd(), mut total, mut free)
+    }
+    if rc < 0 { fail .Other }
     let stat = folder.fstat()?
     rdp.VolumeFacts {
         label: share.name.clone()
@@ -205,12 +212,12 @@ fn make_change(share: Share, mut h: Handle, change: rdp.FileChange) needs { std.
                 let now = mode & OWNER_WRITES == 0
                 if wanted != now { std.os.fchmod(h.raw(), if wanted { mode & ~ANYONE_WRITES } else { mode | OWNER_WRITES })? }
             }
-            if accessed is .Some(_) || written is .Some(_) {
+            if (accessed is .Some(_) || written is .Some(_)) && !(std.os.target() is .Windows) {
                 std.os.futimens(h.raw(), std.os.FileTimes { access: timespec(accessed), modified: timespec(written) })?
             }
         }
-        .Size { bytes } => resize(h, bytes)?,
-        .Allocation { bytes } => if bytes < h.facts()?.size { resize(h, bytes)? },
+        .Size { bytes } => resize(mut h, bytes)?,
+        .Allocation { bytes } => if bytes < h.facts()?.size { resize(mut h, bytes)? },
         .Delete { yes } => {
             if h.names.is_empty() { fail .Denied }
             if yes && (h.body is .Folder(folder)) && !is_empty(folder)? { fail .NotEmpty }
@@ -233,10 +240,30 @@ fn make_change(share: Share, mut h: Handle, change: rdp.FileChange) needs { std.
     }
 }
 
-priv fn resize(h: Handle, bytes: u64) needs { Sys } fails { rdp.DriveFailure, std.os.Errno } {
+priv fn drop_body(move body: Body) needs { std.os.Libc } {
+    match move body {
+        .File(old) => std.os.close_quiet(move old),
+        .Folder(old) => old.close_quiet(),
+        .Closed => {}
+    }
+}
+
+priv fn resize(mut h: Handle, bytes: u64) needs { std.os.Libc } fails { rdp.DriveFailure, std.os.Errno } {
     if bytes > LAST_OFFSET { fail .BadRequest }
     if h.body is .Folder(_) { fail .IsDirectory }
-    let _ = Sys.cut(h.raw(), bytes.to_i64())?
+    let body = std.mem.replace(mut h.body, .Closed)
+    match move body {
+        .File(file) => {
+            let result = try std.os.ftruncate(mut file, bytes)
+            drop_body(move std.mem.replace(mut h.body, .File(file)))
+            result?
+        }
+        .Folder(folder) => {
+            drop_body(move std.mem.replace(mut h.body, .Folder(folder)))
+            fail .IsDirectory
+        }
+        .Closed => fail .BadHandle,
+    }
 }
 
 priv fn timespec(time: Option<u64>) -> std.os.Timespec {
@@ -293,6 +320,7 @@ priv fn Handle.rewind(mut h: Handle, move pattern: str) needs { std.os.Libc } fa
     match move std.mem.replace(mut h.body, .Folder(fresh)) {
         .File(old) => std.os.close_quiet(move old),
         .Folder(old) => old.close_quiet(),
+        .Closed => {}
     }
     h.listing = Listing.new(.Some(pattern))
 }

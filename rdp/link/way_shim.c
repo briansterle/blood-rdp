@@ -1,6 +1,16 @@
 /* What the system knows about a TCP connection. Trusted native code. */
-#include <netinet/in.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#if defined(_WIN32)
+/* On Windows, BorrowedFd.raw_fd() is an index into Blood's own table, not a SOCKET. */
+void rl_expect_answers(int32_t fd, int32_t seconds) { (void)fd; (void)seconds; }
+int32_t rl_way(int32_t fd, uint64_t *way, size_t count) {
+    (void)fd, (void)way, (void)count;
+    return -1;
+}
+#else
+#include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
 #if defined(__linux__)
@@ -46,4 +56,5 @@ int32_t rl_way(int32_t fd, uint64_t *way, size_t count) {
     (void)fd, (void)way, (void)count;
     return -1;
 }
+#endif
 #endif

@@ -137,9 +137,11 @@ pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc, Sys }
 
 priv fn tune_socket(fd: std.os.Fd) needs { std.sys.Net, std.os.Libc, Sys } fails { Error } {
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail Error.Network(e) }
-    Sys.expect_answers(fd.borrow().raw_fd(), MAX_SILENCE_S)
-    // Without this option everything still works, only later.
-    std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
+    if !(std.os.target() is .Windows) {
+        Sys.expect_answers(fd.borrow().raw_fd(), MAX_SILENCE_S)
+        // Without this option everything still works, only later.
+        std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
+    }
 }
 
 /// What the system knows about a connection, from `way_shim.c`.

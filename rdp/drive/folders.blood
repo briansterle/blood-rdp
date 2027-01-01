@@ -3,8 +3,7 @@ namespace rdp.drive
 
 pub shareable extern service Sys {
     priv fn room(folder: i32, mut total: u64, mut free: u64) -> i32 = "rd_room"
-    /// `std.os.ftruncate` wants to own the file, which stays in a list here.
-    priv fn cut(file: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    priv fn room_path(path: [u8], mut total: u64, mut free: u64) -> i32 = "rd_room_path"
 }
 
 /// Most files open at a time, in all folders. Programs may have 1024 on most systems.
@@ -22,9 +21,9 @@ const LIST_CHUNK: u64 = 32 * 1024
 /// The largest offset that a file can have.
 const LAST_OFFSET: u64 = 0x7FFF_FFFF_FFFF_FFFF
 
-priv linear struct Share { root: std.os.DirFd, name: str, writable: bool }
+priv linear struct Share { root: std.os.DirFd, path: str, name: str, writable: bool }
 
-priv linear enum Body { File(std.os.Fd), Folder(std.os.DirFd) }
+priv linear enum Body { File(std.os.Fd), Folder(std.os.DirFd), Closed }
 
 /// A list that the server reads name by name. The two names that every folder has come first.
 priv struct Listing { cursor: std.os.DirCursor, buffer: std.bytes.Bytes, pattern: Option<str>, dots: u64, empty: bool }
@@ -57,7 +56,7 @@ pub fn Folders.new() -> Folders { Folders { shares: Vec.new_linear(), handles: V
 /// Shares the folder at `path`. Requests name it by its place, counted from 1.
 pub fn Folders.add(mut f: Folders, name: str, path: str, writable: bool) needs { std.os.Libc } fails { Error } {
     let root = std.os.DirFd.open_dir(path) catch { _ => fail .Unusable }
-    f.shares.push_linear(Share { root, name: name.clone(), writable })
+    f.shares.push_linear(Share { root, path: path.clone(), name: name.clone(), writable })
 }
 
 /// Closes what the server has open, for a server that has forgotten it. Nothing is deleted.
@@ -80,6 +79,7 @@ priv fn drop_handle(move h: Handle) needs { std.os.Libc } {
     match move body {
         .File(file) => std.os.close_quiet(move file),
         .Folder(folder) => folder.close_quiet(),
+        .Closed => {}
     }
 }
 
