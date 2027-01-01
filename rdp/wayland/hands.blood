@@ -1,0 +1,106 @@
+/// What a client's input does to a keyboard and a mouse.
+namespace rdp.wayland
+
+/// One thing that a hand does.
+@derive(Copy, Eq, Show)
+enum Act {
+    /// A key by its Linux number.
+    Key { number: u32, key: rdp.Key },
+    /// Whatever key gives this character.
+    Character { code: u32, key: rdp.Key },
+    Button { number: u32, key: rdp.Key },
+    Move { x: u16, y: u16 },
+    /// Whole notches of the wheel, down or right.
+    Notches { count: i32, horizontal: bool },
+    /// A part of a notch, in 120ths, down or right.
+    Scroll { amount: i32, horizontal: bool },
+}
+
+const NOTCH: i32 = 120
+
+/// Linux counts from 8 below the keycodes of X.
+const X_OFFSET: u32 = 8
+
+const CAPS_LOCK: u32 = 58
+const NUM_LOCK: u32 = 69
+
+/// The keys and buttons that are down, to let go of when the client leaves.
+struct Hands {
+    priv keys: Vec<u32>
+    priv buttons: Vec<u32>
+    /// The first half of a character that takes two units.
+    priv half: u32
+}
+
+fn Hands.new() -> Hands { Hands { keys: [], buttons: [], half: 0 } }
+
+/// Appends what `event` does to `acts`.
+fn Hands.do(mut h: Hands, event: rdp.Input, mut acts: Vec<Act>) {
+    match event {
+        .Scancode { code, extended, key } => if rdp.keycode(code, extended) is .Some(keycode) { h.press(keycode - X_OFFSET, key, mut acts) },
+        .Move { x, y } => acts.push(.Move { x, y }),
+        .Press { button, key, x, y } => {
+            acts.push(.Move { x, y })
+            let number: u32 = match button { // BTN_LEFT and so on
+                .Left => 0x110,
+                .Right => 0x111,
+                .Middle => 0x112,
+                .Back => 0x113,
+                .Forward => 0x114,
+            }
+            if hold(mut h.buttons, number, key) { acts.push(.Button { number, key }) }
+        }
+        .Wheel { delta, horizontal, .. } => {
+            let amount = if horizontal { delta.to_i32() } else { -delta.to_i32() }
+            acts.push(if amount % NOTCH == 0 { .Notches { count: amount / NOTCH, horizontal } } else { .Scroll { amount, horizontal } })
+        }
+        // A character is typed as a whole.
+        .Unicode { unit, key: .Down } => if h.character(unit.to_u32()) is .Some(code) {
+            acts.push(.Character { code, key: .Down })
+            acts.push(.Character { code, key: .Up })
+        },
+        .Unicode { .. } | .Locks { .. } => {}
+    }
+}
+
+/// A key that is held repeats by itself, so the client's repetitions are left out.
+fn Hands.press(mut h: Hands, number: u32, key: rdp.Key, mut acts: Vec<Act>) {
+    if hold(mut h.keys, number, key) { acts.push(.Key { number, key }) }
+}
+
+/// Notes a key or button, and returns whether that is news.
+priv fn hold(mut held: Vec<u32>, one: u32, key: rdp.Key) -> bool {
+    if held.contains(one) == (key == .Down) { return false }
+    if key == .Down { held.push(one) } else { held.retain { other => other != one } }
+    true
+}
+
+/// The character that ends with this unit.
+priv fn Hands.character(mut h: Hands, unit: u32) -> Option<u32> {
+    let half = h.half
+    h.half = 0
+    if unit >= 0xD800 && unit < 0xDC00 {
+        h.half = unit
+        return .None
+    }
+    if unit < 0xDC00 || unit > 0xDFFF { return .Some(unit) }
+    if half == 0 { return .None }
+    .Some(0x10000 + ((half - 0xD800) << 10) + (unit - 0xDC00))
+}
+
+/// Presses the lock keys whose state is not what the client has. `bits` are as in `rdp.Input.Locks`.
+fn Hands.lock(mut h: Hands, bits: u8, caps: bool, num: bool, mut acts: Vec<Act>) {
+    for (number, is_on, wanted) in [(CAPS_LOCK, caps, bits & 4 != 0), (NUM_LOCK, num, bits & 2 != 0)] {
+        if is_on == wanted { continue }
+        h.press(number, .Down, mut acts)
+        h.press(number, .Up, mut acts)
+    }
+}
+
+/// Lets go of everything.
+fn Hands.release(mut h: Hands, mut acts: Vec<Act>) {
+    for number in h.keys { acts.push(.Key { number, key: .Up }) }
+    for number in h.buttons { acts.push(.Button { number, key: .Up }) }
+    h.keys.clear()
+    h.buttons.clear()
+}

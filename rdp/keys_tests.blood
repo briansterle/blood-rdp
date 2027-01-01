@@ -1,4 +1,4 @@
-namespace rdp.screen
+namespace rdp
 
 test "scan codes become the keycodes X uses on Linux" {
     assert keycode(0x1E, false) == .Some(38) // A

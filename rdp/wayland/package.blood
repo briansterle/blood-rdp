@@ -1,0 +1,24 @@
+/// `rdp.wayland`: the desktop that this user has on Wayland: its picture, pointer, input and clipboard.
+///
+/// Wayland has no protocol for that which all desktops share. GNOME gives it to us directly, and the others
+/// through the desktop portals, which ask the user first. Both speak D-Bus, and the picture comes over PipeWire.
+///
+/// `keysym` of libxkbcommon runs as trusted native code.
+Package {
+    name: "rdp.wayland"
+    caps: []
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+        Dep { name: "rdp.bus", allow_ffi: true },
+        Dep { name: "rdp.cast", allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["xkb_utf32_to_keysym"]
+        linux: Link { libs: ["xkbcommon"] }
+        macos: Link {
+            c_sources: ["no_xkb_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

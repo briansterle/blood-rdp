@@ -1,0 +1,166 @@
+/// The desktop that a user has on Wayland, for one client.
+namespace rdp.wayland
+
+/// libxkbcommon knows the names of characters as keys. It keeps no state for that.
+pub shareable extern service Xkb {
+    priv fn keysym(character: u32) -> u32 = "xkb_utf32_to_keysym"
+}
+
+pub linear struct Session {
+    priv line: Line
+    priv cast: rdp.cast.Cast
+    priv place: rdp.bus.Value
+    priv token: str
+    /// Nobody has taken the token yet.
+    priv is_token_new: bool
+    priv hands: Hands
+    priv board: Board
+    priv acts: Vec<Act>
+    /// The desktop said that the session is over.
+    priv has_ended: bool
+    /// The question how the lock keys are, and how they are to be.
+    priv locks: Option<(u32, u8)>
+}
+
+/// Begins to share the desktop of the user with the number `user`, whose session bus is at `address`. `token` is
+/// what `take_token` gave before, or empty.
+pub fn Session.open(address: str, user: u32, token: str) -> Session needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+    let line = Line.open(address, user) catch { e => fail why(e) }
+    errdefer { line.close() }
+    let Begun { cast, place, token: next } = line.start(token)?
+    let is_token_new = !next.is_empty()
+    Session { line, cast, place, token: next, is_token_new, hands: Hands.new(), board: Board.new(), acts: [], has_ended: false, locks: .None }
+}
+
+/// Lets go of everything and ends the session.
+pub fn Session.close(move s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } {
+    s.release()
+    let Session { line, cast, board, .. } = move s
+    board.close()
+    cast.close()
+    // The desktop ends a session whose owner leaves the bus.
+    line.close()
+}
+
+/// What to open the next session with, so that nobody is asked again. It works once.
+pub fn Session.take_token(mut s: Session) -> Option<str> { if std.mem.replace(mut s.is_token_new, false) { .Some(s.token.clone()) } else { .None } }
+
+pub fn Session.size(s: Session) -> rdp.Desktop needs { rdp.cast.Sys } { s.cast.size() }
+
+/// Becomes readable when something happens, also on the clipboard.
+pub fn Session.fd(s: Session) -> i32 { s.line.group.fd() }
+
+/// Replaces `areas` with what changed since the last call.
+pub fn Session.changes(mut s: Session, mut areas: Vec<rdp.codec.Rect>) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+    let result = try s.cast.changes(mut areas)
+    if s.has_ended || result == .Err(.Ended) {
+        s.begin_again()?
+        fail .Resized
+    }
+    if result == .Err(.Resized) { fail .Resized }
+}
+
+/// GNOME ends a session when the monitor changes, and then there is another one to share.
+priv fn Session.begin_again(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+    let Begun { cast, place, .. } = s.line.start_again(s.place) catch { _ => fail .Lost }
+    std.mem.replace(mut s.cast, cast).close()
+    s.place = place
+    s.has_ended = false
+    s.hands = Hands.new()
+    s.board.stop()
+    s.board.offer_again(mut s.line)
+}
+
+/// Copies `areas` of the desktop into `image`, which must have its size.
+pub fn Session.grab(mut s: Session, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { rdp.cast.Sys } { s.cast.grab(areas, mut image) }
+
+/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+pub fn Session.take_pointer(mut s: Session) -> Option<rdp.Pointer> needs { rdp.cast.Sys } { s.cast.take_pointer() }
+
+/// Plays `events` at once, as if they came from this machine's own keyboard and mouse.
+pub fn Session.play(mut s: Session, events: [rdp.Input]) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } {
+    for event in events {
+        if event is .Locks { bits } { s.ask_locks(bits) } else { s.hands.do(event, mut s.acts) }
+    }
+    s.perform()
+}
+
+/// Lets go of everything that is held down.
+pub fn Session.release(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } {
+    s.hands.release(mut s.acts)
+    s.perform()
+}
+
+/// The portals do not tell how the lock keys are.
+priv fn Session.ask_locks(mut s: Session, bits: u8) needs { rdp.bus.Sys } {
+    let .Mutter { session, .. } = s.line.route else { return }
+    let question = rdp.bus.Message.call(MUTTER, session, "org.freedesktop.DBus.Properties", "GetAll", [.Text(MUTTER_SESSION)])
+    // A bus that is gone shows when it is listened to.
+    if (try s.line.bus.send(question)) is .Ok(call) { s.locks = .Some((call, bits)) }
+}
+
+priv fn Session.perform(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } {
+    if s.acts.is_empty() { return }
+    let size = s.cast.size()
+    for act in s.acts {
+        let named: Act = if act is .Character { code, key } { .Character { code: Xkb.keysym(code), key } } else { act }
+        s.line.bus.tell(s.line.route.act(named, size))
+    }
+    s.acts.clear()
+    if (try s.line.bus.flush()) is .Err(_) { s.has_ended = true }
+}
+
+priv fn Session.flush(mut s: Session) needs { rdp.bus.Sys } fails { Error } { s.line.bus.flush() catch { _ => fail .Lost } }
+
+/// What somebody copied here since the last call. This also moves on what programs paste, and hears what else the
+/// desktop says. So call it before `changes`, and whenever `fd` is readable.
+pub fn Session.take_clip(mut s: Session) -> Option<rdp.Clip> needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } fails { Error } {
+    s.listen() catch { _ => fail .Lost }
+    s.board.take_clip()
+}
+
+priv fn Session.listen(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } fails { rdp.bus.Error } {
+    while s.line.bus.take()? is .Some(m) {
+        if m.kind is .Return | .Failure {
+            if s.locks is .Some((call, bits)) && call == m.answers {
+                s.locks = .None
+                let states: rdp.bus.Value = if m.body.is_empty() { .options([]) } else { m.body[0].clone() }
+                if states.find("CapsLockState") is .Some(.Bool(caps)) && states.find("NumLockState") is .Some(.Bool(num)) {
+                    s.hands.lock(bits, caps, num, mut s.acts)
+                    s.perform()
+                }
+            } else { s.board.hear_answer(m, mut s.line)? }
+            continue
+        }
+        rdp.bus.close_files(m)
+        if m.sender != s.line.owner { continue }
+        match s.line.route.hear(m) {
+            .Closed => { s.has_ended = true }
+            news => s.board.hear(news, mut s.line)?,
+        }
+    }
+    s.board.step(mut s.line)?
+    s.line.bus.flush()?
+}
+
+/// Offers `clip` to all programs, also to those who wait for a promised picture.
+pub fn Session.set_clip(mut s: Session, clip: rdp.Clip) needs { rdp.bus.Sys } fails { Error } {
+    s.board.set(clip, mut s.line) catch { _ => fail .Lost }
+    s.flush()?
+}
+
+/// Offers a picture that is not here yet.
+pub fn Session.promise_clip(mut s: Session) needs { rdp.bus.Sys } fails { Error } {
+    s.board.promise(mut s.line)
+    s.flush()?
+}
+
+/// Whether somebody began to wait for the promised picture since the last call. Answer with `set_clip` or
+/// `refuse_clip`.
+pub fn Session.is_clip_wanted(mut s: Session) -> bool { s.board.take_wanted() }
+
+/// Tells those who wait for the promised picture that it does not come.
+pub fn Session.refuse_clip(mut s: Session) needs { rdp.bus.Sys } fails { Error } {
+    s.board.refuse(mut s.line)
+    s.flush()?
+}

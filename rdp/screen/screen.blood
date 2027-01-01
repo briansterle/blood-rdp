@@ -112,7 +112,7 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
     if events.len() == 0 { return }
     for event in events {
         match event {
-            .Scancode { code, extended, key } => if keycode(code, extended) is .Some(one) { s.press(one, key) },
+            .Scancode { code, extended, key } => if rdp.keycode(code, extended) is .Some(one) { s.press(one, key) },
             .Move { x, y } => Sys.move_to(s.handle, x.to_i32(), y.to_i32()),
             .Press { button, key, x, y } => {
                 Sys.move_to(s.handle, x.to_i32(), y.to_i32())
