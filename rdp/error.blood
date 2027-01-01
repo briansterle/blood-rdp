@@ -18,6 +18,7 @@ pub enum Part {
     Channel,
     Redirection,
     Gateway,
+    TimeZone,
 }
 
 /// Why a server turned down the offered security protocols ([MS-RDPBCGR] 2.2.1.2.2).

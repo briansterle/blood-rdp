@@ -65,7 +65,8 @@ If the network fails, the window stays, with a darker picture, and the client
 connects again until you close it. A gap of some seconds does not end the session
 at all.
 
-The server hears which layout your keyboard has when you connect.
+The server hears which layout your keyboard has when you connect, and which time
+zone you are in.
 
 Windows servers with Remote Desktop Services give each computer a license. It is
 kept in ~/.config/blood-rdp/licenses and shown again the next time.

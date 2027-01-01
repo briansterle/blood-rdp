@@ -33,6 +33,7 @@ priv struct Surroundings {
     computer: str
     /// The keyboard's layout, by the number that Windows has for it.
     keyboard: u32
+    zone: rdp.TimeZone
 }
 
 /// The password from the environment, or else from the terminal. It is empty if the user gives none.
@@ -56,11 +57,22 @@ priv fn find_gateway(args: Plan, move login: rdp.nla.Login) -> Option<rdp.link.G
 /// Longest password to type, in bytes. Windows takes 127 characters.
 const MAX_PASSWORD: u64 = 512
 
-priv fn surroundings(args: Plan, keyboard: u32) -> Surroundings needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+priv fn surroundings(args: Plan, keyboard: u32) -> Surroundings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Stop } {
     let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
     let password = find_password("BLOOD_RDP_PASSWORD", args.user, args.host)?
     let gateway = find_gateway(args, rdp.nla.Login { user: args.user.clone(), domain: args.domain.clone(), password: password.clone() })?
-    Surroundings { password, gateway, folder, computer: computer_name(), keyboard }
+    Surroundings { password, gateway, folder, computer: computer_name(), keyboard, zone: time_zone() }
+}
+
+/// The zone that this computer's clock shows. TZ may hold the name of one, or its rule.
+priv fn time_zone() -> rdp.TimeZone needs { std.sys.Env, std.sys.Fs } {
+    let wanted = std.sys.Env.var("TZ") ?? ""
+    let name = if wanted.starts_with(":") { wanted[1..].clone() } else { wanted }
+    let path = if name.is_empty() { "/etc/localtime" } else if name.starts_with("/") { name.clone() } else { "/usr/share/zoneinfo/$name" }
+    let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let rule = if file is .Some(bytes) { rdp.zone_rule(bytes) ?? "" } else { name }
+    let zone: Option<rdp.TimeZone> = try rdp.TimeZone.parse(rule)
+    zone ?? rdp.TimeZone {}
 }
 
 /// This computer's name as Windows would have it, which ends at the first dot and after 15 letters.
@@ -113,7 +125,7 @@ priv fn show_licenses(args: Plan, around: Surroundings, size: rdp.Desktop, limit
 
 /// Connects to one server, unless its certificate changed since it was first seen.
 priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64, host: str, to: Option<rdp.Redirection>, move licenses: Vec<rdp.License>) -> Result<rdp.client.Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let Surroundings { password, gateway, folder, computer, keyboard } = around.clone()
+    let Surroundings { password, gateway, folder, computer, keyboard, zone } = around.clone()
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
@@ -125,7 +137,7 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
             channels: channels(args)
         }
-        info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
+        info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password, zone }
         licenses
         token: std.bytes.of_str(args.routing)
     }

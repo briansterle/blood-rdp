@@ -1,0 +1,53 @@
+namespace rdp
+
+test "the zones of the world are read" {
+    let york = TimeZone.parse("EST5EDT,M3.2.0,M11.1.0")?
+    assert york == TimeZone {
+        name: "EST"
+        bias: 300
+        daylight: .Some(Daylight {
+            name: "EDT"
+            bias: -60
+            from: ClockChange { month: 3, week: 2, weekday: 0, hour: 2, minute: 0 }
+            to: ClockChange { month: 11, week: 1, weekday: 0, hour: 2, minute: 0 }
+        })
+    }
+    assert TimeZone.parse("IST-5:30")? == TimeZone { name: "IST", bias: -330 }
+    assert TimeZone.parse("UTC0")? == TimeZone {}
+    let .Some(dublin) = TimeZone.parse("IST-1GMT0,M10.5.0,M3.5.0/1")?.daylight else { fail bad_zone() }
+    assert dublin.bias == 60
+    assert dublin.to.hour == 1
+    let .Some(howe) = TimeZone.parse("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0")?.daylight else { fail bad_zone() }
+    assert (howe.name, howe.bias) == ("+11", -30)
+    // 50 hours into a Thursday is two in the morning on Saturday.
+    let .Some(gaza) = TimeZone.parse("EET-2EEST,M3.4.4/50,M10.4.4/50")?.daylight else { fail bad_zone() }
+    assert gaza.from == ClockChange { month: 3, week: 4, weekday: 6, hour: 2, minute: 0 }
+    let .Some(nuuk) = TimeZone.parse("<-02>2<-01>,M3.5.0/-1,M10.5.0/0")?.daylight else { fail bad_zone() }
+    assert nuuk.from.hour == 0
+}
+
+test "the rule is the last line of a zone file" {
+    assert zone_rule(b"TZif2\0\0\0junk\nCET-1CEST,M3.5.0,M10.5.0/3\n") == .Some("CET-1CEST,M3.5.0,M10.5.0/3")
+    assert zone_rule(b"TZif") == .None
+    assert zone_rule(b"CET-1\n") == .None
+}
+
+test "a zone fills its place in the info PDU" {
+    let out: Vec<u8> = []
+    TimeZone.parse("CET-1CEST,M3.5.0,M10.5.0/3")?.encode(mut out)
+    assert out.len() == 172
+    assert out[0..12] == b"\xC4\xFF\xFF\xFFC\0E\0T\0\0\0"
+    assert out[68..84] == b"\0\0\x0A\0\0\0\x05\0\x03\0\0\0\0\0\0\0"
+    assert out[152..172] == b"\0\0\x03\0\0\0\x05\0\x02\0\0\0\0\0\0\0\xC4\xFF\xFF\xFF"
+    let plain: Vec<u8> = []
+    TimeZone {}.encode(mut plain)
+    assert plain.len() == 172
+}
+
+test "no zone rule traps" (seed: u64, mut tape: std.Tape) {
+    let bytes = std.bytes.of_str("<-02>2:30:59<-01>-1,M3.5.0/-1,M10.5.0/167:59")
+    for _ in 0..tape.pick(4) + 1 { bytes[tape.pick(bytes.len())] = tape.pick(128).to_u8() }
+    let zone: Option<TimeZone> = try TimeZone.parse(std.text.from_utf8_lossy(bytes))
+    let out: Vec<u8> = []
+    if zone is .Some(z) { z.encode(mut out) }
+}

@@ -1,0 +1,131 @@
+/// The client's time zone, for servers that show each user their own time ([MS-RDPBCGR] 2.2.1.11.1.1.1).
+namespace rdp
+
+/// When the clocks change, each year anew: in `month`, on the `week`th `weekday` from Sunday (0), where 5 is the last.
+@derive(Copy, Eq, Show)
+pub struct ClockChange { pub month: u16, pub week: u16, pub weekday: u16, pub hour: u16, pub minute: u16 }
+
+@derive(Eq, Show)
+pub struct Daylight {
+    pub name: str
+    /// Minutes to add to the bias, as a rule -60.
+    pub bias: i32
+    pub from: ClockChange
+    pub to: ClockChange
+}
+
+@derive(Eq, Show)
+pub struct TimeZone {
+    pub name: str = "UTC"
+    /// Minutes from local time to UTC. West is positive.
+    pub bias: i32 = 0
+    pub daylight: Option<Daylight> = .None
+}
+
+/// Reads a rule such as `EST5EDT,M3.2.0,M11.1.0` (POSIX, 8.3).
+pub fn TimeZone.parse(rule: str) -> TimeZone fails { Error } {
+    let r = RuleReader { text: std.bytes.of_str(rule), at: 0 }
+    let zone = TimeZone { name: r.name()?, bias: r.seconds()? / 60 }
+    if r.peek() == 0 { return zone }
+    let name = r.name()?
+    // Without an offset of its own, summer is one hour ahead.
+    let bias: i32 = if r.peek() == ',' { -60 } else { r.seconds()? / 60 - zone.bias }
+    let from = r.change()?
+    zone.daylight = .Some(Daylight { name, bias, from, to: r.change()? })
+    zone
+}
+
+/// The rule in a file of the system's zones, which is its last line (RFC 9636, 3.3).
+pub fn zone_rule(file: [u8]) -> Option<str> {
+    if file.len() < 4 || file[0..4] != b"TZif" { return .None }
+    let lines = std.text.from_utf8_lossy(file[file.len() - std.num.min(file.len(), 128)..]).split("\n")
+    if lines.len() < 3 { .None } else { .Some(lines[lines.len() - 2].clone()) }
+}
+
+priv struct RuleReader { text: Vec<u8>, at: u64 }
+
+/// The next byte, or 0 at the end.
+priv fn RuleReader.peek(r: RuleReader) -> u8 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+
+priv fn RuleReader.skip(mut r: RuleReader, c: u8) -> bool {
+    let found = r.peek() == c && c != 0
+    if found { r.at += 1 }
+    found
+}
+
+/// Letters, or anything in angle brackets.
+priv fn RuleReader.name(mut r: RuleReader) -> str fails { Error } {
+    let quoted = r.skip('<')
+    let start = r.at
+    while r.peek() != 0 && (if quoted { r.peek() != '>' } else { is_letter(r.peek()) }) { r.at += 1 }
+    let name = std.text.from_utf8_lossy(r.text.view_of()[start..r.at])
+    if name.is_empty() || (quoted && !r.skip('>')) { fail bad_zone() }
+    name
+}
+
+priv fn is_letter(c: u8) -> bool { (c | 0x20) >= 'a' && (c | 0x20) <= 'z' }
+
+priv fn RuleReader.number(mut r: RuleReader) -> i32 fails { Error } {
+    let (start, value): (u64, i32) = (r.at, 0)
+    while r.peek() >= '0' && r.peek() <= '9' && r.at < start + 4 {
+        value = value * 10 + (r.peek() - '0').to_i32()
+        r.at += 1
+    }
+    if r.at == start { fail bad_zone() }
+    value
+}
+
+/// `[+-]hh[:mm[:ss]]` in seconds.
+priv fn RuleReader.seconds(mut r: RuleReader) -> i32 fails { Error } {
+    let back = r.skip('-')
+    if !back { let _ = r.skip('+') }
+    let total = r.number()? * 3600
+    for unit in [60i32, 1] { if r.skip(':') { total += r.number()? * unit } }
+    if back { -total } else { total }
+}
+
+/// `,Mm.w.d[/time]`. Other forms are for zones that no longer change their clocks that way.
+priv fn RuleReader.change(mut r: RuleReader) -> ClockChange fails { Error } {
+    if !r.skip(',') || !r.skip('M') { fail bad_zone() }
+    let month = r.number()?
+    if !r.skip('.') { fail bad_zone() }
+    let week = r.number()?
+    if !r.skip('.') { fail bad_zone() }
+    let weekday = r.number()?
+    if month < 1 || month > 12 || week < 1 || week > 5 || weekday > 6 { fail bad_zone() }
+    // Some zones count beyond the day. Windows cannot, so an hour before midnight becomes midnight.
+    let time = std.num.max(if r.skip('/') { r.seconds()? } else { 7200 }, 0)
+    let days = time / 86400
+    ClockChange {
+        month: month.to_u16()
+        week: week.to_u16()
+        weekday: ((weekday + days) % 7).to_u16()
+        hour: (time % 86400 / 3600).to_u16()
+        minute: (time % 3600 / 60).to_u16()
+    }
+}
+
+priv fn bad_zone() -> Error { .Malformed { part: .TimeZone } }
+
+pub fn TimeZone.encode(zone: TimeZone, mut out: Vec<u8>) {
+    out.push_u32_le(zone.bias.cast_unsigned())
+    push_utf16_field(mut out, zone.name, 64)
+    let (summer, bias, from, to): (str, i32, Option<ClockChange>, Option<ClockChange>) = match zone.daylight {
+        .Some(d) => (d.name.clone(), d.bias, .Some(d.from), .Some(d.to)),
+        .None => ("", 0, .None, .None),
+    }
+    push_change(mut out, to)
+    out.push_u32_le(0)
+    push_utf16_field(mut out, summer, 64)
+    push_change(mut out, from)
+    out.push_u32_le(bias.cast_unsigned())
+}
+
+/// A SYSTEMTIME without a year, which then holds for every year.
+priv fn push_change(mut out: Vec<u8>, change: Option<ClockChange>) {
+    let .Some(c) = change else {
+        out.resize_u8(out.len() + 16, 0)
+        return
+    }
+    for field in [0u16, c.month, c.weekday, c.week, c.hour, c.minute, 0, 0] { out.push_u16_le(field) }
+}

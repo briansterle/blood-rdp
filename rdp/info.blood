@@ -16,6 +16,8 @@ pub struct ClientInfo {
     /// Program to start instead of the desktop.
     pub shell: str = ""
     pub directory: str = ""
+    /// Only the client knows it: `decode` leaves it at UTC.
+    pub zone: TimeZone = TimeZone {}
 }
 
 priv fn push_terminated(mut out: Vec<u8>, s: str) {
@@ -48,7 +50,7 @@ pub fn ClientInfo.encode(info: ClientInfo, mut out: Vec<u8>) {
     push_terminated(mut out, "")
     out.push_u16_le(2)
     push_terminated(mut out, "")
-    out.resize_u8(out.len() + 172, 0) // time zone: UTC
+    info.zone.encode(mut out)
     out.push_u32_le(0)
     out.push_u32_le(0x80) // performance flags: font smoothing
     out.push_u16_le(0) // no automatic reconnection cookie
