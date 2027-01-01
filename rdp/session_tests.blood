@@ -70,6 +70,23 @@ test "input events survive the fast path in any batch size" {
     }
 }
 
+test "extended1 pause scancodes decode as pause on fast and slow paths" {
+    // Fast-path PDU: 1 event (0x04), length 4, eventFlags = EXTENDED1 (0x04), code = 0x1D.
+    let fast = b"\x04\x04\x04\x1D"
+    let got: Vec<Input> = []
+    match Frame.peek(fast)? {
+        .Fast { head, .. } => decode_input(fast, head, mut got)?,
+        .Incomplete | .Slow { .. } => { assert false }
+    }
+    assert got == [.Scancode { code: 0x46, extended: true, key: .Down }]
+
+    // Slow-path body: 1 event, pad(2), time(4), kind=4(u16), flags=0x8200(u16 release+EXTENDED1), code=0x1D(u16), pad(2).
+    let slow = b"\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x82\x1D\x00\x00\x00"
+    got.clear()
+    decode_slow_input(slow, mut got)?
+    assert got == [.Scancode { code: 0x46, extended: true, key: .Up }]
+}
+
 test "no session decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
     let wire = [tape.pick(256).to_u8() for _ in 0..tape.pick(200) + 1]
     let events: Vec<Input> = []

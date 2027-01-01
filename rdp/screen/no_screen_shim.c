@@ -20,4 +20,5 @@ void rs_key(void *s, uint32_t code, int32_t down) { (void)s; (void)code; (void)d
 void rs_button(void *s, uint32_t button, int32_t down) { (void)s; (void)button; (void)down; }
 void rs_move(void *s, int32_t x, int32_t y) { (void)s; (void)x; (void)y; }
 void rs_locks(void *s, int32_t num, int32_t caps) { (void)s; (void)num; (void)caps; }
+void rs_unicode(void *s, uint32_t unit, int32_t down) { (void)s; (void)unit; (void)down; }
 void rs_flush(void *s) { (void)s; }

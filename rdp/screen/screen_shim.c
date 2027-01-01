@@ -23,10 +23,20 @@ typedef struct rs_screen {
     xcb_damage_damage_t damage;
     xcb_shm_seg_t segment;
     uint32_t *shared;
+    uint16_t high_surrogate;
+    uint8_t unicode_key;
+    uint8_t unicode_syms_len;
+    uint32_t last_unicode_sym;
+    xcb_keysym_t *saved_syms;
 } rs_screen;
 
 void rs_close(rs_screen *s) {
     if (!s) return;
+    if (s->x && s->unicode_key && s->saved_syms) {
+        xcb_change_keyboard_mapping(s->x, 1, s->unicode_key, s->unicode_syms_len, s->saved_syms);
+        xcb_flush(s->x);
+    }
+    free(s->saved_syms);
     if (s->shared) shmdt(s->shared);
     if (s->x) xcb_disconnect(s->x);
     free(s);
@@ -230,6 +240,93 @@ void rs_locks(rs_screen *s, int32_t num, int32_t caps) {
     if (!(p->mask & XCB_MOD_MASK_2) != !num) { rs_key(s, 77, 1); rs_key(s, 77, 0); }
     if (!(p->mask & XCB_MOD_MASK_LOCK) != !caps) { rs_key(s, 66, 1); rs_key(s, 66, 0); }
     free(p);
+}
+
+static xcb_keysym_t unicode_to_keysym(uint32_t cp) {
+    switch (cp) {
+    case 0x08: return 0xFF08u; /* BackSpace */
+    case 0x09: return 0xFF09u; /* Tab */
+    case 0x0A: return 0xFF0Au; /* Linefeed */
+    case 0x0D: return 0xFF0Du; /* Return */
+    case 0x1B: return 0xFF1Bu; /* Escape */
+    case 0x7F: return 0xFFFFu; /* Delete */
+    default: break;
+    }
+    if (cp < 0x20u) return 0;
+    if (cp <= 0x7Eu || (cp >= 0xA0u && cp <= 0xFFu)) return cp;
+    if (cp >= 0x100u && cp <= 0x10FFFFu) return 0x01000000u | cp;
+    return 0;
+}
+
+static int ensure_unicode_key(rs_screen *s) {
+    if (s->unicode_key) return 0;
+    const xcb_setup_t *setup = xcb_get_setup(s->x);
+    uint8_t first = setup->min_keycode;
+    uint8_t last = setup->max_keycode;
+    if (last < first) return -1;
+    uint32_t count = (uint32_t)last - first + 1;
+    if (count > 255) count = 255;
+    xcb_get_keyboard_mapping_reply_t *map = xcb_get_keyboard_mapping_reply(
+        s->x, xcb_get_keyboard_mapping(s->x, first, (uint8_t)count), NULL);
+    if (!map) return -1;
+    uint8_t per = map->keysyms_per_keycode;
+    const xcb_keysym_t *all = xcb_get_keyboard_mapping_keysyms(map);
+    int total = xcb_get_keyboard_mapping_keysyms_length(map);
+    if (per == 0 || (size_t)total < (size_t)count * per) {
+        free(map);
+        return -1;
+    }
+    uint32_t chosen = count - 1;
+    for (uint32_t i = count; i-- > 0;) {
+        int empty = 1;
+        for (uint8_t j = 0; j < per; j++) {
+            if (all[(size_t)i * per + j] != XCB_NO_SYMBOL) { empty = 0; break; }
+        }
+        if (empty) { chosen = i; break; }
+    }
+    xcb_keysym_t *saved = malloc((size_t)per * sizeof *saved);
+    if (!saved) {
+        free(map);
+        return -1;
+    }
+    memcpy(saved, all + (size_t)chosen * per, (size_t)per * sizeof *saved);
+    s->saved_syms = saved;
+    s->unicode_syms_len = per;
+    s->unicode_key = (uint8_t)(first + chosen);
+    free(map);
+    return 0;
+}
+
+void rs_unicode(rs_screen *s, uint32_t unit, int32_t down) {
+    uint16_t u = (uint16_t)(unit & 0xFFFFu);
+    uint32_t cp = u;
+    if (u >= 0xD800u && u <= 0xDBFFu) {
+        if (down) s->high_surrogate = u;
+        else if (s->high_surrogate == u) s->high_surrogate = 0;
+        return;
+    }
+    if (u >= 0xDC00u && u <= 0xDFFFu) {
+        if (!s->high_surrogate) return;
+        cp = 0x10000u + (((uint32_t)(s->high_surrogate - 0xD800u) << 10) | (uint32_t)(u - 0xDC00u));
+        if (!down) s->high_surrogate = 0;
+    } else if (!down) {
+        s->high_surrogate = 0;
+    }
+    xcb_keysym_t sym = unicode_to_keysym(cp);
+    if (!sym || ensure_unicode_key(s) != 0) return;
+    if (s->last_unicode_sym != sym) {
+        xcb_keysym_t *syms = calloc(s->unicode_syms_len, sizeof *syms);
+        if (!syms) return;
+        syms[0] = sym;
+        /* Repeating the symbol prevents XKB from folding uppercase letters to lowercase at level 0. */
+        if (s->unicode_syms_len > 1) syms[1] = sym;
+        xcb_change_keyboard_mapping(s->x, 1, s->unicode_key, s->unicode_syms_len, syms);
+        free(syms);
+        /* Wait for X11 to apply the new mapping before the fake key event runs. */
+        free(xcb_get_input_focus_reply(s->x, xcb_get_input_focus(s->x), NULL));
+        s->last_unicode_sym = sym;
+    }
+    rs_key(s, s->unicode_key, down);
 }
 
 void rs_flush(rs_screen *s) { xcb_flush(s->x); }

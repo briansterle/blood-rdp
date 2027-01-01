@@ -118,7 +118,12 @@ pub fn decode_input(pdu: [u8], head: u64, mut events: Vec<Input>) fails { Error 
         let first = r.u8()?
         let key: Key = if first & 1 != 0 { .Up } else { .Down }
         match first >> 5 {
-            0 => events.push(.Scancode { code: r.u8()?, extended: first & 2 != 0, key }),
+            0 => {
+                let code = r.u8()?
+                // EXTENDED1 (E1) marks the Pause key sequence.
+                if first & 4 != 0 && code == 0x1D { events.push(.Scancode { code: 0x46, extended: true, key }) }
+                else { events.push(.Scancode { code, extended: first & 2 != 0, key }) }
+            }
             1 => events.push(Input.from_mouse(r.u16_le()?, r.u16_le()?, r.u16_le()?)),
             2 => events.push(Input.from_extended_mouse(r.u16_le()?, r.u16_le()?, r.u16_le()?)),
             3 => events.push(.Locks { bits: first & 0x0F }),
@@ -143,7 +148,11 @@ pub fn decode_slow_input(body: [u8], mut events: Vec<Input>) fails { Error } {
         let key: Key = if a & 0x8000 != 0 { .Up } else { .Down }
         match kind {
             0 => events.push(.Locks { bits: (b & 0x0F).to_u8() }),
-            4 => events.push(.Scancode { code: (b & 0xFF).to_u8(), extended: a & 0x0100 != 0, key }),
+            4 => {
+                let code = (b & 0xFF).to_u8()
+                if a & 0x0200 != 0 && code == 0x1D { events.push(.Scancode { code: 0x46, extended: true, key }) }
+                else { events.push(.Scancode { code, extended: a & 0x0100 != 0, key }) }
+            }
             5 => events.push(.Unicode { unit: b, key }),
             0x8001 => events.push(Input.from_mouse(a, b, c)),
             0x8002 => events.push(Input.from_extended_mouse(a, b, c)),
