@@ -60,3 +60,10 @@ test "no pointer decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape)
     for kind in [UpdateKind.PointerNew, .PointerLarge, .PointerColor, .PointerCached, .PointerPosition] { let _ = try PointerUpdate.decode(kind, body) }
     let _ = try PointerUpdate.decode_slow(body)
 }
+
+test "a window system's pointer loses the alpha in its colors" {
+    let shown = Pointer.of_blended([2, 1, 5, 0], [0x8040_0000, 0xFF01_0203])
+    assert shown == .Shape(PointerShape { width: 2, height: 1, hot_x: 1, hot_y: 0, pixels: [0x8080_0000, 0xFF01_0203] })
+    assert Pointer.of_blended([0, 0, 0, 0], []) == .Hidden
+    assert Pointer.of_blended([1, 1, 0, 0], [0]) == .Hidden
+}

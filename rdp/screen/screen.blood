@@ -104,21 +104,7 @@ pub fn Screen.take_pointer(mut s: Screen) -> Option<rdp.Pointer> needs { Sys } {
         1 => {},
         _ => return .Some(.Default),
     }
-    let (width, height) = (head[0].to_u64(), head[1].to_u64())
-    if width == 0 || height == 0 { return .Some(.Hidden) }
-    let pixels: Vec<u32> = Vec.with_capacity(width * height)
-    for i in 0..width * height { pixels.push(divide_alpha(s.cursor[i])) }
-    let shape = rdp.PointerShape { width, height, hot_x: std.num.min(head[2].to_u64(), width - 1), hot_y: std.num.min(head[3].to_u64(), height - 1), pixels }
-    .Some(if shape.is_invisible() { .Hidden } else { .Shape(shape) })
-}
-
-/// Takes the alpha out of the colors of a pixel that has it multiplied in, as X does.
-priv fn divide_alpha(pixel: u32) -> u32 {
-    let alpha = pixel >> 24
-    if alpha == 0 { return 0 }
-    let result = alpha << 24
-    for shift in [0u32, 8, 16] { result |= std.num.min(((pixel >> shift & 255) * 255 + alpha / 2) / alpha, 255) << shift }
-    result
+    .Some(rdp.Pointer.of_blended(head, s.cursor))
 }
 
 /// Plays `events` at once, as if they came from this machine's own keyboard and mouse.

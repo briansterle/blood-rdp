@@ -1,0 +1,93 @@
+namespace rdp.cast
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+/// Each task owns its own `Handle`, and the shim keeps no global state.
+pub shareable extern service Sys {
+    priv fn open(remote: i32, node: u32, ms: i32) -> Option<Handle> = "rc_open"
+    priv fn close(c: Handle) = "rc_close"
+    priv fn fd(c: Handle) -> i32 = "rc_fd"
+    priv fn width(c: Handle) -> u32 = "rc_width"
+    priv fn height(c: Handle) -> u32 = "rc_height"
+    priv fn changes(c: Handle, mut rects: [u32]) -> i64 = "rc_changes"
+    priv fn grab(c: Handle, rects: [u32], mut pixels: [u32]) = "rc_grab"
+    priv fn pointer(c: Handle, mut head: [u32], mut pixels: [u32]) -> i32 = "rc_pointer"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The pictures ended.
+    Ended,
+    Resized,
+}
+
+/// Most rectangles to take at once, as in the shim.
+const MAX_RECTS: u64 = 256
+
+/// The pictures of one monitor.
+pub linear struct Cast {
+    priv handle: Handle
+    /// What the shim reports and what it is asked for, as x, y, width, height.
+    priv raw: Vec<u32>
+    priv rects: Vec<u32>
+    /// Room for the largest pointer.
+    priv pointer: Vec<u32>
+}
+
+/// How long it may take until pictures come.
+const BEGIN_MS: i32 = 5000
+
+/// Connects to `node` of the PipeWire at the descriptor `remote`, which it closes, or of the user's own. Returns
+/// `.None` if no pictures come from there.
+pub fn Cast.open(remote: Option<i32>, node: u32) -> Option<Cast> needs { Sys } {
+    let handle = Sys.open(remote ?? -1, node, BEGIN_MS)?
+    .Some(Cast { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], pointer: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0) })
+}
+
+pub fn Cast.close(move c: Cast) needs { Sys } {
+    let Cast { handle, .. } = move c
+    Sys.close(handle)
+}
+
+/// The size of the pictures.
+pub fn Cast.size(c: Cast) -> rdp.Desktop needs { Sys } {
+    rdp.Desktop { width: Sys.width(c.handle).to_u16(), height: Sys.height(c.handle).to_u16() }
+}
+
+/// Becomes readable when `changes` has something to do.
+pub fn Cast.fd(c: Cast) -> i32 needs { Sys } { Sys.fd(c.handle) }
+
+/// Replaces `areas` with what changed since the last call.
+pub fn Cast.changes(mut c: Cast, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
+    areas.clear()
+    let count = Sys.changes(c.handle, mut c.raw)
+    if count == -2 { fail .Resized }
+    if count < 0 { fail .Ended }
+    for i in 0..count.to_u64() {
+        let at = i * 4
+        areas.push(rdp.codec.Rect {
+            x: c.raw[at].to_u64()
+            y: c.raw[at + 1].to_u64()
+            width: c.raw[at + 2].to_u64()
+            height: c.raw[at + 3].to_u64()
+        })
+    }
+}
+
+/// Copies `areas` of the newest picture into `image`, which must have its size.
+pub fn Cast.grab(mut c: Cast, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } {
+    c.rects.clear()
+    for area in areas {
+        for value in [area.x, area.y, area.width, area.height] { c.rects.push(value.to_u32()) }
+    }
+    Sys.grab(c.handle, c.rects, mut image.pixels)
+}
+
+/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+pub fn Cast.take_pointer(mut c: Cast) -> Option<rdp.Pointer> needs { Sys } {
+    let head: [u32; 4] = [0; 4]
+    if Sys.pointer(c.handle, mut head, mut c.pointer) == 0 { return .None }
+    .Some(rdp.Pointer.of_blended(head, c.pointer))
+}

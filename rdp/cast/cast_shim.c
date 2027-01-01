@@ -1,0 +1,311 @@
+/* Receives the pictures of a desktop over PipeWire.
+ *
+ * A picture stays where the desktop put it, in memory that both sides share, and only what changed is copied out of
+ * it. The newest picture is kept until a newer one comes, so the desktop does not draw into it meanwhile.
+ *
+ * There is no thread here except PipeWire's own: its loop runs when the caller asks for changes. */
+#include <pipewire/pipewire.h>
+#include <spa/param/video/format-utils.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, MOST_TURNS = 16 };
+
+typedef struct { uint32_t x, y, w, h; } rect;
+
+typedef struct cast {
+    struct pw_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct pw_stream *stream;
+    struct spa_hook listener;
+    struct pw_buffer *newest; /* the picture that is kept */
+    uint32_t width, height, format;
+    int has_failed, is_resized;
+    int is_new; /* all of the next picture is news */
+    rect changed[MOST_RECTS];
+    uint32_t changes;
+    int has_pointer; /* 1 if the pointer changed since the last call */
+    uint32_t pointer[4]; /* width, height, hot x, hot y */
+    uint32_t pixels[MOST_POINTER * MOST_POINTER];
+} cast;
+
+static void note(cast *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (x >= c->width || y >= c->height) return;
+    if (w > c->width - x) w = c->width - x;
+    if (h > c->height - y) h = c->height - y;
+    if (w == 0 || h == 0) return;
+    if (c->changes < MOST_RECTS) {
+        c->changed[c->changes++] = (rect){x, y, w, h};
+        return;
+    }
+    rect *last = &c->changed[MOST_RECTS - 1];
+    uint32_t right = SPA_MAX(last->x + last->w, x + w), bottom = SPA_MAX(last->y + last->h, y + h);
+    last->x = SPA_MIN(last->x, x);
+    last->y = SPA_MIN(last->y, y);
+    last->w = right - last->x;
+    last->h = bottom - last->y;
+}
+
+static void note_all(cast *c) {
+    c->changes = 0;
+    note(c, 0, 0, c->width, c->height);
+}
+
+/* A pixel of four bytes as 0xAARRGGBB. */
+static inline uint32_t argb(uint32_t pixel, uint32_t format) {
+    switch (format) {
+        case SPA_VIDEO_FORMAT_RGBA: case SPA_VIDEO_FORMAT_RGBx: return (pixel & 0xFF00FF00u) | (pixel >> 16 & 0xFF) | (pixel & 0xFF) << 16;
+        case SPA_VIDEO_FORMAT_ARGB: return __builtin_bswap32(pixel);
+        case SPA_VIDEO_FORMAT_ABGR: return pixel >> 8 | pixel << 24;
+        default: return pixel;
+    }
+}
+
+static void read_pointer(cast *c, struct spa_buffer *b) {
+    struct spa_meta *meta = spa_buffer_find_meta(b, SPA_META_Cursor);
+    if (!meta || meta->size < sizeof(struct spa_meta_cursor)) return;
+    struct spa_meta_cursor *m = meta->data;
+    /* Without a number it is elsewhere, and without a picture it only moved. */
+    if (!spa_meta_cursor_is_valid(m) || m->bitmap_offset < sizeof *m) return;
+    if (m->bitmap_offset > meta->size - sizeof(struct spa_meta_bitmap)) return;
+    struct spa_meta_bitmap *bits = SPA_PTROFF(m, m->bitmap_offset, struct spa_meta_bitmap);
+    uint32_t w = bits->size.width, h = bits->size.height;
+    if (w > MOST_POINTER || h > MOST_POINTER || bits->format == SPA_VIDEO_FORMAT_UNKNOWN) w = h = 0;
+    uint64_t room = meta->size - m->bitmap_offset;
+    if (w && h && (bits->stride < (int32_t)(w * 4) || (uint64_t)bits->offset + (uint64_t)bits->stride * (h - 1) + w * 4 > room)) return;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *from = SPA_PTROFF(bits, bits->offset + (size_t)bits->stride * y, uint8_t);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t pixel;
+            memcpy(&pixel, from + x * 4, 4);
+            c->pixels[y * w + x] = argb(pixel, bits->format);
+        }
+    }
+    c->pointer[0] = w;
+    c->pointer[1] = h;
+    c->pointer[2] = m->hotspot.x > 0 ? (uint32_t)m->hotspot.x : 0;
+    c->pointer[3] = m->hotspot.y > 0 ? (uint32_t)m->hotspot.y : 0;
+    c->has_pointer = 1;
+}
+
+static int has_picture(const cast *c, const struct spa_buffer *b) {
+    if (b->n_datas < 1) return 0;
+    const struct spa_data *d = &b->datas[0];
+    const struct spa_meta_header *head = spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *head);
+    if (head && head->flags & SPA_META_HEADER_FLAG_CORRUPTED) return 0;
+    if (!d->data || d->chunk->size == 0 || d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) return 0;
+    if (d->chunk->stride < (int32_t)(c->width * 4)) return 0;
+    return (uint64_t)d->chunk->offset + (uint64_t)d->chunk->stride * (c->height - 1) + c->width * 4 <= d->maxsize;
+}
+
+static void on_process(void *user) {
+    cast *c = user;
+    struct pw_buffer *b;
+    while ((b = pw_stream_dequeue_buffer(c->stream))) {
+        read_pointer(c, b->buffer);
+        if (c->width == 0 || !has_picture(c, b->buffer)) {
+            pw_stream_queue_buffer(c->stream, b);
+            continue;
+        }
+        struct spa_meta *damage = spa_buffer_find_meta(b->buffer, SPA_META_VideoDamage);
+        if (c->is_new || !damage) {
+            note_all(c);
+            c->is_new = 0;
+        } else {
+            struct spa_meta_region *r;
+            spa_meta_for_each(r, damage) {
+                if (!spa_meta_region_is_valid(r)) break;
+                int32_t x = r->region.position.x, y = r->region.position.y;
+                if (x >= 0 && y >= 0) note(c, (uint32_t)x, (uint32_t)y, r->region.size.width, r->region.size.height);
+                else note_all(c);
+            }
+        }
+        if (c->newest) pw_stream_queue_buffer(c->stream, c->newest);
+        c->newest = b;
+    }
+}
+
+static void on_remove_buffer(void *user, struct pw_buffer *b) {
+    cast *c = user;
+    if (b != c->newest) return;
+    c->newest = NULL;
+    c->is_new = 1;
+}
+
+static void on_state(void *user, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+    (void)old;
+    (void)error;
+    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) ((cast *)user)->has_failed = 1;
+}
+
+static const struct spa_pod *meta_of(struct spa_pod_builder *b, uint32_t type, int size, int least, int most) {
+    return spa_pod_builder_add_object(b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(type),
+        SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(size, least, most));
+}
+
+static int pointer_bytes(int side) { return (int)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap)) + side * side * 4; }
+
+static void on_param(void *user, uint32_t id, const struct spa_pod *param) {
+    cast *c = user;
+    struct spa_video_info_raw info = {0};
+    if (id != SPA_PARAM_Format || !param || spa_format_video_raw_parse(param, &info) < 0) return;
+    if (info.size.width > 0xFFFF || info.size.height > 0xFFFF) return;
+    if (c->width != info.size.width || c->height != info.size.height) {
+        c->is_resized = c->width != 0;
+        c->width = info.size.width;
+        c->height = info.size.height;
+        c->changes = 0;
+    }
+    c->format = info.format;
+    c->is_new = 1;
+    uint8_t room[2048];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(room, sizeof room);
+    int region = sizeof(struct spa_meta_region);
+    const struct spa_pod *params[] = {
+        spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 16),
+            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_MemFd | 1 << SPA_DATA_MemPtr)),
+        meta_of(&b, SPA_META_Header, sizeof(struct spa_meta_header), sizeof(struct spa_meta_header), sizeof(struct spa_meta_header)),
+        meta_of(&b, SPA_META_VideoDamage, region * DAMAGE_RECTS, region, region * DAMAGE_RECTS),
+        meta_of(&b, SPA_META_Cursor, pointer_bytes(MOST_POINTER), pointer_bytes(1), pointer_bytes(MOST_POINTER)),
+    };
+    pw_stream_update_params(c->stream, params, SPA_N_ELEMENTS(params));
+}
+
+static const struct pw_stream_events EVENTS = {
+    PW_VERSION_STREAM_EVENTS, .state_changed = on_state, .param_changed = on_param, .process = on_process, .remove_buffer = on_remove_buffer,
+};
+
+/* Takes pictures of any size and never asks for fewer of them than there are. Some desktops only know rates
+ * above zero. */
+static const struct spa_pod *format_of(struct spa_pod_builder *b, int is_plain) {
+    struct spa_pod_frame frame;
+    struct spa_fraction none = {0, 1}, one = {1, 1}, most = {1000, 1};
+    struct spa_rectangle least = {1, 1}, usual = {1920, 1080}, largest = {16384, 16384};
+    spa_pod_builder_push_object(b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&usual, &least, &largest), SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&none), 0);
+    if (is_plain) spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&none), 0);
+    else spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&most, &one, &most), 0);
+    return spa_pod_builder_pop(b, &frame);
+}
+
+static int start(cast *c, int32_t remote, uint32_t node) {
+    c->loop = pw_loop_new(NULL);
+    if (c->loop) c->context = pw_context_new(c->loop, NULL, 0);
+    if (!c->context) {
+        if (remote >= 0) close(remote);
+        return -1;
+    }
+    /* PipeWire closes the descriptor. */
+    c->core = remote >= 0 ? pw_context_connect_fd(c->context, remote, NULL, 0) : pw_context_connect(c->context, NULL, 0);
+    if (!c->core) return -1;
+    c->stream = pw_stream_new(c->core, "blood-rdp-server", pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL));
+    if (!c->stream) return -1;
+    pw_stream_add_listener(c->stream, &c->listener, &EVENTS, c);
+    uint8_t room[2048];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(room, sizeof room);
+    const struct spa_pod *formats[] = {format_of(&b, 1), format_of(&b, 0)};
+    return pw_stream_connect(c->stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT, formats, 2);
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void finish(cast *c) {
+    if (c->loop) pw_loop_enter(c->loop);
+    if (c->stream) pw_stream_destroy(c->stream);
+    if (c->core) pw_core_disconnect(c->core);
+    if (c->context) pw_context_destroy(c->context);
+    if (c->loop) {
+        pw_loop_leave(c->loop);
+        pw_loop_destroy(c->loop);
+    }
+    free(c);
+    pw_deinit();
+}
+
+/* Runs until the size of the pictures is agreed on, at most `ms`. */
+static int settle(cast *c, int ms) {
+    int64_t end = now_ms() + ms;
+    pw_loop_enter(c->loop);
+    while (c->width == 0 && !c->has_failed && now_ms() < end) pw_loop_iterate(c->loop, (int)(end - now_ms()));
+    pw_loop_leave(c->loop);
+    return c->width == 0 || c->has_failed ? -1 : 0;
+}
+
+/* Connects to the pictures of `node`, over the connection `remote`, which it closes, or the user's own PipeWire if
+ * that is -1. Returns NULL if they do not begin within `ms`. */
+cast *rc_open(int32_t remote, uint32_t node, int32_t ms) {
+    pw_init(NULL, NULL);
+    cast *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    if (start(c, remote, node) >= 0 && settle(c, ms) == 0) return c;
+    finish(c);
+    return NULL;
+}
+
+void rc_close(cast *c) { finish(c); }
+
+/* Readable when `rc_changes` has something to do. */
+int32_t rc_fd(cast *c) { return pw_loop_get_fd(c->loop); }
+
+uint32_t rc_width(cast *c) { return c->width; }
+uint32_t rc_height(cast *c) { return c->height; }
+
+/* Writes the rectangles that changed since the last call as x, y, width, height, and returns their number, -1 if the
+ * pictures ended, or -2 if they have another size now. */
+int64_t rc_changes(cast *c, uint32_t *out, size_t n) {
+    pw_loop_enter(c->loop);
+    for (int i = 0; i < MOST_TURNS && pw_loop_iterate(c->loop, 0) > 0; i++) {}
+    pw_loop_leave(c->loop);
+    if (c->has_failed) return -1;
+    if (c->is_resized) {
+        c->is_resized = 0;
+        return -2;
+    }
+    size_t count = SPA_MIN((size_t)c->changes, n / 4);
+    memcpy(out, c->changed, count * sizeof(rect));
+    c->changes = 0;
+    return (int64_t)count;
+}
+
+static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint32_t n, uint32_t format) {
+    if (format == SPA_VIDEO_FORMAT_BGRx || format == SPA_VIDEO_FORMAT_BGRA) {
+        for (uint32_t i = 0; i < n; i++) to[i] = from[i] | 0xFF000000u;
+    } else {
+        for (uint32_t i = 0; i < n; i++) to[i] = (from[i] & 0xFF00u) | (from[i] >> 16 & 0xFF) | (from[i] & 0xFF) << 16 | 0xFF000000u;
+    }
+}
+
+/* Copies rectangles of the newest picture to the same places in `pixels`. */
+void rc_grab(cast *c, const uint32_t *rects, size_t n, uint32_t *pixels, size_t room) {
+    if (!c->newest || room < (size_t)c->width * c->height) return;
+    const struct spa_data *d = &c->newest->buffer->datas[0];
+    const uint8_t *picture = SPA_PTROFF(d->data, d->chunk->offset, uint8_t);
+    size_t stride = (size_t)d->chunk->stride;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
+        if (x > c->width || w > c->width - x || y > c->height || h > c->height - y) continue;
+        for (uint32_t row = y; row < y + h; row++)
+            copy_row(pixels + (size_t)row * c->width + x, (const uint32_t *)(picture + row * stride) + x, w, c->format);
+    }
+}
+
+/* Writes the pointer's width, height and hot spot, and its pixels with the alpha multiplied in. Returns 0 if that
+ * did not change. */
+int32_t rc_pointer(cast *c, uint32_t *head, size_t heads, uint32_t *pixels, size_t n) {
+    size_t count = (size_t)c->pointer[0] * c->pointer[1];
+    if (!c->has_pointer || heads < 4 || n < count) return 0;
+    c->has_pointer = 0;
+    memcpy(head, c->pointer, sizeof c->pointer);
+    memcpy(pixels, c->pixels, count * sizeof *pixels);
+    return 1;
+}
