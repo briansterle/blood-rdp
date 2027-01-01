@@ -158,8 +158,10 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rd
             return judge(pinned(pins, place), args.replace_pin, shown, .IfVouched)
         }
         if named is .Some(expected) && place == server { return if expected == shown { .Yes } else { .No } }
+        // A redirected host without a fingerprint from the first server must be known or CA-vouched.
+        let stranger: rdp.link.Trust = if to is .Some(_) { .IfVouched } else { .Yes }
         // Servers sign their own certificates. What the user agreed to may have been the gateway's.
-        judge(pinned(pins, place), if agreed is .Some(_) { .None } else { args.replace_pin.clone() }, shown, .Yes)
+        judge(pinned(pins, place), if agreed is .Some(_) { .None } else { args.replace_pin.clone() }, shown, stranger)
     } catch {
         rdp.link.Error.Untrusted { server: place, .. } if named is .Some(_) && place == server => fail Stop { message: "the server sent this computer on to another, whose certificate is not the one it named" },
         rdp.link.Error.Untrusted { server: place, fingerprint } => {
