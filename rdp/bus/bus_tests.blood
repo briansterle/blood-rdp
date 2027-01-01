@@ -102,12 +102,15 @@ test "no decoder of messages traps on hostile bytes" (seed: u64, mut tape: std.T
     if tape.pick(3) == 0 { bytes.truncate(tape.pick(bytes.len())) }
     let _ = try length_of(bytes)
     let _ = try end_of_welcome(bytes)
-    if (try Message.decode(bytes)) is .Ok(m) {
-        for value in m.body {
-            let _ = value.find("modes")
-            let _ = value.all_texts()
+    let can_be_sent_again = match (try Message.decode(bytes)) {
+        .Ok(m) => {
+            for value in m.body {
+                let _ = value.find("modes")
+                let _ = value.all_texts()
+            }
+            (try Message.decode(m.encode())) is .Ok(_)
         }
-        // What came out of it can be sent again.
-        let _ = Message.decode(m.encode())?
+        .Err(_) => true,
     }
+    assert can_be_sent_again
 }
