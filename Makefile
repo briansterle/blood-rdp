@@ -2,6 +2,7 @@ PREFIX ?= /usr/local
 BLOOD ?= blood
 
 BINDIR = $(DESTDIR)$(PREFIX)/bin
+MANDIR = $(DESTDIR)$(PREFIX)/share/man/man1
 SHAREDIR = $(DESTDIR)$(PREFIX)/share
 UNITDIR = $(DESTDIR)$(PREFIX)/lib/systemd/user
 
@@ -28,8 +29,11 @@ test:
 # Installs what has been built, so that root needs no Blood.
 install:
 	@test -n "$(wildcard out/blood-rdp out/blood-rdp-server out/blood-rdp-manager)" || { echo "run make first"; exit 1; }
-	install -d $(BINDIR)
-	for p in $(wildcard out/blood-rdp out/blood-rdp-server out/blood-rdp-manager); do install -m 755 $$p $(BINDIR) || exit 1; done
+	install -d $(BINDIR) $(MANDIR)
+	for p in $(wildcard out/blood-rdp out/blood-rdp-server out/blood-rdp-manager); do \
+		install -m 755 $$p $(BINDIR) || exit 1; \
+		install -m 644 share/man/$$(basename $$p).1 $(MANDIR) || exit 1; \
+	done
 ifneq ($(wildcard out/blood-rdp-manager),)
 	install -d $(SHAREDIR)/applications $(SHAREDIR)/icons/hicolor/scalable/apps $(SHAREDIR)/mime/packages
 	install -m 644 share/blood-rdp.desktop $(SHAREDIR)/applications
@@ -45,9 +49,16 @@ endif
 
 uninstall:
 	rm -f $(BINDIR)/blood-rdp $(BINDIR)/blood-rdp-server $(BINDIR)/blood-rdp-manager
+	rm -f $(MANDIR)/blood-rdp.1 $(MANDIR)/blood-rdp-server.1 $(MANDIR)/blood-rdp-manager.1
 	rm -f $(SHAREDIR)/applications/blood-rdp.desktop $(SHAREDIR)/icons/hicolor/scalable/apps/blood-rdp.svg
 	rm -f $(SHAREDIR)/mime/packages/blood-rdp.xml
 	$(call refresh)
 	rm -f $(UNITDIR)/blood-rdp-server.service
 
-.PHONY: all client server manager test install uninstall
+rpm:
+	BLOOD_CPU=$${BLOOD_CPU:-generic} sh share/package.sh rpm
+
+deb:
+	BLOOD_CPU=$${BLOOD_CPU:-generic} sh share/package.sh deb
+
+.PHONY: all client server manager test install uninstall rpm deb

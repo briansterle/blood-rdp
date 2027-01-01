@@ -20,10 +20,17 @@ Then:
     make
     sudo make install
 
-installs to /usr/local, or elsewhere with PREFIX. `make client`, `make server` and
-`make manager` build only one of the programs, and `make test` runs the tests. The
-programs need a processor with AVX2, which most have since 2013. For others, build
-with BLOOD_CPU=generic.
+installs to /usr/local, or elsewhere with PREFIX, together with the manual pages
+`blood-rdp(1)`, `blood-rdp-server(1)` and `blood-rdp-manager(1)`. `make client`,
+`make server` and `make manager` build only one of the programs, and `make test`
+runs the tests. The programs need a processor with AVX2, which most have since
+2013. For others, build with BLOOD_CPU=generic.
+
+To install from packages on Fedora, Debian or Ubuntu, build them with `make rpm`
+or `make deb` (which use BLOOD_CPU=generic) and install the packages you want:
+`blood-rdp`, `blood-rdp-server` and `blood-rdp-manager` are separate, and the
+manager brings wgpu-native along. On Fedora, `sudo dnf install ./out/blood-rdp*.rpm`;
+on Debian or Ubuntu, `sudo apt install ./out/blood-rdp*.deb`.
 
 OpenH264 is loaded when it is first needed. Without it the server sends everything
 without loss, and the client does not offer H.264. The manager needs wgpu-native 29

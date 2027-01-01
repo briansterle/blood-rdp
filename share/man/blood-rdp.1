@@ -1,0 +1,177 @@
+.TH BLOOD-RDP 1 "2027-01-01" "blood-rdp" "User Commands"
+.SH NAME
+blood-rdp \- Remote Desktop Protocol (RDP) client
+.SH SYNOPSIS
+.B blood-rdp
+.RI [ OPTION ].\|.\|.
+.I HOST
+.br
+.B blood-rdp
+.RI [ OPTION ].\|.\|.
+.I FILE.rdp
+.SH DESCRIPTION
+.B blood-rdp
+connects to an RDP server, shows its desktop in a window, and forwards keyboard
+and pointer input.
+.PP
+With a password, it authenticates using Network Level Authentication (NLA).
+Without one, it uses plain TLS, leaving login to the server's own screen.
+On the first connection to a server or gateway, the SHA-256 fingerprint of its
+TLS certificate is recorded; later connections fail if it changes unless
+.B \-\-replace\-pin
+names the new fingerprint or a trusted certificate authority vouches for it.
+.PP
+An
+.I .rdp
+file may specify the server, port, user, domain, gateway, gateway token,
+routing token, desktop size, full-screen mode, sound, microphone, and clipboard.
+Command-line options take precedence over the file.
+Folders are never shared because a file asks for it, and
+.I remoteapplicationmode
+is refused.
+.PP
+Press
+.B Ctrl+Alt+Enter
+to enter or leave full screen.
+In full screen, all other keys go to the server.
+.PP
+If the network fails after the session has run for at least three seconds, the
+window stays open with a darkened picture and reconnects until closed.
+If a server redirects the client to another server, it follows up to five hops.
+.SH OPTIONS
+.TP
+.BI \-\-port " PORT"
+Server port (default: 3389).
+.TP
+.BR \-u ", " \-\-user " " \fINAME\fR
+User to log on as.
+May be written as
+.IR DOMAIN \e NAME .
+.TP
+.BR \-d ", " \-\-domain " " \fIDOMAIN\fR
+The user's domain.
+.TP
+.BI \-\-gateway " HOST" \fR[\fB:\fIPORT\fR]
+Remote Desktop Gateway to connect through (default port: 443).
+The gateway must support WebSocket with NTLM, Basic, or a web-page token.
+.TP
+.BI \-\-gateway\-user " NAME"
+User to log on to the gateway as, if different from the server user.
+May be written as
+.IR DOMAIN \e NAME .
+.TP
+.BI \-\-size " WxH"
+Desktop size; each dimension must be between 200 and 8192 (default: 1280x720).
+.TP
+.B \-\-full\-screen
+Fill the screen.
+.B Ctrl+Alt+Enter
+leaves and re-enters full screen.
+.TP
+.B \-\-all\-monitors
+Fill all monitors, each with its own window.
+.TP
+.BI \-\-title " TEXT"
+Window title (default: server host name).
+.TP
+.BI \-\-screenshot " FILE"
+Save the screen as a PNG image and exit.
+.TP
+.BI \-\-settle\-ms " MS"
+How long to keep drawing before taking
+.B \-\-screenshot
+(default: 2000).
+.TP
+.BI \-\-timeout " SEC"
+How long connecting may take (default: 15).
+.TP
+.BI \-\-replace\-pin " SHA256"
+Accept this certificate fingerprint instead of the one recorded earlier.
+.TP
+.B \-\-no\-sound
+Disable sound playback.
+.TP
+.B \-\-microphone
+Share the microphone with the server.
+It records only while a program on the server records.
+.TP
+.B \-\-no\-clipboard
+Keep the local and remote clipboards separate.
+.TP
+.BI \-\-drive " NAME=FOLDER"
+Share
+.I FOLDER
+with the server under
+.IR NAME .
+May be given more than once.
+Symbolic links inside shared folders are neither shown nor followed.
+.TP
+.B \-\-drive\-read\-only
+Allow the server only to read shared folders.
+.TP
+.B \-\-managed
+Report session events as JSON lines on standard output, and bring the window
+to the front for each line read from standard input.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.SH ENVIRONMENT
+.TP
+.B BLOOD_RDP_PASSWORD
+Password for the server.
+If unset and
+.B \-u
+is given on a terminal,
+.B blood-rdp
+prompts for it.
+.TP
+.B BLOOD_RDP_GATEWAY_PASSWORD
+Password for
+.BR \-\-gateway\-user .
+If unset and a terminal is attached,
+.B blood-rdp
+prompts for it.
+.TP
+.B BLOOD_RDP_GATEWAY_TOKEN
+Access token for the gateway, overriding any token in an
+.I .rdp
+file.
+.TP
+.B XDG_CONFIG_HOME
+Base directory for configuration files (default:
+.IR ~/.config ).
+.TP
+.B HOME
+Home directory, used when
+.B XDG_CONFIG_HOME
+is unset.
+.TP
+.B TZ
+Time zone sent to the server (default: read from
+.IR /etc/localtime ).
+.SH FILES
+.TP
+.I ~/.config/blood-rdp/known_hosts
+Pinned SHA-256 certificate fingerprints, one
+.I server fingerprint
+entry per line.
+.TP
+.I ~/.config/blood-rdp/licenses
+Cached Remote Desktop Services licenses, one
+.I subject license
+entry per line.
+.SH NOTES
+OpenH264
+.RI ( libopenh264 )
+is loaded dynamically when needed.
+Without it, H.264 is not offered.
+Pasting files copied on the server requires
+.BR fusermount3 (1)
+from
+.BR fuse3 .
+.SH EXIT STATUS
+.B blood-rdp
+exits 0 on success, 1 on error, and 2 on invalid command-line usage.
+.SH SEE ALSO
+.BR blood-rdp-server (1),
+.BR blood-rdp-manager (1)

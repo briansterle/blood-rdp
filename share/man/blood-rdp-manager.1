@@ -1,0 +1,58 @@
+.TH BLOOD-RDP-MANAGER 1 "2027-01-01" "blood-rdp" "User Commands"
+.SH NAME
+blood-rdp-manager \- manage saved RDP connections
+.SH SYNOPSIS
+.B blood-rdp-manager
+.RI [ FILE ]
+.SH DESCRIPTION
+.B blood-rdp-manager
+opens a window listing saved remote computers and starts
+.BR blood-rdp (1)
+for each connection you open.
+It looks for
+.B blood-rdp
+in the same directory as itself first, and then in
+.BR PATH .
+.PP
+When installed, it registers a desktop entry for
+.I application/x-rdp
+.RI ( *.rdp )
+files so that opening one launches a connection through the manager.
+.PP
+Before starting
+.BR blood-rdp (1),
+the manager removes
+.BR BLOOD_RDP_PASSWORD ,
+.BR BLOOD_RDP_GATEWAY_PASSWORD ,
+and
+.B BLOOD_RDP_GATEWAY_TOKEN
+from the child environment, and passes only the password entered for that
+session in
+.BR BLOOD_RDP_PASSWORD .
+Passwords are never written to
+.IR computers.json .
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.SH ARGUMENTS
+.TP
+.I FILE
+An
+.I .rdp
+file with a connection to open.
+.SH FILES
+.TP
+.I ~/.config/blood-rdp/computers.json
+Saved computers and display settings (mode 0600, under
+.B XDG_CONFIG_HOME
+if set).
+A damaged file is renamed to
+.I computers.damaged-N.json
+instead of being overwritten.
+.SH EXIT STATUS
+.B blood-rdp-manager
+exits 0 on success and 2 on invalid command-line usage.
+.SH SEE ALSO
+.BR blood-rdp (1),
+.BR blood-rdp-server (1)
