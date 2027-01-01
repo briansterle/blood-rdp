@@ -11,6 +11,9 @@ ifeq ($(DESTDIR),)
 refresh = @update-mime-database $(SHAREDIR)/mime; update-desktop-database $(SHAREDIR)/applications; true
 endif
 
+# Blood leaves drawing out without a word if the headers for it are missing on Linux.
+draws = [ "$$(uname)" != Linux ] || { grep -qa libwgpu_native out/blood-rdp-manager && grep -qa libharfbuzz out/blood-rdp-manager; }
+
 all: client server manager
 
 client:
@@ -21,6 +24,7 @@ server:
 
 manager:
 	$(BLOOD) build blood_rdp_manager.main -o out/blood-rdp-manager
+	@$(draws) || { rm -f out/blood-rdp-manager; echo "the manager cannot draw: a library from README.md is missing"; exit 1; }
 
 test:
 	$(BLOOD) check

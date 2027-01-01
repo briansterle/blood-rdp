@@ -37,7 +37,9 @@ on Debian or Ubuntu, `sudo apt install ./out/blood-rdp*.deb`.
 
 OpenH264 is loaded when it is first needed. Without it the server sends everything
 without loss, and the client does not offer H.264. The manager needs wgpu-native 29
-in /usr/local.
+in /usr/local, and to build it also
+
+    sudo dnf install wayland-devel harfbuzz-devel freetype-devel fontconfig-devel dbus-devel
 
 bench/bench.py compares clients and servers over emulated links. Run it with
 `uv run bench/bench.py --help` to see what it measures and how.
