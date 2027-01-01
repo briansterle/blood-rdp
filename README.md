@@ -30,8 +30,11 @@ On a Mac with Apple Silicon, `brew install sdl3 openh264` and `make client` buil
 client. `share/package-macos.sh` wraps the manager and the client in `out/blood-rdp.app`.
 Neither has been tried on macOS yet.
 
-The client also compiles for Windows 10 and 11 on x86-64, but has not been linked or
-tried there yet. Linking needs Visual Studio's C++ tools, SDL3 and OpenH264.
+Client, manager and server also compile for Windows 10 and 11 on x86-64, but have not
+been linked or tried there yet. Linking needs Visual Studio's C++ tools, SDL3 and
+OpenH264. The server shares the main monitor of whoever is signed in, with text,
+pictures and sound. It cannot show the lock screen or the questions for an
+administrator, and has neither the microphone nor the client's folders.
 `share/blood-rdp.wxs` is a per-user WiX v4 installer for all three programs and `SDL3.dll`.
 
 To install from packages on Fedora, Debian or Ubuntu, build them with `make rpm`

@@ -38,6 +38,9 @@ const NOTCH: i32 = 120
 /// Most rectangles taken from the display at once. More are merged.
 const MAX_RECTS: u64 = 256
 
+/// Windows takes the scan codes as they come, and this on top for those with the E0 prefix.
+const WINDOWS_EXTENDED: u32 = 0x100
+
 pub linear struct Screen {
     priv handle: Handle
     /// What the shim reports and what it is asked for, as x, y, width, height.
@@ -129,7 +132,7 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
         match event {
             .Scancode { code, extended, key } => {
                 if std.os.target() is .Windows {
-                    s.press(win_scancode(code, extended), key)
+                    s.press(code.to_u32() | if extended { WINDOWS_EXTENDED } else { 0 }, key)
                 } else if rdp.keycode(code, extended) is .Some(one) {
                     s.press(one, key)
                 }

@@ -39,7 +39,6 @@ typedef struct rx_selection {
 
     UINT cf_png;
     UINT cf_png_mime;
-    DWORD own_seq;
 
     /* Ownership and outgoing data (protected by `lock`). */
     int owning;
@@ -77,10 +76,11 @@ static int copy_bytes(rx_bytes *dst, const uint8_t *src, size_t len) {
     return 1;
 }
 
+/* Other programs, such as the history of Windows, look at each new content for a moment. */
 static int open_clipboard_retry(HWND hwnd) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 20; i++) {
         if (OpenClipboard(hwnd)) return 1;
-        SwitchToThread();
+        Sleep(10);
     }
     return 0;
 }
@@ -203,10 +203,7 @@ static int read_raw_format(UINT fmt, size_t limit, rx_bytes *out) {
 }
 
 static void read_clipboard(rx_selection *s) {
-    EnterCriticalSection(&s->lock);
-    DWORD own_seq = s->own_seq;
-    LeaveCriticalSection(&s->lock);
-    if (GetClipboardSequenceNumber() == own_seq) return;
+    if (GetClipboardOwner() == s->hwnd) return;
     if (!open_clipboard_retry(s->hwnd)) return;
 
     rx_bytes got = {NULL, 0};
@@ -273,7 +270,6 @@ static void apply_command(rx_selection *s) {
         EnterCriticalSection(&s->lock);
         s->owning = 1;
         s->promised = 0;
-        s->own_seq = GetClipboardSequenceNumber();
         LeaveCriticalSection(&s->lock);
         CloseClipboard();
     } else if (cmd == CMD_PROMISE) {
@@ -285,7 +281,6 @@ static void apply_command(rx_selection *s) {
         s->owning = 1;
         s->promised = 1;
         s->render_state = 0;
-        s->own_seq = GetClipboardSequenceNumber();
         LeaveCriticalSection(&s->lock);
         CloseClipboard();
     }
@@ -302,7 +297,7 @@ static void render_format(rx_selection *s, UINT fmt) {
         LeaveCriticalSection(&s->lock);
         return;
     }
-    if (s->promised && s->render_state == 0) {
+    if (s->promised && s->render_state == 0 && !InterlockedCompareExchange(&s->stop, 0, 0)) {
         s->wanted = 1;
         s->in_render = 1;
         ResetEvent(s->render_event);
@@ -347,7 +342,7 @@ static LRESULT CALLBACK clip_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     case WM_RENDERALLFORMATS:
         if (s && open_clipboard_retry(hwnd)) {
             EnterCriticalSection(&s->lock);
-            int ready = s->owning && (s->render_state == 1 || !s->promised);
+            int ready = s->owning && GetClipboardOwner() == hwnd && (s->render_state == 1 || !s->promised);
             rx_bytes png = {NULL, 0}, dib = {NULL, 0};
             if (ready && s->out_kind == PICTURE) {
                 copy_bytes(&png, s->out.data, s->out.len);

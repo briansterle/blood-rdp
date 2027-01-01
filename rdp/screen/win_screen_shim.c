@@ -1,13 +1,14 @@
 /* Captures the primary Windows monitor with DXGI Desktop Duplication on Direct3D 11 and plays input
  * with SendInput.
  *
- * DXGI has no waitable handle for frame changes, so one capture thread blocks in AcquireNextFrame
- * and signals an auto-reset event whenever dirty rectangles, pointer state, or a resize arrive.
- * Only changed rectangles are copied to the staging texture and out into the caller's framebuffer.
- * No mutable global state is kept, so a future service can share the winlogon desktop per session. */
+ * Windows lets a program duplicate a monitor only once, so all screens that are open share one
+ * capture, which lives as long as the last of them. Its thread blocks in AcquireNextFrame, as DXGI
+ * has nothing else to wait on, copies what changed to a texture that the processor can read, and
+ * signals the event of each screen. */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -16,52 +17,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef DXGI_ERROR_ACCESS_LOST
-#define DXGI_ERROR_ACCESS_LOST ((HRESULT)0x887A0026L)
-#endif
-#ifndef DXGI_ERROR_WAIT_TIMEOUT
-#define DXGI_ERROR_WAIT_TIMEOUT ((HRESULT)0x887A0027L)
-#endif
-#ifndef DXGI_ERROR_INVALID_CALL
-#define DXGI_ERROR_INVALID_CALL ((HRESULT)0x887A0001L)
-#endif
-#ifndef DXGI_ERROR_UNSUPPORTED
-#define DXGI_ERROR_UNSUPPORTED ((HRESULT)0x887A0004L)
-#endif
-#ifndef DXGI_ERROR_SESSION_DISCONNECTED
-#define DXGI_ERROR_SESSION_DISCONNECTED ((HRESULT)0x887A0028L)
-#endif
-#ifndef MOUSEEVENTF_HWHEEL
-#define MOUSEEVENTF_HWHEEL 0x01000
-#endif
-#ifndef MOUSEEVENTF_VIRTUALDESK
-#define MOUSEEVENTF_VIRTUALDESK 0x4000
-#endif
-#ifndef KEYEVENTF_UNICODE
-#define KEYEVENTF_UNICODE 0x0004
-#endif
-#ifndef KEYEVENTF_SCANCODE
-#define KEYEVENTF_SCANCODE 0x0008
-#endif
-#ifndef KEYEVENTF_EXTENDEDKEY
-#define KEYEVENTF_EXTENDEDKEY 0x0001
-#endif
-#ifndef KEYEVENTF_KEYUP
-#define KEYEVENTF_KEYUP 0x0002
-#endif
-
 static const GUID RS_IID_IDXGIDevice = {
     0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
 static const GUID RS_IID_IDXGIOutput1 = {
     0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
 static const GUID RS_IID_ID3D11Texture2D = {
     0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+static const GUID RS_IID_ID3D10Multithread = {
+    0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
 
 enum {
     RS_MAX_PENDING = 256,
     RS_MAX_META = 16u * 1024u * 1024u,
     RS_MAX_POINTER_BYTES = 384u * 384u * 4u,
-    /* AcquireNextFrame has no cancel call, so this timeout only lets shutdown notice `stop`. */
+    /* Nothing ends AcquireNextFrame early, so this is how long closing may take. */
     RS_ACQUIRE_TIMEOUT_MS = 250,
     RS_REOPEN_MIN_MS = 50,
     RS_REOPEN_MAX_MS = 500,
@@ -72,47 +41,49 @@ typedef struct rs_rect {
     uint32_t x, y, w, h;
 } rs_rect;
 
+/* One client's view of the capture. */
 typedef struct rs_screen {
-    CRITICAL_SECTION lock;
-    HANDLE event;       /* signaled for Blood waiter when changes, cursor, resize or wake arrive */
-    HANDLE stop_event;  /* signaled by rs_close to wake backoff waits */
+    struct rs_capture *capture;
+    struct rs_screen *next;
+    HANDLE event; /* set when something changed, or by rs_wake */
+    uint32_t width, height; /* as the client knows it */
+    rs_rect pending[RS_MAX_PENDING];
+    size_t pending_count;
+    uint32_t cursor_seen;
+} rs_screen;
+
+typedef struct rs_capture {
+    CRITICAL_SECTION lock; /* for all below that the thread does not keep to itself */
+    HANDLE stop;
     HANDLE thread;
-    volatile LONG stop;
-    volatile LONG fatal;
+    rs_screen *screens;
+    int lost; /* the graphics device is gone for good */
 
     ID3D11Device *device;
     ID3D11DeviceContext *ctx;
-    IDXGIOutputDuplication *dupl;
     ID3D11Texture2D *staging;
-
     uint32_t width, height;
-    int32_t origin_x, origin_y; /* top-left of the primary monitor on the virtual desktop */
-    int full_copy_needed;
-    int resized;
-    uint32_t new_width, new_height;
-    int32_t new_origin_x, new_origin_y;
-
-    /* Pending dirty rects waiting for rs_collect (protected by `lock`). */
-    rs_rect pending[RS_MAX_PENDING];
-    size_t pending_count;
+    int32_t origin_x, origin_y; /* of the monitor on the desktop of all monitors */
     int has_frame;
 
-    /* Pointer shape and position from DXGI (protected by `lock`). */
-    int cursor_dirty;
-    int cursor_visible;
-    int cursor_hidden_sent;
-    int32_t cursor_x, cursor_y;
+    int cursor_hidden;
+    int has_cursor_shape;
+    uint32_t cursor_serial;
     uint32_t cursor_w, cursor_h, cursor_hot_x, cursor_hot_y;
     uint32_t *cursor_pixels;
     size_t cursor_cap;
-    int has_cursor_shape;
 
-    /* Scratch buffers owned only by the capture thread. */
+    /* The thread's own. */
+    IDXGIOutputDuplication *dupl;
+    int whole; /* the next frame is copied as a whole */
     uint8_t *meta_buf;
     size_t meta_cap;
     uint8_t *shape_buf;
     size_t shape_cap;
-} rs_screen;
+} rs_capture;
+
+static SRWLOCK rs_shared_lock = SRWLOCK_INIT;
+static rs_capture *rs_shared;
 
 typedef BOOL(WINAPI *set_dpi_ctx_fn)(void *);
 
@@ -169,29 +140,56 @@ static int clip_rect(RECT r, uint32_t width, uint32_t height, rs_rect *out) {
     return 1;
 }
 
-static void add_pending(rs_screen *s, rs_rect r) {
-    if (r.w == 0 || r.h == 0) return;
-    if (s->pending_count < RS_MAX_PENDING) {
-        s->pending[s->pending_count++] = r;
-    } else {
-        join_rect(&s->pending[RS_MAX_PENDING - 1], r);
-    }
+static int ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
+    if (need > limit) return 0;
+    if (need <= *cap) return 1;
+    uint8_t *next = realloc(*buf, need);
+    if (!next) return 0;
+    *buf = next;
+    *cap = need;
+    return 1;
 }
 
-/* Lets a future service running outside the interactive desktop follow switches onto Winlogon.
- * For an ordinary user session on Default this is a harmless no-op when access is denied. */
-static void try_attach_input_desktop(void) {
-    HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-    if (!desk) return;
-    SetThreadDesktop(desk);
-    CloseDesktop(desk);
+static void add_pending(rs_screen *v, rs_rect r) {
+    if (v->pending_count < RS_MAX_PENDING) v->pending[v->pending_count++] = r;
+    else join_rect(&v->pending[RS_MAX_PENDING - 1], r);
 }
 
-static int create_staging(rs_screen *s, uint32_t width, uint32_t height) {
-    if (s->staging) {
-        ID3D11Texture2D_Release(s->staging);
-        s->staging = NULL;
+static void add_whole(rs_screen *v) {
+    v->pending[0] = (rs_rect){0, 0, v->capture->width, v->capture->height};
+    v->pending_count = 1;
+}
+
+static void tell_all(rs_capture *s) {
+    for (rs_screen *v = s->screens; v; v = v->next) SetEvent(v->event);
+}
+
+static HRESULT create_device(rs_capture *s) {
+    static const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, levels,
+                                   (UINT)(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION,
+                                   &s->device, NULL, &s->ctx);
+    if (FAILED(hr)) {
+        fprintf(stderr, "blood-rdp-server: D3D11CreateDevice failed (0x%08lx)\n", (unsigned long)hr);
+        return hr;
     }
+    /* Duplication uses the context on the thread while rs_grab reads the texture on another. */
+    ID3D10Multithread *guard = NULL;
+    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(s->ctx, &RS_IID_ID3D10Multithread, (void **)&guard))) {
+        guard->lpVtbl->SetMultithreadProtected(guard, TRUE);
+        guard->lpVtbl->Release(guard);
+    }
+    return hr;
+}
+
+static HRESULT create_staging(rs_capture *s, uint32_t width, uint32_t height) {
+    if (s->staging) ID3D11Texture2D_Release(s->staging);
+    s->staging = NULL;
     D3D11_TEXTURE2D_DESC desc;
     memset(&desc, 0, sizeof(desc));
     desc.Width = width;
@@ -202,133 +200,78 @@ static int create_staging(rs_screen *s, uint32_t width, uint32_t height) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    HRESULT hr = ID3D11Device_CreateTexture2D(s->device, &desc, NULL, &s->staging);
-    if (FAILED(hr)) {
-        fprintf(stderr, "blood-rdp-server: cannot create D3D11 staging texture (0x%08lx)\n", (unsigned long)hr);
-        return -1;
-    }
-    return 0;
+    return ID3D11Device_CreateTexture2D(s->device, &desc, NULL, &s->staging);
 }
 
-static HRESULT create_device(rs_screen *s) {
-    static const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    };
-    D3D_FEATURE_LEVEL got;
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, levels,
-                                   (UINT)(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION,
-                                   &s->device, &got, &s->ctx);
-    if (FAILED(hr)) {
-        fprintf(stderr, "blood-rdp-server: D3D11CreateDevice failed (0x%08lx)\n", (unsigned long)hr);
-    }
-    return hr;
+static void release_duplication(rs_capture *s) {
+    if (s->dupl) IDXGIOutputDuplication_Release(s->dupl);
+    s->dupl = NULL;
 }
 
-static void release_duplication(rs_screen *s) {
-    if (s->dupl) {
-        IDXGIOutputDuplication_Release(s->dupl);
-        s->dupl = NULL;
-    }
-}
-
-/* Finds the primary monitor (the output whose desktop coordinates include (0,0), else output 0)
- * and opens DXGI Desktop Duplication on it. */
-static HRESULT open_duplication(rs_screen *s, uint32_t *out_w, uint32_t *out_h,
-                                int32_t *out_ox, int32_t *out_oy, int log_error) {
-    release_duplication(s);
-    IDXGIDevice *dxgi_dev = NULL;
-    IDXGIAdapter *adapter = NULL;
-    IDXGIOutput *chosen = NULL;
-    IDXGIOutput1 *output1 = NULL;
-    HRESULT hr = ID3D11Device_QueryInterface(s->device, &RS_IID_IDXGIDevice, (void **)&dxgi_dev);
-    if (FAILED(hr)) goto done;
-    hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
-    if (FAILED(hr)) goto done;
-
-    IDXGIOutput *fallback = NULL;
-    DXGI_OUTPUT_DESC chosen_desc;
-    memset(&chosen_desc, 0, sizeof(chosen_desc));
-    for (UINT i = 0;; i++) {
-        IDXGIOutput *out = NULL;
-        HRESULT ehr = IDXGIAdapter_EnumOutputs(adapter, i, &out);
-        if (FAILED(ehr)) break;
-        DXGI_OUTPUT_DESC d;
-        memset(&d, 0, sizeof(d));
-        if (SUCCEEDED(IDXGIOutput_GetDesc(out, &d)) && d.AttachedToDesktop) {
-            if (!fallback) {
-                fallback = out;
-                IDXGIOutput_AddRef(fallback);
-                chosen_desc = d;
-            }
-            if (d.DesktopCoordinates.left <= 0 && d.DesktopCoordinates.right > 0 &&
-                d.DesktopCoordinates.top <= 0 && d.DesktopCoordinates.bottom > 0) {
-                chosen = out;
-                chosen_desc = d;
-                break;
-            }
-        }
+/* The primary monitor is the one at (0, 0). */
+static IDXGIOutput *find_primary(IDXGIAdapter *adapter, DXGI_OUTPUT_DESC *desc) {
+    IDXGIOutput *out = NULL;
+    for (UINT i = 0; SUCCEEDED(IDXGIAdapter_EnumOutputs(adapter, i, &out)); i++) {
+        if (SUCCEEDED(IDXGIOutput_GetDesc(out, desc)) && desc->AttachedToDesktop &&
+            desc->DesktopCoordinates.left == 0 && desc->DesktopCoordinates.top == 0) return out;
         IDXGIOutput_Release(out);
     }
-    if (!chosen) {
-        if (!fallback) {
-            hr = DXGI_ERROR_UNSUPPORTED;
-            if (log_error) fprintf(stderr, "blood-rdp-server: no attached desktop output found for DXGI capture\n");
-            goto done;
-        }
-        chosen = fallback;
-        fallback = NULL;
-    }
-    if (fallback) IDXGIOutput_Release(fallback);
-
-    hr = IDXGIOutput_QueryInterface(chosen, &RS_IID_IDXGIOutput1, (void **)&output1);
-    if (FAILED(hr)) goto done;
-
-    hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)s->device, &s->dupl);
-    if (FAILED(hr)) {
-        if (log_error) {
-            const char *why = "unknown error";
-            if (hr == E_ACCESSDENIED) why = "access denied (secure desktop or lock screen active)";
-            else if (hr == DXGI_ERROR_UNSUPPORTED) why = "unsupported display mode or GPU configuration";
-            else if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) why = "maximum number of duplication clients reached";
-            else if (hr == DXGI_ERROR_SESSION_DISCONNECTED) why = "session is disconnected";
-            fprintf(stderr, "blood-rdp-server: DXGI DuplicateOutput refused: %s (0x%08lx)\n", why, (unsigned long)hr);
-        }
-        goto done;
-    }
-
-    int32_t w = chosen_desc.DesktopCoordinates.right - chosen_desc.DesktopCoordinates.left;
-    int32_t h = chosen_desc.DesktopCoordinates.bottom - chosen_desc.DesktopCoordinates.top;
-    if (w <= 0 || h <= 0) {
-        release_duplication(s);
-        hr = DXGI_ERROR_UNSUPPORTED;
-        goto done;
-    }
-    *out_w = (uint32_t)w;
-    *out_h = (uint32_t)h;
-    *out_ox = chosen_desc.DesktopCoordinates.left;
-    *out_oy = chosen_desc.DesktopCoordinates.top;
-    s->full_copy_needed = 1;
-    hr = S_OK;
-
-done:
-    if (output1) IDXGIOutput1_Release(output1);
-    if (chosen) IDXGIOutput_Release(chosen);
-    if (adapter) IDXGIAdapter_Release(adapter);
-    if (dxgi_dev) IDXGIDevice_Release(dxgi_dev);
-    return hr;
+    return NULL;
 }
 
-static int ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
-    if (need > limit) return 0;
-    if (need <= *cap) return 1;
-    uint8_t *next = realloc(*buf, need);
-    if (!next) return 0;
-    *buf = next;
-    *cap = need;
-    return 1;
+static const char *refusal(HRESULT hr) {
+    switch (hr) {
+    case E_ACCESSDENIED: return "the screen is locked or asks for an administrator";
+    case DXGI_ERROR_UNSUPPORTED: return "this monitor or graphics card cannot be captured";
+    case DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: return "too many programs capture the screen";
+    case DXGI_ERROR_SESSION_DISCONNECTED: return "nobody is signed in at the screen";
+    default: return "Windows refuses";
+    }
+}
+
+/* Begins to duplicate the primary monitor and takes over its size. */
+static HRESULT open_duplication(rs_capture *s, int log_error) {
+    release_duplication(s);
+    IDXGIDevice *device = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIOutput *output = NULL;
+    IDXGIOutput1 *output1 = NULL;
+    DXGI_OUTPUT_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    HRESULT hr = ID3D11Device_QueryInterface(s->device, &RS_IID_IDXGIDevice, (void **)&device);
+    if (SUCCEEDED(hr)) hr = IDXGIDevice_GetAdapter(device, &adapter);
+    if (SUCCEEDED(hr)) {
+        output = find_primary(adapter, &desc);
+        /* A turned monitor's frames come unturned. */
+        if (!output || desc.Rotation > DXGI_MODE_ROTATION_IDENTITY) hr = DXGI_ERROR_UNSUPPORTED;
+    }
+    if (SUCCEEDED(hr)) hr = IDXGIOutput_QueryInterface(output, &RS_IID_IDXGIOutput1, (void **)&output1);
+    if (SUCCEEDED(hr)) hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)s->device, &s->dupl);
+    if (SUCCEEDED(hr)) {
+        uint32_t w = (uint32_t)(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+        uint32_t h = (uint32_t)(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+        EnterCriticalSection(&s->lock);
+        if (!s->staging || w != s->width || h != s->height) {
+            hr = create_staging(s, w, h);
+            s->width = w;
+            s->height = h;
+            s->has_frame = 0;
+            tell_all(s);
+        }
+        s->origin_x = desc.DesktopCoordinates.left;
+        s->origin_y = desc.DesktopCoordinates.top;
+        LeaveCriticalSection(&s->lock);
+        s->whole = 1;
+        if (FAILED(hr)) release_duplication(s);
+    }
+    if (FAILED(hr) && log_error) {
+        fprintf(stderr, "blood-rdp-server: cannot capture the screen: %s (0x%08lx)\n", refusal(hr), (unsigned long)hr);
+    }
+    if (output1) IDXGIOutput1_Release(output1);
+    if (output) IDXGIOutput_Release(output);
+    if (adapter) IDXGIAdapter_Release(adapter);
+    if (device) IDXGIDevice_Release(device);
+    return hr;
 }
 
 static uint32_t premultiply(uint32_t argb) {
@@ -342,7 +285,7 @@ static uint32_t premultiply(uint32_t argb) {
 }
 
 /* Converts a DXGI pointer shape into premultiplied 0xAARRGGBB pixels to match `rs_cursor` on Linux. */
-static void update_pointer_shape(rs_screen *s, const DXGI_OUTDUPL_POINTER_SHAPE_INFO *info,
+static void update_pointer_shape(rs_capture *s, const DXGI_OUTDUPL_POINTER_SHAPE_INFO *info,
                                  const uint8_t *raw, UINT raw_len) {
     uint32_t w = info->Width;
     uint32_t h = info->Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME ? info->Height / 2u : info->Height;
@@ -402,387 +345,289 @@ static void update_pointer_shape(rs_screen *s, const DXGI_OUTDUPL_POINTER_SHAPE_
     s->cursor_hot_x = (uint32_t)info->HotSpot.x;
     s->cursor_hot_y = (uint32_t)info->HotSpot.y;
     s->has_cursor_shape = 1;
-    s->cursor_dirty = 1;
+    s->cursor_serial++;
 }
 
-static void capture_pointer(rs_screen *s, const DXGI_OUTDUPL_FRAME_INFO *info) {
-    int changed = 0;
-    /* PointerPosition is only meaningful when LastMouseUpdateTime is non-zero. */
-    if (info->LastMouseUpdateTime.QuadPart != 0) {
-        EnterCriticalSection(&s->lock);
-        s->cursor_x = info->PointerPosition.Position.x;
-        s->cursor_y = info->PointerPosition.Position.y;
-        int vis = info->PointerPosition.Visible ? 1 : 0;
-        if (vis != s->cursor_visible) {
-            s->cursor_visible = vis;
-            s->cursor_dirty = 1;
-            changed = 1;
-        }
-        LeaveCriticalSection(&s->lock);
-    }
-
-    if (info->PointerShapeBufferSize > 0 &&
-        ensure_buf(&s->shape_buf, &s->shape_cap, info->PointerShapeBufferSize, RS_MAX_POINTER_BYTES)) {
-        UINT required = 0;
-        DXGI_OUTDUPL_POINTER_SHAPE_INFO sinfo;
-        memset(&sinfo, 0, sizeof(sinfo));
-        HRESULT hr = IDXGIOutputDuplication_GetFramePointerShape(
-            s->dupl, info->PointerShapeBufferSize, s->shape_buf, &required, &sinfo);
-        if (SUCCEEDED(hr) && required <= s->shape_cap) {
-            EnterCriticalSection(&s->lock);
-            update_pointer_shape(s, &sinfo, s->shape_buf, required);
-            changed = 1;
-            LeaveCriticalSection(&s->lock);
-        }
-    }
-    if (changed) SetEvent(s->event);
-}
-
-static void capture_desktop(rs_screen *s, IDXGIResource *res, const DXGI_OUTDUPL_FRAME_INFO *info) {
-    ID3D11Texture2D *frame_tex = NULL;
-    HRESULT hr = IDXGIResource_QueryInterface(res, &RS_IID_ID3D11Texture2D, (void **)&frame_tex);
-    if (FAILED(hr) || !frame_tex) return;
-
-    D3D11_TEXTURE2D_DESC fdesc;
-    ID3D11Texture2D_GetDesc(frame_tex, &fdesc);
-    if (fdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || fdesc.Width != s->width || fdesc.Height != s->height) {
-        ID3D11Texture2D_Release(frame_tex);
-        return;
-    }
-
-    rs_rect local_rects[RS_MAX_PENDING];
-    size_t local_count = 0;
-    int full = s->full_copy_needed;
-
-    if (!full && info->TotalMetadataBufferSize > 0 &&
-        ensure_buf(&s->meta_buf, &s->meta_cap, info->TotalMetadataBufferSize, RS_MAX_META)) {
-        UINT move_bytes = 0;
-        hr = IDXGIOutputDuplication_GetFrameMoveRects(
-            s->dupl, (UINT)s->meta_cap, (DXGI_OUTDUPL_MOVE_RECT *)s->meta_buf, &move_bytes);
-        if (SUCCEEDED(hr)) {
-            size_t moves = move_bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT);
-            const DXGI_OUTDUPL_MOVE_RECT *mr = (const DXGI_OUTDUPL_MOVE_RECT *)s->meta_buf;
-            for (size_t i = 0; i < moves; i++) {
-                rs_rect c;
-                if (!clip_rect(mr[i].DestinationRect, s->width, s->height, &c)) continue;
-                if (local_count < RS_MAX_PENDING) local_rects[local_count++] = c;
-                else join_rect(&local_rects[RS_MAX_PENDING - 1], c);
-            }
-        }
-        UINT dirty_bytes = 0;
-        hr = IDXGIOutputDuplication_GetFrameDirtyRects(
-            s->dupl, (UINT)s->meta_cap, (RECT *)s->meta_buf, &dirty_bytes);
-        if (SUCCEEDED(hr)) {
-            size_t dirties = dirty_bytes / sizeof(RECT);
-            const RECT *dr = (const RECT *)s->meta_buf;
-            for (size_t i = 0; i < dirties; i++) {
-                rs_rect c;
-                if (!clip_rect(dr[i], s->width, s->height, &c)) continue;
-                if (local_count < RS_MAX_PENDING) local_rects[local_count++] = c;
-                else join_rect(&local_rects[RS_MAX_PENDING - 1], c);
-            }
-        }
-    }
-
-    if (!full && local_count == 0) {
-        ID3D11Texture2D_Release(frame_tex);
-        return;
-    }
+static void capture_pointer(rs_capture *s, const DXGI_OUTDUPL_FRAME_INFO *info) {
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape;
+    UINT size = 0;
+    memset(&shape, 0, sizeof(shape));
+    int has_shape = info->PointerShapeBufferSize > 0 &&
+        ensure_buf(&s->shape_buf, &s->shape_cap, info->PointerShapeBufferSize, RS_MAX_POINTER_BYTES) &&
+        SUCCEEDED(IDXGIOutputDuplication_GetFramePointerShape(s->dupl, (UINT)s->shape_cap, s->shape_buf, &size, &shape));
 
     EnterCriticalSection(&s->lock);
-    if (s->staging) {
-        if (full) {
-            ID3D11DeviceContext_CopyResource(s->ctx, (ID3D11Resource *)s->staging,
-                                             (ID3D11Resource *)frame_tex);
-            rs_rect whole = {0, 0, s->width, s->height};
-            add_pending(s, whole);
-            s->full_copy_needed = 0;
-        } else {
-            for (size_t i = 0; i < local_count; i++) {
-                rs_rect r = local_rects[i];
-                D3D11_BOX box = {r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
-                ID3D11DeviceContext_CopySubresourceRegion(
-                    s->ctx, (ID3D11Resource *)s->staging, 0, r.x, r.y, 0,
-                    (ID3D11Resource *)frame_tex, 0, &box);
-                add_pending(s, r);
-            }
+    uint32_t before = s->cursor_serial;
+    /* Without an update, the position and the visibility say nothing. */
+    if (info->LastMouseUpdateTime.QuadPart != 0 && s->cursor_hidden != !info->PointerPosition.Visible) {
+        s->cursor_hidden = !info->PointerPosition.Visible;
+        s->cursor_serial++;
+    }
+    if (has_shape) update_pointer_shape(s, &shape, s->shape_buf, size);
+    if (s->cursor_serial != before) tell_all(s);
+    LeaveCriticalSection(&s->lock);
+}
+
+static size_t add_rect(rs_rect *rects, size_t count, RECT r, uint32_t width, uint32_t height) {
+    rs_rect c;
+    if (!clip_rect(r, width, height, &c)) return count;
+    if (count < RS_MAX_PENDING) {
+        rects[count] = c;
+        return count + 1;
+    }
+    join_rect(&rects[RS_MAX_PENDING - 1], c);
+    return count;
+}
+
+/* What changed in the frame, or the whole if that cannot be told. Moved parts count as changed. */
+static size_t changed_rects(rs_capture *s, const DXGI_OUTDUPL_FRAME_INFO *info, rs_rect *rects) {
+    size_t count = 0;
+    UINT bytes = 0;
+    int known = !s->whole && ensure_buf(&s->meta_buf, &s->meta_cap, info->TotalMetadataBufferSize, RS_MAX_META);
+    if (known && info->TotalMetadataBufferSize == 0) return 0;
+    if (known) {
+        DXGI_OUTDUPL_MOVE_RECT *moves = (DXGI_OUTDUPL_MOVE_RECT *)s->meta_buf;
+        known = SUCCEEDED(IDXGIOutputDuplication_GetFrameMoveRects(s->dupl, (UINT)s->meta_cap, moves, &bytes));
+        for (size_t i = 0; known && i < bytes / sizeof(*moves); i++) {
+            count = add_rect(rects, count, moves[i].DestinationRect, s->width, s->height);
+        }
+    }
+    if (known) {
+        RECT *dirty = (RECT *)s->meta_buf;
+        known = SUCCEEDED(IDXGIOutputDuplication_GetFrameDirtyRects(s->dupl, (UINT)s->meta_cap, dirty, &bytes));
+        for (size_t i = 0; known && i < bytes / sizeof(*dirty); i++) {
+            count = add_rect(rects, count, dirty[i], s->width, s->height);
+        }
+    }
+    if (known) return count;
+    rects[0] = (rs_rect){0, 0, s->width, s->height};
+    return 1;
+}
+
+static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUPL_FRAME_INFO *info) {
+    ID3D11Texture2D *frame = NULL;
+    if (FAILED(IDXGIResource_QueryInterface(res, &RS_IID_ID3D11Texture2D, (void **)&frame))) return;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(frame, &desc);
+    rs_rect rects[RS_MAX_PENDING];
+    size_t count = 0;
+    /* Another size means that the monitor just changed, and the next AcquireNextFrame says so. */
+    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width == s->width && desc.Height == s->height) {
+        count = changed_rects(s, info, rects);
+    }
+    if (count > 0) {
+        EnterCriticalSection(&s->lock);
+        for (size_t i = 0; i < count; i++) {
+            rs_rect r = rects[i];
+            D3D11_BOX box = {r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
+            ID3D11DeviceContext_CopySubresourceRegion(s->ctx, (ID3D11Resource *)s->staging, 0, r.x, r.y, 0,
+                                                      (ID3D11Resource *)frame, 0, &box);
+            for (rs_screen *v = s->screens; v; v = v->next) add_pending(v, r);
         }
         s->has_frame = 1;
+        tell_all(s);
+        LeaveCriticalSection(&s->lock);
+        /* A frame that only brings the pointer may come first, with nothing in the picture yet. */
+        if (info->LastPresentTime.QuadPart != 0) s->whole = 0;
     }
-    LeaveCriticalSection(&s->lock);
-
-    ID3D11Texture2D_Release(frame_tex);
-    SetEvent(s->event);
+    ID3D11Texture2D_Release(frame);
 }
 
 static DWORD WINAPI capture_thread(LPVOID param) {
-    rs_screen *s = (rs_screen *)param;
-    DWORD backoff_ms = RS_REOPEN_MIN_MS;
-    int logged_loss = 0;
-
-    while (!InterlockedCompareExchange(&s->stop, 0, 0)) {
+    rs_capture *s = (rs_capture *)param;
+    DWORD pause = 0;
+    int told = 0;
+    while (WaitForSingleObject(s->stop, pause) == WAIT_TIMEOUT) {
         if (!s->dupl) {
-            /* While the secure desktop (UAC / lock screen) is active, DuplicateOutput refuses with
-             * E_ACCESSDENIED. Wait on stop_event with bounded backoff and keep the session alive. */
-            try_attach_input_desktop();
-            uint32_t w = 0, h = 0;
-            int32_t ox = 0, oy = 0;
-            HRESULT hr = open_duplication(s, &w, &h, &ox, &oy, !logged_loss);
+            /* Windows refuses while the screen is locked or asks for an administrator, and does not
+             * tell when that ends. */
+            HRESULT hr = open_duplication(s, !told);
             if (FAILED(hr)) {
-                logged_loss = 1;
-                WaitForSingleObject(s->stop_event, backoff_ms);
-                backoff_ms = backoff_ms * 2u;
-                if (backoff_ms > RS_REOPEN_MAX_MS) backoff_ms = RS_REOPEN_MAX_MS;
+                told = 1;
+                pause = pause == 0 ? RS_REOPEN_MIN_MS : pause * 2u > RS_REOPEN_MAX_MS ? RS_REOPEN_MAX_MS : pause * 2u;
+                if (FAILED(ID3D11Device_GetDeviceRemovedReason(s->device))) {
+                    EnterCriticalSection(&s->lock);
+                    s->lost = 1;
+                    tell_all(s);
+                    LeaveCriticalSection(&s->lock);
+                    return 0;
+                }
                 continue;
             }
-            backoff_ms = RS_REOPEN_MIN_MS;
-            logged_loss = 0;
-            EnterCriticalSection(&s->lock);
-            if (w != s->width || h != s->height) {
-                s->new_width = w;
-                s->new_height = h;
-                s->new_origin_x = ox;
-                s->new_origin_y = oy;
-                s->resized = 1;
-                SetEvent(s->event);
-            } else {
-                s->origin_x = ox;
-                s->origin_y = oy;
-            }
-            LeaveCriticalSection(&s->lock);
+            pause = 0;
+            told = 0;
         }
-
         DXGI_OUTDUPL_FRAME_INFO info;
         IDXGIResource *res = NULL;
         memset(&info, 0, sizeof(info));
         HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(s->dupl, RS_ACQUIRE_TIMEOUT_MS, &info, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            continue;
-        }
-        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL || hr == E_ACCESSDENIED ||
-            hr == DXGI_ERROR_SESSION_DISCONNECTED) {
-            release_duplication(s);
-            continue;
-        }
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
         if (FAILED(hr)) {
             release_duplication(s);
-            WaitForSingleObject(s->stop_event, RS_REOPEN_MIN_MS);
             continue;
         }
-
         capture_pointer(s, &info);
-        if (res && (info.LastPresentTime.QuadPart != 0 || s->full_copy_needed)) {
-            capture_desktop(s, res, &info);
-        }
+        if (res && (info.LastPresentTime.QuadPart != 0 || s->whole)) capture_desktop(s, res, &info);
         if (res) IDXGIResource_Release(res);
         IDXGIOutputDuplication_ReleaseFrame(s->dupl);
     }
-
-    release_duplication(s);
     return 0;
+}
+
+static void capture_close(rs_capture *s) {
+    if (s->thread) {
+        SetEvent(s->stop);
+        WaitForSingleObject(s->thread, INFINITE);
+        CloseHandle(s->thread);
+    }
+    release_duplication(s);
+    if (s->staging) ID3D11Texture2D_Release(s->staging);
+    if (s->ctx) ID3D11DeviceContext_Release(s->ctx);
+    if (s->device) ID3D11Device_Release(s->device);
+    if (s->stop) CloseHandle(s->stop);
+    free(s->cursor_pixels);
+    free(s->meta_buf);
+    free(s->shape_buf);
+    DeleteCriticalSection(&s->lock);
+    free(s);
+}
+
+static rs_capture *capture_open(void) {
+    rs_capture *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    InitializeCriticalSection(&s->lock);
+    s->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (s->stop && SUCCEEDED(create_device(s)) && SUCCEEDED(open_duplication(s, 1))) {
+        s->thread = CreateThread(NULL, 0, capture_thread, s, 0, NULL);
+    }
+    if (s->thread) return s;
+    capture_close(s);
+    return NULL;
 }
 
 rs_screen *rs_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies) {
     (void)name; (void)n; (void)cookie; (void)cookies;
     ensure_dpi_aware();
-
-    rs_screen *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
-    InitializeCriticalSection(&s->lock);
-    s->event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    s->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    s->cursor_visible = 1;
-    if (!s->event || !s->stop_event) goto fail;
-
-    if (FAILED(create_device(s))) goto fail;
-    if (FAILED(open_duplication(s, &s->width, &s->height, &s->origin_x, &s->origin_y, 1))) goto fail;
-    if (create_staging(s, s->width, s->height) != 0) goto fail;
-
-    s->thread = CreateThread(NULL, 0, capture_thread, s, 0, NULL);
-    if (!s->thread) goto fail;
-    return s;
-
-fail:
-    if (s->thread) {
-        InterlockedExchange(&s->stop, 1);
-        SetEvent(s->stop_event);
-        WaitForSingleObject(s->thread, INFINITE);
-        CloseHandle(s->thread);
+    rs_screen *v = calloc(1, sizeof(*v));
+    if (!v) return NULL;
+    v->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    AcquireSRWLockExclusive(&rs_shared_lock);
+    if (v->event && !rs_shared) rs_shared = capture_open();
+    rs_capture *s = v->event ? rs_shared : NULL;
+    if (s) {
+        v->capture = s;
+        EnterCriticalSection(&s->lock);
+        v->width = s->width;
+        v->height = s->height;
+        v->next = s->screens;
+        s->screens = v;
+        if (s->has_frame) add_whole(v);
+        LeaveCriticalSection(&s->lock);
     }
-    release_duplication(s);
-    if (s->staging) ID3D11Texture2D_Release(s->staging);
-    if (s->ctx) ID3D11DeviceContext_Release(s->ctx);
-    if (s->device) ID3D11Device_Release(s->device);
-    if (s->event) CloseHandle(s->event);
-    if (s->stop_event) CloseHandle(s->stop_event);
-    free(s->cursor_pixels);
-    free(s->meta_buf);
-    free(s->shape_buf);
-    DeleteCriticalSection(&s->lock);
-    free(s);
+    ReleaseSRWLockExclusive(&rs_shared_lock);
+    if (s) return v;
+    if (v->event) CloseHandle(v->event);
+    free(v);
     return NULL;
 }
 
-void rs_close(rs_screen *s) {
-    if (!s) return;
-    InterlockedExchange(&s->stop, 1);
-    SetEvent(s->stop_event);
-    SetEvent(s->event);
-    if (s->thread) {
-        WaitForSingleObject(s->thread, INFINITE);
-        CloseHandle(s->thread);
-    }
-    release_duplication(s);
-    if (s->staging) ID3D11Texture2D_Release(s->staging);
-    if (s->ctx) ID3D11DeviceContext_Release(s->ctx);
-    if (s->device) ID3D11Device_Release(s->device);
-    if (s->event) CloseHandle(s->event);
-    if (s->stop_event) CloseHandle(s->stop_event);
-    free(s->cursor_pixels);
-    free(s->meta_buf);
-    free(s->shape_buf);
-    DeleteCriticalSection(&s->lock);
-    free(s);
-}
-
-/* Windows cannot register a Win32 HANDLE in Blood's socket-only Poll; use rs_wait instead. */
-int32_t rs_fd(rs_screen *s) { (void)s; return -1; }
-
-int32_t rs_wait(rs_screen *s, int32_t timeout_ms) {
-    if (!s || InterlockedCompareExchange(&s->stop, 0, 0)) return -1;
-    DWORD ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
-    DWORD r = WaitForSingleObject(s->event, ms);
-    if (InterlockedCompareExchange(&s->stop, 0, 0)) return -1;
-    return r == WAIT_OBJECT_0 ? 1 : 0;
-}
-
-void rs_wake(rs_screen *s) {
-    if (s && s->event) SetEvent(s->event);
-}
-
-uint32_t rs_width(rs_screen *s) {
-    if (!s) return 0;
+void rs_close(rs_screen *v) {
+    if (!v) return;
+    rs_capture *s = v->capture;
+    /* The next one may only begin when this capture is gone. */
+    AcquireSRWLockExclusive(&rs_shared_lock);
     EnterCriticalSection(&s->lock);
-    uint32_t w = s->width;
+    rs_screen **at = &s->screens;
+    while (*at != v) at = &(*at)->next;
+    *at = v->next;
+    int is_last = !s->screens;
     LeaveCriticalSection(&s->lock);
-    return w;
+    if (is_last) {
+        capture_close(s);
+        rs_shared = NULL;
+    }
+    ReleaseSRWLockExclusive(&rs_shared_lock);
+    CloseHandle(v->event);
+    free(v);
 }
 
-uint32_t rs_height(rs_screen *s) {
-    if (!s) return 0;
-    EnterCriticalSection(&s->lock);
-    uint32_t h = s->height;
-    LeaveCriticalSection(&s->lock);
-    return h;
+/* Blood's Poll only takes sockets on Windows. A task calls rs_wait instead. */
+int32_t rs_fd(rs_screen *v) { (void)v; return -1; }
+
+int32_t rs_wait(rs_screen *v, int32_t timeout_ms) {
+    return WaitForSingleObject(v->event, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms) == WAIT_OBJECT_0;
 }
 
-int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
-    if (!s || InterlockedCompareExchange(&s->fatal, 0, 0)) return -1;
-    size_t room = n / 4u;
-    EnterCriticalSection(&s->lock);
-    if (s->resized) {
-        uint32_t nw = s->new_width, nh = s->new_height;
-        int32_t nox = s->new_origin_x, noy = s->new_origin_y;
-        s->resized = 0;
-        s->pending_count = 0;
-        s->has_frame = 0;
-        if (create_staging(s, nw, nh) != 0) {
-            LeaveCriticalSection(&s->lock);
-            return -1;
-        }
-        s->width = nw;
-        s->height = nh;
-        s->origin_x = nox;
-        s->origin_y = noy;
-        s->full_copy_needed = 1;
-        LeaveCriticalSection(&s->lock);
-        return -2;
-    }
-    size_t count = 0;
-    for (size_t i = 0; i < s->pending_count; i++) {
-        rs_rect r = s->pending[i];
-        if (count < room) {
-            uint32_t *out = rects + count++ * 4u;
-            out[0] = r.x; out[1] = r.y; out[2] = r.w; out[3] = r.h;
-        } else if (room > 0) {
-            rs_rect last = {rects[(room - 1) * 4u], rects[(room - 1) * 4u + 1],
-                            rects[(room - 1) * 4u + 2], rects[(room - 1) * 4u + 3]};
-            join_rect(&last, r);
-            rects[(room - 1) * 4u] = last.x;
-            rects[(room - 1) * 4u + 1] = last.y;
-            rects[(room - 1) * 4u + 2] = last.w;
-            rects[(room - 1) * 4u + 3] = last.h;
-        }
-    }
-    s->pending_count = 0;
-    LeaveCriticalSection(&s->lock);
-    return (int64_t)count;
-}
+void rs_wake(rs_screen *v) { SetEvent(v->event); }
 
-int32_t rs_cursor(rs_screen *s, uint32_t *head, size_t heads, uint32_t *pixels, size_t count) {
-    if (!s || heads < 4u) return 0;
-    int32_t result = 0;
+uint32_t rs_width(rs_screen *v) { return v->width; }
+uint32_t rs_height(rs_screen *v) { return v->height; }
+
+int64_t rs_collect(rs_screen *v, uint32_t *rects, size_t n) {
+    rs_capture *s = v->capture;
+    size_t room = n / 4u, count = 0;
+    int64_t result;
     EnterCriticalSection(&s->lock);
-    if (!s->cursor_dirty) {
-        LeaveCriticalSection(&s->lock);
-        return 0;
-    }
-    s->cursor_dirty = 0;
-    if (!s->cursor_visible) {
-        head[0] = 0; head[1] = 0; head[2] = 0; head[3] = 0;
-        s->cursor_hidden_sent = 1;
-        result = 1;
-    } else if (s->has_cursor_shape) {
-        size_t need = (size_t)s->cursor_w * (size_t)s->cursor_h;
-        if (need <= count) {
-            head[0] = s->cursor_w;
-            head[1] = s->cursor_h;
-            head[2] = s->cursor_hot_x;
-            head[3] = s->cursor_hot_y;
-            memcpy(pixels, s->cursor_pixels, need * 4u);
-            s->cursor_hidden_sent = 0;
-            result = 1;
-        } else {
-            result = 2;
+    if (s->lost || room == 0) {
+        result = -1;
+    } else if (v->width != s->width || v->height != s->height) {
+        v->width = s->width;
+        v->height = s->height;
+        v->pending_count = 0;
+        if (s->has_frame) add_whole(v);
+        result = -2;
+    } else {
+        for (size_t i = 0; i < v->pending_count; i++) {
+            if (count == room) join_rect((rs_rect *)rects + room - 1, v->pending[i]);
+            else ((rs_rect *)rects)[count++] = v->pending[i];
         }
-    } else if (s->cursor_hidden_sent) {
-        s->cursor_hidden_sent = 0;
-        result = 2;
+        v->pending_count = 0;
+        result = (int64_t)count;
     }
     LeaveCriticalSection(&s->lock);
     return result;
 }
 
-int32_t rs_grab(rs_screen *s, const uint32_t *rects, size_t n, uint32_t *pixels, size_t count) {
-    if (!s) return -1;
+/* 0: as before, 1: the one in `pixels`, or none if it has no size, 2: the client's own. */
+int32_t rs_cursor(rs_screen *v, uint32_t *head, size_t heads, uint32_t *pixels, size_t count) {
+    rs_capture *s = v->capture;
+    int32_t result = 0;
     EnterCriticalSection(&s->lock);
-    if (!s->staging || count < (size_t)s->width * (size_t)s->height) {
-        LeaveCriticalSection(&s->lock);
-        return -1;
+    if (heads >= 4u && v->cursor_seen != s->cursor_serial) {
+        size_t need = s->cursor_hidden ? 0 : (size_t)s->cursor_w * s->cursor_h;
+        v->cursor_seen = s->cursor_serial;
+        result = need <= count && (s->cursor_hidden || s->has_cursor_shape) ? 1 : 2;
+        if (result == 1) {
+            head[0] = s->cursor_hidden ? 0 : s->cursor_w;
+            head[1] = s->cursor_hidden ? 0 : s->cursor_h;
+            head[2] = s->cursor_hidden ? 0 : s->cursor_hot_x;
+            head[3] = s->cursor_hidden ? 0 : s->cursor_hot_y;
+            if (need > 0) memcpy(pixels, s->cursor_pixels, need * 4u);
+        }
     }
-    if (!s->has_frame) {
-        /* Secure desktop is active or no frame arrived yet: keep the session alive. */
-        LeaveCriticalSection(&s->lock);
-        return 0;
-    }
+    LeaveCriticalSection(&s->lock);
+    return result;
+}
+
+int32_t rs_grab(rs_screen *v, const uint32_t *rects, size_t n, uint32_t *pixels, size_t count) {
+    rs_capture *s = v->capture;
+    if (count < (size_t)v->width * v->height) return -1;
+    EnterCriticalSection(&s->lock);
     D3D11_MAPPED_SUBRESOURCE map;
     memset(&map, 0, sizeof(map));
-    HRESULT hr = ID3D11DeviceContext_Map(s->ctx, (ID3D11Resource *)s->staging, 0, D3D11_MAP_READ, 0, &map);
-    if (FAILED(hr)) {
-        LeaveCriticalSection(&s->lock);
-        return 0;
-    }
-    const uint8_t *base = (const uint8_t *)map.pData;
-    for (size_t i = 0; i < n / 4u; i++) {
+    /* After a change of size there is nothing to copy until the client knows of it. */
+    int copies = s->has_frame && v->width == s->width && v->height == s->height &&
+        SUCCEEDED(ID3D11DeviceContext_Map(s->ctx, (ID3D11Resource *)s->staging, 0, D3D11_MAP_READ, 0, &map));
+    for (size_t i = 0; copies && i < n / 4u; i++) {
         const uint32_t *r = rects + i * 4u;
         if ((uint64_t)r[0] + r[2] > s->width || (uint64_t)r[1] + r[3] > s->height) continue;
-        for (uint32_t row = 0; row < r[3]; row++) {
-            const uint32_t *in = (const uint32_t *)(base + (size_t)(r[1] + row) * map.RowPitch) + r[0];
-            uint32_t *out = pixels + (size_t)(r[1] + row) * s->width + r[0];
+        for (uint32_t row = r[1]; row < r[1] + r[3]; row++) {
+            const uint32_t *in = (const uint32_t *)((const uint8_t *)map.pData + (size_t)row * map.RowPitch) + r[0];
+            uint32_t *out = pixels + (size_t)row * s->width + r[0];
             for (uint32_t c = 0; c < r[2]; c++) out[c] = in[c] | 0xFF000000u;
         }
     }
-    ID3D11DeviceContext_Unmap(s->ctx, (ID3D11Resource *)s->staging, 0);
+    if (copies) ID3D11DeviceContext_Unmap(s->ctx, (ID3D11Resource *)s->staging, 0);
     LeaveCriticalSection(&s->lock);
     return 0;
 }
@@ -820,23 +665,18 @@ void rs_button(rs_screen *s, uint32_t button, int32_t down) {
     send_input_one(&in);
 }
 
+/* Windows turns this back into pixels by `value * span / 65536` and drops the rest. */
 static int32_t abs_coord(int32_t pos, int32_t origin, int32_t span) {
-    if (span <= 1) return 0;
-    int64_t rel = (int64_t)pos - (int64_t)origin;
-    if (rel <= 0) return 0;
-    int64_t max_rel = (int64_t)span - 1;
-    if (rel >= max_rel) return 65535;
-    return (int32_t)((rel * 65535 + max_rel / 2) / max_rel);
+    int64_t at = (int64_t)pos - origin;
+    if (span <= 0 || at <= 0) return 0;
+    if (at >= span) at = span - 1;
+    return (int32_t)((at * 65536 + span - 1) / span);
 }
 
-void rs_move(rs_screen *s, int32_t x, int32_t y) {
-    int32_t ox = 0, oy = 0;
-    if (s) {
-        EnterCriticalSection(&s->lock);
-        ox = s->origin_x;
-        oy = s->origin_y;
-        LeaveCriticalSection(&s->lock);
-    }
+void rs_move(rs_screen *v, int32_t x, int32_t y) {
+    EnterCriticalSection(&v->capture->lock);
+    int32_t ox = v->capture->origin_x, oy = v->capture->origin_y;
+    LeaveCriticalSection(&v->capture->lock);
     int32_t vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int32_t vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int32_t vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
