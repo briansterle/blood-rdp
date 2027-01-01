@@ -139,7 +139,41 @@ pub fn read_points(bytes: [u8]) -> Vec<(u64, u64)> fails { rdp.Error } {
     points
 }
 
+/// Appends a `ResetGraphics` PDU listing `monitors` (in graphics surface coordinates starting at 0,0).
+/// An empty or oversized list emits the whole desktop as a single primary monitor.
+pub fn push_reset_graphics(mut out: Vec<u8>, width: u32, height: u32, monitors: [rdp.MonitorLayout]) {
+    let at = out.len()
+    out.push_u16_le(0x0E)
+    out.push_u16_le(0)
+    out.push_u32_le(RESET_SIZE.to_u32())
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    let count = monitors.len()
+    if count == 0 || count > 16 || !rdp.monitors_fit(monitors, rdp.Desktop { width: width.to_u16(), height: height.to_u16() }) {
+        out.push_u32_le(1)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(if width > 0 { width - 1 } else { 0 })
+        out.push_u32_le(if height > 0 { height - 1 } else { 0 })
+        out.push_u32_le(1)
+    } else {
+        out.push_u32_le(count.to_u32())
+        for m in monitors {
+            out.push_u32_le(m.left.to_u32())
+            out.push_u32_le(m.top.to_u32())
+            out.push_u32_le((m.left.to_i64() + m.width.to_i64() - 1).to_u32())
+            out.push_u32_le((m.top.to_i64() + m.height.to_i64() - 1).to_u32())
+            out.push_u32_le(if m.flags & rdp.DISPLAY_MONITOR_PRIMARY != 0 { 1 } else { 0 })
+        }
+    }
+    out.resize_u8(at + RESET_SIZE, 0)
+}
+
 pub fn Command.encode(c: Command, mut out: Vec<u8>) {
+    if c is .Reset { width, height } {
+        push_reset_graphics(mut out, width, height, [])
+        return
+    }
     let at = out.len()
     out.push_u16_le(c.code())
     out.push_u16_le(0)
@@ -150,17 +184,7 @@ pub fn Command.encode(c: Command, mut out: Vec<u8>) {
             out.push_u32_le(4)
             out.push_u32_le(v.flags)
         }
-        .Reset { width, height } => {
-            out.push_u32_le(width)
-            out.push_u32_le(height)
-            out.push_u32_le(1)
-            out.push_u32_le(0)
-            out.push_u32_le(0)
-            out.push_u32_le(width - 1)
-            out.push_u32_le(height - 1)
-            out.push_u32_le(1) // the primary monitor
-            out.resize_u8(at + RESET_SIZE, 0)
-        }
+        .Reset { .. } => {} // handled above
         .CreateSurface { surface, width, height } => {
             out.push_u16_le(surface)
             out.push_u16_le(width)

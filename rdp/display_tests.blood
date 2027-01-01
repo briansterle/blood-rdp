@@ -95,3 +95,21 @@ test "the offered area is that of the largest desktop" {
     let caps = DisplayCaps.offered()
     assert caps.max_monitors * caps.max_area_a * caps.max_area_b == LARGEST_DESKTOP.width.to_u32() * LARGEST_DESKTOP.height.to_u32()
 }
+
+test "monitors are normalized around primary and shifted to desktop origin" {
+    let a = MonitorLayout { flags: 0, left: 0, top: 100, width: 801, height: 600, physical_width: 0, physical_height: 0, orientation: 45, desktop_scale: 50, device_scale: 120 }
+    let b = MonitorLayout { flags: DISPLAY_MONITOR_PRIMARY, left: 800, top: 0, width: 1280, height: 720, physical_width: 500, physical_height: 280, orientation: 0, desktop_scale: 150, device_scale: 140 }
+    let norm = normalize_monitors([a, b])
+    assert norm.len() == 2
+    assert norm[0].left == -800 && norm[0].top == 100 && norm[0].width == 800 && norm[0].flags == 0
+    assert norm[0].orientation == 0 && norm[0].desktop_scale == 100 && norm[0].device_scale == 100
+    assert norm[1].left == 0 && norm[1].top == 0 && norm[1].flags == DISPLAY_MONITOR_PRIMARY
+    assert norm[1].desktop_scale == 150 && norm[1].device_scale == 140
+    assert desktop_origin(norm) == (-800, 0)
+    let shifted = shift_monitors_to_origin(norm)
+    assert shifted[0].left == 0 && shifted[0].top == 100
+    assert shifted[1].left == 800 && shifted[1].top == 0
+    assert monitors_fit(shifted, Desktop { width: 2080, height: 720 })
+    assert !monitors_fit(shifted, Desktop { width: 1920, height: 720 })
+    assert !monitors_fit(norm, Desktop { width: 2080, height: 720 })
+}

@@ -27,11 +27,11 @@ test "the encodings of Windows and of others are read alike" {
 }
 
 test "a gateway that the file does not use is left out" {
-    let p = Profile.parse(b"full address:s:a\nalternate full address:s:b:3391\ngatewayhostname:s:g\ngatewayaccesstoken:s:t\ngatewayusagemethod:i:4\nscreen mode id:i:2\naudiocapturemode:i:1\nremoteapplicationmode:i:1")
+    let p = Profile.parse(b"full address:s:a\nalternate full address:s:b:3391\ngatewayhostname:s:g\ngatewayaccesstoken:s:t\ngatewayusagemethod:i:4\nscreen mode id:i:2\nuse multimon:i:1\nselectedmonitors:s:0, 2, 2, 99\naudiocapturemode:i:1\nremoteapplicationmode:i:1")
     assert p.address == "b:3391"
     assert p.gateway == ""
     assert p.gateway_token == ""
-    assert p.full_screen && p.sound && p.microphone && p.clipboard
+    assert p.full_screen && p.multimon && p.selected_monitors == [0u32, 2u32] && p.sound && p.microphone && p.clipboard
     assert p.trouble is .Some(_)
 }
 

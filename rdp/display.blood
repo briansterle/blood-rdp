@@ -19,7 +19,7 @@ pub const MIN_DISPLAY_SIDE: u32 = 200
 pub const MAX_DISPLAY_SIDE: u32 = 8192
 
 /// Upper bound on monitors accepted from a peer.
-const MAX_DISPLAY_MONITORS: u32 = 16
+pub const MAX_DISPLAY_MONITORS: u32 = 16
 
 /// The largest desktop a server of ours makes: one 8K monitor, or four with 4K.
 pub const LARGEST_DESKTOP: Desktop = Desktop { width: 7680, height: 4320 }
@@ -76,6 +76,78 @@ pub fn desktop_around(monitors: [MonitorLayout]) -> Option<Desktop> {
     // Two monitors may claim to be up to 2^32 pixels apart.
     let most = MAX_DISPLAY_SIDE.to_i64()
     .Some(possible_desktop(std.num.min(right - left, most).to_u32(), std.num.min(bottom - top, most).to_u32()))
+}
+
+/// Top-left corner of the bounding box spanning `monitors`, or `(0, 0)` if empty.
+pub fn desktop_origin(monitors: [MonitorLayout]) -> (i32, i32) {
+    if monitors.len() == 0 { return (0, 0) }
+    let (left, top) = (std.i32.MAX, std.i32.MAX)
+    for m in monitors {
+        left = std.num.min(left, m.left)
+        top = std.num.min(top, m.top)
+    }
+    (left, top)
+}
+
+/// Shifts `monitors` so that the bounding box starts at `(0, 0)`, matching the graphics surface.
+pub fn shift_monitors_to_origin(monitors: [MonitorLayout]) -> Vec<MonitorLayout> {
+    let (ox, oy) = desktop_origin(monitors)
+    [
+        MonitorLayout { left: m.left.wrapping_sub(ox), top: m.top.wrapping_sub(oy), ..m }
+        for m in monitors
+    ]
+}
+
+/// Shifts `monitors` so that the primary monitor sits at `(0, 0)` and ensures exactly one is primary.
+pub fn normalize_monitors(monitors: [MonitorLayout]) -> Vec<MonitorLayout> {
+    if monitors.len() == 0 { return [] }
+    let primary_idx: u64 = 0
+    for i in 0..monitors.len() {
+        if monitors[i].flags & DISPLAY_MONITOR_PRIMARY != 0 {
+            primary_idx = i
+            break
+        }
+    }
+    let (bx, by) = (monitors[primary_idx].left, monitors[primary_idx].top)
+    let out: Vec<MonitorLayout> = []
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let size = normalize_desktop(Desktop {
+            width: std.num.clamp(m.width, MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE).to_u16()
+            height: std.num.clamp(m.height, MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE).to_u16()
+        })
+        let w = size.width.to_u32()
+        let h = size.height.to_u32()
+        let phys_w = if m.physical_width > 0 { m.physical_width } else { std.num.clamp((w * 254 + 375) / 750, 10, 10000) }
+        let phys_h = if m.physical_height > 0 { m.physical_height } else { std.num.clamp((h * 254 + 375) / 750, 10, 10000) }
+        let orient = if m.orientation == 90 || m.orientation == 180 || m.orientation == 270 { m.orientation } else { 0 }
+        let scale = std.num.clamp(m.desktop_scale, 100, 500)
+        let dev_scale = if m.device_scale == 140 || m.device_scale == 180 { m.device_scale } else { 100 }
+        out.push(MonitorLayout {
+            flags: if i == primary_idx { DISPLAY_MONITOR_PRIMARY } else { 0 }
+            left: m.left.wrapping_sub(bx)
+            top: m.top.wrapping_sub(by)
+            width: w
+            height: h
+            physical_width: phys_w
+            physical_height: phys_h
+            orientation: orient
+            desktop_scale: scale
+            device_scale: dev_scale
+        })
+    }
+    out
+}
+
+/// Whether `monitors` (already shifted to origin) all lie inside `size`.
+pub fn monitors_fit(monitors: [MonitorLayout], size: Desktop) -> bool {
+    if monitors.len() == 0 { return false }
+    let (sw, sh) = (size.width.to_i64(), size.height.to_i64())
+    for m in monitors {
+        if m.left < 0 || m.top < 0 || m.width == 0 || m.height == 0 { return false }
+        if m.left.to_i64() + m.width.to_i64() > sw || m.top.to_i64() + m.height.to_i64() > sh { return false }
+    }
+    true
 }
 
 /// What a server offers whose largest desktop is `LARGEST_DESKTOP`. Clients multiply the three.

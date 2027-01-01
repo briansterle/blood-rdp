@@ -25,6 +25,15 @@ test "commands state their own length" {
     out.clear()
     Command.Reset { width: 800, height: 600 }.encode(mut out)
     assert out.len() == 340
+    out.clear()
+    let m0 = rdp.MonitorLayout { flags: 0, left: 0, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    let m1 = rdp.MonitorLayout { flags: rdp.DISPLAY_MONITOR_PRIMARY, left: 800, top: 0, width: 1280, height: 720, physical_width: 430, physical_height: 240, orientation: 0, desktop_scale: 100, device_scale: 100 }
+    push_reset_graphics(mut out, 2080, 720, [m0, m1])
+    assert out.len() == 340
+    let rr = rdp.Reader.new(out[8..])
+    assert rr.u32_le()? == 2080 && rr.u32_le()? == 720 && rr.u32_le()? == 2
+    assert rr.u32_le()? == 0 && rr.u32_le()? == 0 && rr.u32_le()? == 799 && rr.u32_le()? == 599 && rr.u32_le()? == 0
+    assert rr.u32_le()? == 800 && rr.u32_le()? == 0 && rr.u32_le()? == 2079 && rr.u32_le()? == 719 && rr.u32_le()? == 1
 }
 
 test "a client's reports are understood" {
