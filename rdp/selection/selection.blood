@@ -6,7 +6,7 @@ priv struct Handle { priv raw: u64 }
 
 /// Each task owns its own `Handle`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open(name: [u8], text_limit: u64, picture_limit: u64) -> Option<Handle> = "rx_open"
+    priv fn open(name: [u8], cookie: [u8], text_limit: u64, picture_limit: u64) -> Option<Handle> = "rx_open"
     priv fn close(s: Handle) = "rx_close"
     priv fn fd(s: Handle) -> i32 = "rx_fd"
     priv fn poll(s: Handle) -> i64 = "rx_poll"
@@ -20,10 +20,11 @@ pub shareable extern service Sys {
 
 pub linear struct Selection { priv handle: Handle }
 
-/// Opens an X11 clipboard watcher on `name` (or `$DISPLAY` if empty).
+/// Opens an X11 clipboard watcher on `name` (or `$DISPLAY` if empty). An empty `cookie` stands for the
+/// one in the user's Xauthority file.
 /// Returns `.None` when there is no X11 display or XFIXES is missing.
-pub fn Selection.open(name: str) -> Option<Selection> needs { Sys } {
-    let handle = Sys.open(std.bytes.of_str(name), rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE)?
+pub fn Selection.open(name: str, cookie: [u8]) -> Option<Selection> needs { Sys } {
+    let handle = Sys.open(std.bytes.of_str(name), cookie, rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE)?
     .Some(Selection { handle })
 }
 

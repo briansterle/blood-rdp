@@ -74,3 +74,24 @@ test "no display control decoder traps on hostile bytes" (seed: u64, mut tape: s
     let _ = try DisplayCaps.decode(body)
     let _ = try decode_monitor_layout(body)
 }
+
+test "a desktop spans all monitors, and its size is one that can be had" {
+    let left = MonitorLayout { left: -1920, top: 200, ..MonitorLayout.primary(Desktop { width: 1920, height: 1080 }, 100) }
+    let main = MonitorLayout.primary(Desktop { width: 2560, height: 1440 }, 100)
+    assert desktop_around([main]) == .Some(Desktop { width: 2560, height: 1440 })
+    assert desktop_around([left, main]) == .Some(Desktop { width: 4480, height: 1440 })
+    assert desktop_around([]) == .None
+
+    // What a hostile client can say still gives a desktop that fits into memory.
+    let far = MonitorLayout { left: std.i32.MAX, top: std.i32.MIN, ..main }
+    let near = MonitorLayout { left: std.i32.MIN, top: std.i32.MAX, ..main }
+    assert desktop_around([far, near]) == .Some(LARGEST_DESKTOP)
+    assert possible_desktop(0, 0) == Desktop { width: 200, height: 200 }
+    assert possible_desktop(65535, 65535) == LARGEST_DESKTOP
+    assert possible_desktop(1367, 769) == Desktop { width: 1367, height: 769 }
+}
+
+test "the offered area is that of the largest desktop" {
+    let caps = DisplayCaps.offered()
+    assert caps.max_monitors * caps.max_area_a * caps.max_area_b == LARGEST_DESKTOP.width.to_u32() * LARGEST_DESKTOP.height.to_u32()
+}

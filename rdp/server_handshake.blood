@@ -8,6 +8,8 @@ pub struct ServerOptions {
     pub require_nla: bool = true
     /// The desktop size to impose; `.None` takes the client's.
     pub desktop: Option<Desktop> = .None
+    /// Let clients ask for another size later.
+    pub resizable: bool = false
 }
 
 priv enum ServerPhase {
@@ -50,7 +52,7 @@ priv fn choose(options: ServerOptions, offer: Offer) -> ConnectConfirm {
 }
 
 priv fn desktop_of(options: ServerOptions, client: ClientData) -> Desktop {
-    options.desktop ?? Desktop { width: client.width, height: client.height }
+    options.desktop ?? possible_desktop(client.width.to_u32(), client.height.to_u32())
 }
 
 priv fn server_sender() -> Sender { Sender { side: .Server, user: USER, share: SHARE } }

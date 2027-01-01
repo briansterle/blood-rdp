@@ -2,8 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void *rx_open(const uint8_t *name, size_t n, uint64_t text_limit, uint64_t picture_limit) {
-    (void)name; (void)n; (void)text_limit; (void)picture_limit;
+void *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit) {
+    (void)name; (void)n; (void)cookie; (void)cookies; (void)text_limit; (void)picture_limit;
     return NULL;
 }
 void rx_close(void *s) { (void)s; }

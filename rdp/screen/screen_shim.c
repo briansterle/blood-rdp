@@ -72,8 +72,9 @@ static int share_memory(rs_screen *s) {
     return ok ? 0 : -1;
 }
 
-/* An empty name means $DISPLAY. Needs 32 bits per pixel, and a display on this machine. */
-rs_screen *rs_open(const uint8_t *name, size_t n) {
+/* An empty name means $DISPLAY, and an empty cookie the one in the user's Xauthority file. Needs 32 bits
+ * per pixel, and a display on this machine. */
+rs_screen *rs_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies) {
     char text[256];
     if (n >= sizeof text) return NULL;
     memcpy(text, name, n);
@@ -81,7 +82,9 @@ rs_screen *rs_open(const uint8_t *name, size_t n) {
     rs_screen *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     int index = 0;
-    s->x = xcb_connect(n ? text : NULL, &index);
+    char kind[] = "MIT-MAGIC-COOKIE-1";
+    xcb_auth_info_t pass = {.namelen = sizeof kind - 1, .name = kind, .datalen = (int)cookies, .data = (char *)cookie};
+    s->x = xcb_connect_to_display_with_auth_info(n ? text : NULL, cookies ? &pass : NULL, &index);
     if (xcb_connection_has_error(s->x)) goto fail;
     xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(s->x));
     while (index-- > 0 && screens.rem > 1) xcb_screen_next(&screens);

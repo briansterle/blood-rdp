@@ -1,0 +1,27 @@
+/// When to pass on the sizes a client asks for.
+namespace rdp.desktop
+
+/// Programs redraw everything at a new size. They get this long before the next one.
+const APART_MS: u64 = 200
+
+/// Dragging the edge of a window makes many sizes, and only the newest counts.
+@derive(Copy)
+pub struct Sizes { priv wanted: Option<rdp.Desktop>, priv changed: Option<u64> }
+
+pub fn Sizes.new() -> Sizes { Sizes { wanted: .None, changed: .None } }
+
+pub fn Sizes.want(mut s: Sizes, size: rdp.Desktop) { s.wanted = .Some(size) }
+
+/// How many milliseconds after `now` there is a size to change to, if there is one.
+pub fn Sizes.rest(s: Sizes, now: u64) -> Option<u64> {
+    if s.wanted is .None { return .None }
+    let .Some(changed) = s.changed else { return .Some(0) }
+    .Some((changed + APART_MS).saturating_sub(now))
+}
+
+/// The size to change to `now`, if it is time.
+pub fn Sizes.take_due(mut s: Sizes, now: u64) -> Option<rdp.Desktop> {
+    if s.rest(now) != .Some(0) { return .None }
+    s.changed = .Some(now)
+    std.mem.take(mut s.wanted)
+}

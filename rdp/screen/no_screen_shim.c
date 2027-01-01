@@ -2,7 +2,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void *rs_open(const uint8_t *name, size_t n) { (void)name; (void)n; return NULL; }
+void *rs_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies) {
+    (void)name; (void)n; (void)cookie; (void)cookies;
+    return NULL;
+}
 void rs_close(void *s) { (void)s; }
 int32_t rs_fd(void *s) { (void)s; return -1; }
 uint32_t rs_width(void *s) { (void)s; return 0; }

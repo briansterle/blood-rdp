@@ -21,6 +21,9 @@ pub const MAX_DISPLAY_SIDE: u32 = 8192
 /// Upper bound on monitors accepted from a peer.
 const MAX_DISPLAY_MONITORS: u32 = 16
 
+/// The largest desktop a server of ours makes: one 8K monitor, or four with 4K.
+pub const LARGEST_DESKTOP: Desktop = Desktop { width: 7680, height: 4320 }
+
 /// Capabilities advertised by the server after the channel opens.
 @derive(Copy, Eq, Show)
 pub struct DisplayCaps {
@@ -51,6 +54,32 @@ pub fn normalize_desktop(desktop: Desktop) -> Desktop {
     let h = std.num.clamp(desktop.height.to_u32(), MIN_DISPLAY_SIDE, MAX_DISPLAY_SIDE)
     Desktop { width: even_w.to_u16(), height: h.to_u16() }
 }
+
+/// The desktop closest to what a client wants that it can have.
+pub fn possible_desktop(width: u32, height: u32) -> Desktop {
+    Desktop {
+        width: std.num.clamp(width, MIN_DISPLAY_SIDE, LARGEST_DESKTOP.width.to_u32()).to_u16()
+        height: std.num.clamp(height, MIN_DISPLAY_SIDE, LARGEST_DESKTOP.height.to_u32()).to_u16()
+    }
+}
+
+/// The desktop that spans all `monitors`, if there are any.
+pub fn desktop_around(monitors: [MonitorLayout]) -> Option<Desktop> {
+    if monitors.len() == 0 { return .None }
+    let (left, top, right, bottom) = (std.i64.MAX, std.i64.MAX, std.i64.MIN, std.i64.MIN)
+    for m in monitors {
+        left = std.num.min(left, m.left.to_i64())
+        top = std.num.min(top, m.top.to_i64())
+        right = std.num.max(right, m.left.to_i64() + m.width.to_i64())
+        bottom = std.num.max(bottom, m.top.to_i64() + m.height.to_i64())
+    }
+    // Two monitors may claim to be up to 2^32 pixels apart.
+    let most = MAX_DISPLAY_SIDE.to_i64()
+    .Some(possible_desktop(std.num.min(right - left, most).to_u32(), std.num.min(bottom - top, most).to_u32()))
+}
+
+/// What a server offers whose largest desktop is `LARGEST_DESKTOP`. Clients multiply the three.
+pub fn DisplayCaps.offered() -> DisplayCaps { DisplayCaps { max_monitors: 4, max_area_a: 3840, max_area_b: 2160 } }
 
 /// One primary monitor of this size, whose content is drawn at `scale` percent.
 pub fn MonitorLayout.primary(desktop: Desktop, scale: u32) -> MonitorLayout {

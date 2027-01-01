@@ -1,0 +1,44 @@
+/// How a desktop ends: its programs are asked to leave and then made to, and the X server goes last, as
+/// it takes its files along only if it is asked.
+namespace rdp.desktop
+
+/// How long programs have to save and leave, and how long the X server has.
+const PATIENCE_MS: u64 = 2000
+/// How long the kernel has to end what was killed. Some things it cannot end, and they are left alone.
+const MERCY_MS: u64 = 1000
+
+@derive(Eq, Show)
+enum Step {
+    /// Ask these to leave, then wait for news, but no longer than this.
+    Ask { pids: Vec<u32>, wait_ms: u64 }
+    Kill { pids: Vec<u32>, wait_ms: u64 }
+    Done
+}
+
+struct Farewell {
+    priv server: u32
+    priv asked: Vec<u32>
+    /// When it became the X server's turn.
+    priv last_act: Option<u64>
+}
+
+fn Farewell.new(server: u32) -> Farewell { Farewell { server, asked: [], last_act: .None } }
+
+/// What to do `now` milliseconds after the end began, while `children` are left. Programs whose parents
+/// leave join the children.
+fn Farewell.next(mut f: Farewell, children: [u32], now: u64) -> Step {
+    let programs = [pid for pid in children if pid != f.server]
+    if f.last_act is .None && !programs.is_empty() && now < PATIENCE_MS + MERCY_MS { return f.press(programs, now) }
+    if !children.to_vec().contains(f.server) { return .Done }
+    let since = f.last_act ?? now
+    f.last_act = .Some(since)
+    if now - since >= PATIENCE_MS + MERCY_MS { return .Done }
+    f.press([f.server], now - since)
+}
+
+priv fn Farewell.press(mut f: Farewell, pids: [u32], waited: u64) -> Step {
+    if waited >= PATIENCE_MS { return .Kill { pids: pids.to_vec(), wait_ms: PATIENCE_MS + MERCY_MS - waited } }
+    let fresh = [pid for pid in pids if !f.asked.contains(pid)]
+    for pid in fresh { f.asked.push(pid) }
+    .Ask { pids: fresh, wait_ms: PATIENCE_MS - waited }
+}

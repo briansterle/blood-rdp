@@ -82,7 +82,7 @@ static xcb_intern_atom_cookie_t intern(xcb_connection_t *x, const char *name) {
     return xcb_intern_atom(x, 0, (uint16_t)strlen(name), name);
 }
 
-rx_selection *rx_open(const uint8_t *name, size_t n, uint64_t text_limit, uint64_t picture_limit) {
+rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit) {
     char text[256];
     if (n >= sizeof text || text_limit == 0 || picture_limit == 0) return NULL;
     memcpy(text, name, n);
@@ -94,7 +94,9 @@ rx_selection *rx_open(const uint8_t *name, size_t n, uint64_t text_limit, uint64
     s->picture_limit = (size_t)picture_limit;
 
     int index = 0;
-    s->x = xcb_connect(n ? text : NULL, &index);
+    char kind[] = "MIT-MAGIC-COOKIE-1";
+    xcb_auth_info_t pass = {.namelen = sizeof kind - 1, .name = kind, .datalen = (int)cookies, .data = (char *)cookie};
+    s->x = xcb_connect_to_display_with_auth_info(n ? text : NULL, cookies ? &pass : NULL, &index);
     if (xcb_connection_has_error(s->x)) goto fail;
 
     xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(s->x));

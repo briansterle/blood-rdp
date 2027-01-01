@@ -78,6 +78,15 @@ test "a server can impose its desktop size" {
     assert client.desktop == desktop
 }
 
+test "a server that takes the client's desktop size does not take an absurd one" {
+    let absurd = options(Offer { nla: true })
+    absurd.data.width = 65535
+    absurd.data.height = 1
+    let (client, server, _, _) = connect(move absurd, ServerOptions {})?
+    assert server.desktop == Desktop { width: LARGEST_DESKTOP.width, height: 200 }
+    assert client.desktop == server.desktop
+}
+
 test "connecting takes five flights however many channels are requested" {
     let (_, _, _, flights) = connect(options(Offer { nla: true }), ServerOptions {})?
     assert flights == 5

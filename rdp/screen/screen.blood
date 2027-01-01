@@ -5,7 +5,7 @@ namespace rdp.screen
 priv struct Handle { priv raw: u64 }
 
 pub shareable extern service Sys {
-    priv fn open(name: [u8]) -> Option<Handle> = "rs_open"
+    priv fn open(name: [u8], cookie: [u8]) -> Option<Handle> = "rs_open"
     priv fn close(s: Handle) = "rs_close"
     priv fn fd(s: Handle) -> i32 = "rs_fd"
     priv fn width(s: Handle) -> u32 = "rs_width"
@@ -49,9 +49,10 @@ pub linear struct Screen {
     priv wheel: [i32; 2]
 }
 
-/// Opens the X11 display `name`, or `$DISPLAY` if it is empty.
-pub fn Screen.open(name: str) -> Screen needs { Sys } fails { Error } {
-    let .Some(handle) = Sys.open(std.bytes.of_str(name)) else { fail .Unavailable }
+/// Opens the X11 display `name`, or `$DISPLAY` if it is empty. An empty `cookie` stands for the one in the
+/// user's Xauthority file.
+pub fn Screen.open(name: str, cookie: [u8]) -> Screen needs { Sys } fails { Error } {
+    let .Some(handle) = Sys.open(std.bytes.of_str(name), cookie) else { fail .Unavailable }
     Screen { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], cursor: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0), keys: [], buttons: [], wheel: [0, 0] }
 }
 

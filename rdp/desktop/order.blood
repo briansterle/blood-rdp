@@ -1,0 +1,115 @@
+/// What is asked of a desktop, and how its parts find each other. Nothing here touches the machine.
+namespace rdp.desktop
+
+/// The first argument of the process that looks after a desktop. People do not type it.
+pub const KEEPER: str = "--keep-desktop"
+
+/// A desktop to start.
+@derive(Eq, Show)
+pub struct Order {
+    /// Given to the shell.
+    pub command: str
+    pub size: rdp.Desktop
+    /// The display to use, or empty for the first free one.
+    pub display: str
+}
+
+/// How to reach a display. An empty cookie leaves the login to the X library.
+@derive(Eq)
+pub struct Place { pub display: str, pub cookie: Vec<u8> }
+
+fn Order.to_args(o: Order) -> Vec<str> { [KEEPER.clone(), "${o.size.width}x${o.size.height}", o.display.clone(), o.command.clone()] }
+
+fn Order.from_args(args: [str]) -> Option<Order> {
+    if args.len() != 4 || args[0] != KEEPER { return .None }
+    let sides = args[1].split("x")
+    if sides.len() != 2 { return .None }
+    let width = std.num.parse_u32(sides[0]) ?? 0
+    let height = std.num.parse_u32(sides[1]) ?? 0
+    .Some(Order { size: rdp.possible_desktop(width, height), display: args[2].clone(), command: args[3].clone() })
+}
+
+/// The line that tells the server where its new desktop is.
+fn Place.to_line(p: Place) -> str { "${p.display} ${std.enc.hex_str(p.cookie)}\n" }
+
+fn Place.from_line(line: str) -> Option<Place> {
+    let parts = line.trim().split(" ")
+    if parts.len() != 2 || display_number(parts[0]) is .None { return .None }
+    let cookie: Option<Vec<u8>> = try std.enc.hex_decode_vec(parts[1])
+    .Some(Place { display: parts[0].clone(), cookie: cookie? })
+}
+
+/// The number in a name like `:7`.
+pub fn display_number(name: str) -> Option<u32> {
+    if !name.starts_with(":") { return .None }
+    let number: Option<u32> = try std.num.parse_u32(name[1..name.len()])
+    number
+}
+
+const COOKIE: str = "MIT-MAGIC-COOKIE-1"
+
+/// Any host, and with an empty number, any display.
+const FAMILY_WILD: u16 = 0xFFFF
+
+/// An Xauthority file with one cookie that fits every display.
+fn authority_file(cookie: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(FAMILY_WILD)
+    push_part(mut out, [])
+    push_part(mut out, [])
+    push_part(mut out, std.bytes.of_str(COOKIE))
+    push_part(mut out, cookie)
+    out
+}
+
+priv fn push_part(mut out: Vec<u8>, part: [u8]) {
+    out.push_u16_be(part.len().to_u16())
+    out.push_bytes(part)
+}
+
+/// Starts the X server, which prints its display number. It then closes the descriptor it used for that,
+/// and some program's connection would take the place of its stdout.
+const SERVER: str = "exec Xvfb -displayfd 3 \"$$@\" 3>&1 >/dev/null"
+
+/// The command line of the X server for a shell.
+fn server_args(display: str, authority: str) -> Vec<str> {
+    let largest = rdp.LARGEST_DESKTOP
+    let args = ["-c", SERVER.clone(), "Xvfb", "-screen", "0", "${largest.width}x${largest.height}x24", "-auth", authority.clone(), "-nolisten", "tcp", "-noreset", "-s", "0"]
+    if !display.is_empty() { args.push(display.clone()) }
+    args
+}
+
+/// Who may connect is nobody's business on the desktop.
+const PASSWORD: str = "BLOOD_RDP_PASSWORD"
+
+/// Variables that would lead programs to another desktop, or tell them what is not their business.
+const HIDDEN: Vec<str> = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_SESSION_TYPE", PASSWORD]
+
+/// The environment for everything that runs on the desktop.
+fn desktop_env(vars: [(str, str)], display: str, authority: str) -> Vec<str> {
+    let env = ["$name=$value" for (name, value) in vars if !HIDDEN.contains(name)]
+    env.push("DISPLAY=$display")
+    env.push("XAUTHORITY=$authority")
+    env.push("XDG_SESSION_TYPE=x11")
+    env
+}
+
+/// What an X server gives as the reason for its end.
+fn fatal_reason(text: str) -> str {
+    let lines = [line.replace("(EE)", "").trim() for line in text.lines()]
+    let said: Vec<str> = [line.clone() for line in lines if !line.is_empty()]
+    for i in 0..said.len() {
+        if said[i].starts_with("Fatal server error") && i + 1 < said.len() { return said[i + 1].clone() }
+    }
+    if said.len() > 0 { said[said.len() - 1].clone() } else { "nothing" }
+}
+
+/// The process ids in a list that Linux writes with spaces.
+fn parse_children(text: str) -> Vec<u32> {
+    let pids: Vec<u32> = []
+    for word in text.split(" ") {
+        let pid: Option<u32> = try std.num.parse_u32(word.trim())
+        if pid is .Some(one) { pids.push(one) }
+    }
+    pids
+}

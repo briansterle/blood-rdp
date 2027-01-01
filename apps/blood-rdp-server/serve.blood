@@ -38,11 +38,19 @@ priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection) 
     if selection.is_wanted() { peer.fetch_clipboard() }
 }
 
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(one), .None) | (.None, .Some(one)) => .Some(one),
+        (.None, .None) => .None,
+    }
+}
+
 /// Shows the real screen until the client leaves.
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
-/// as soon as the network can take it.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+/// as soon as the network can take it. A screen of our `own` takes the size the client asks for.
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -62,6 +70,8 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
     let waited_for_room = false
     let later: Vec<rdp.codec.Rect> = []
     let begun = std.time.Timer.start()
+    let sizes = rdp.desktop.Sizes.new()
+    let clock = std.time.Timer.start()
     while true {
         events.clear()
         peer.listen(mut events)?
@@ -79,6 +89,11 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
             }
         }
         if selection is .Some(sel) { exchange(mut peer, sel) }
+        if peer.take_wanted() is .Some(size) { sizes.want(size) }
+        // While the network is busy with the last size, a newer one would only add to that.
+        if own is .Some(place) && !peer.is_full() && sizes.take_due(clock.elapsed_ms()) is .Some(size) && size != screen.size() {
+            rdp.desktop.resize(place, size)?
+        }
         screen.play(events)
         let resized = false
         screen.changes(mut areas) catch {
@@ -118,7 +133,8 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
             let interest = std.sys.Interest.of(.Readable)
             std.sys.Poll.modify_fd(mut poller, peer.fd(), CLIENT, if waited_for_room { interest.with(.Writable) } else { interest }) catch { e => fail rdp.link.Error.Network(e) }
         }
-        let _ = std.sys.Poll.wait(mut poller, mut wakeups, match rest { .Some(ms) => .Some((ms + 1) * 1_000_000), .None => .None }) catch { e => fail rdp.link.Error.Network(e) }
+        let pause = if peer.is_full() { rest } else { sooner(rest, sizes.rest(clock.elapsed_ms())) }
+        let _ = std.sys.Poll.wait(mut poller, mut wakeups, match pause { .Some(ms) => .Some((ms + 1) * 1_000_000), .None => .None }) catch { e => fail rdp.link.Error.Network(e) }
     }
 }
 

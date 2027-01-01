@@ -1,8 +1,10 @@
-/// The graphics pipeline towards one client, from asking for it to showing frames.
+/// The dynamic channels towards one client: the graphics pipeline, from asking for it to showing
+/// frames, and the sizes the client asks for.
 namespace rdp.server
 
-/// The one dynamic channel and the one surface in use.
+/// The dynamic channels and the one surface in use.
 const GRAPHICS: u32 = 1
+const DISPLAY: u32 = 2
 const SURFACE: u16 = 1
 
 /// Most bytes a client may send as one message.
@@ -21,6 +23,12 @@ priv enum Stage {
 
 struct Pipeline {
     priv stage: Stage
+    /// Whether the client has dynamic channels, and whether it has said so.
+    priv dynamic: bool
+    priv greeted: bool
+    /// Whether the client may ask for another desktop, and the one it asked for last.
+    priv resizable: bool
+    priv wanted: Option<rdp.Desktop>
     priv from: rdp.Sender
     priv via: rdp.ChannelId
     priv size: rdp.Desktop
@@ -46,13 +54,17 @@ struct Pipeline {
     h264: bool
 }
 
-/// Asks for the pipeline if the client knows it.
-fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, mut tx: Vec<u8>) -> Pipeline {
+/// Asks for the pipeline if the client knows it, and offers other sizes if the desktop is `resizable`.
+fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, resizable: bool, mut tx: Vec<u8>) -> Pipeline {
     let via: Option<rdp.ChannelId> = .None
     for channel in session.channels { if channel.name == rdp.DYNAMIC_CHANNEL { via = .Some(channel.id) } }
     let known = client.early & rdp.SUPPORTS_GRAPHICS_PIPELINE != 0 && via is .Some(_)
     let p = Pipeline {
         stage: if known { .Asked } else { .Absent }
+        dynamic: via is .Some(_) && (known || resizable)
+        greeted: false
+        resizable
+        wanted: .None
         from: session.sender
         via: via ?? rdp.IO_CHANNEL
         size: session.desktop
@@ -72,7 +84,7 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, mut tx: Vec<u8>)
         pace: rdp.graphics.Pace.new(0)
         h264: false
     }
-    if known {
+    if p.dynamic {
         let hello: Vec<u8> = []
         rdp.push_dynamic_capabilities(mut hello)
         rdp.push_message(mut tx, p.from, p.via, hello)
@@ -85,22 +97,37 @@ fn Pipeline.is_ready(p: Pipeline) -> bool { p.stage == .Ready }
 /// Whether the client has yet to say if it wants the pipeline.
 fn Pipeline.is_undecided(p: Pipeline) -> bool { p.stage != .Ready && p.stage != .Absent }
 
-fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.stage != .Absent && channel == p.via }
+fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.dynamic && channel == p.via }
+
+/// The desktop the client asked for, if it did since the last call.
+fn Pipeline.take_wanted(mut p: Pipeline) -> Option<rdp.Desktop> { std.mem.take(mut p.wanted) }
 
 /// Takes what the client sent on the static channel. Returns whether the client starts afresh, with
 /// an empty surface.
 fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
     let .Some(message) = p.chunks.take(chunk)? else { return false }
     match rdp.DynamicReply.decode(message)? {
-        .Capabilities { .. } => if p.stage == .Asked {
-            let request: Vec<u8> = []
-            rdp.push_dynamic_open(mut request, GRAPHICS, rdp.graphics.CHANNEL)
-            rdp.push_message(mut tx, p.from, p.via, request)
-            p.stage = .Opening
-            p.asked = now
+        .Capabilities { .. } => if !p.greeted {
+            p.greeted = true
+            if p.stage == .Asked {
+                p.open(GRAPHICS, rdp.graphics.CHANNEL, mut tx)
+                p.stage = .Opening
+                p.asked = now
+            }
+            if p.resizable { p.open(DISPLAY, rdp.DISPLAY_CHANNEL, mut tx) }
         },
         .Opened { channel: GRAPHICS, status } => if p.stage == .Opening { p.stage = if status < 0 { .Absent } else { .Choosing } },
+        .Opened { channel: DISPLAY, status } => if p.resizable && status >= 0 {
+            let caps: Vec<u8> = []
+            rdp.DisplayCaps.offered().encode(mut caps)
+            rdp.push_dynamic(mut tx, p.from, p.via, DISPLAY, caps)
+        },
+        // A layout always fits into one part, and one that makes no sense is not worth the session.
+        .Data { channel: DISPLAY, data } => if p.resizable && (try rdp.decode_monitor_layout(data)) is .Ok(monitors) {
+            if rdp.desktop_around(monitors) is .Some(size) { p.wanted = .Some(size) }
+        },
         .Closed { channel: GRAPHICS } => p.stage = .Absent,
+        .First { channel: GRAPHICS } | .Data { channel: GRAPHICS } if p.stage == .Absent => {} // it was closed or never there
         .First { channel: GRAPHICS, total, data } => {
             if total > MAX_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
             p.parts.clear()
@@ -117,6 +144,12 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>
         _ => {} // a channel that was never asked for
     }
     false
+}
+
+priv fn Pipeline.open(p: Pipeline, channel: u32, name: str, mut tx: Vec<u8>) {
+    let request: Vec<u8> = []
+    rdp.push_dynamic_open(mut request, channel, name)
+    rdp.push_message(mut tx, p.from, p.via, request)
 }
 
 priv fn Pipeline.finish_parts(mut p: Pipeline, now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {

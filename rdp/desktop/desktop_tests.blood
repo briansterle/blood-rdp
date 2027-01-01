@@ -1,0 +1,95 @@
+namespace rdp.desktop
+
+const SIZE: rdp.Desktop = rdp.Desktop { width: 1000, height: 700 }
+
+test "an order survives the command line, whatever is in it" {
+    let order = Order { command: "openbox --startup 'xterm -e \"a b\"'", size: SIZE, display: "" }
+    assert Order.from_args(order.to_args()) == .Some(order)
+    assert Order.from_args([KEEPER.clone(), "1000x700", ":7"]) is .None
+    assert Order.from_args([KEEPER.clone(), "1000", ":7", "xterm"]) is .None
+    assert Order.from_args(["--start", "1000x700", ":7", "xterm"]) is .None
+    // The size is checked before, and here once more.
+    let .Some(absurd) = Order.from_args([KEEPER.clone(), "99999999999x0", ":7", "xterm"]) else { return assert false }
+    assert absurd.size == rdp.Desktop { width: 200, height: 200 }
+}
+
+test "the keeper's answer is read back, and nothing else is taken for it" {
+    let place = Place { display: ":12", cookie: [0, 255, 16] }
+    assert place.to_line() == ":12 00ff10\n"
+    assert Place.from_line(place.to_line()) == .Some(place)
+    for wrong in ["", "\n", ":12\n", ":x 00\n", "12 00\n", ":12 0\n", ":12 zz\n", "end\n"] { assert Place.from_line(wrong) is .None }
+}
+
+test "a display number is a colon and digits" {
+    assert display_number(":7") == .Some(7)
+    for wrong in ["", ":", "7", ":7.0", "host:7", ":-1"] { assert display_number(wrong) is .None }
+}
+
+test "the Xauthority file has one cookie for every display" {
+    assert authority_file([1, 2, 3]) == b"\xFF\xFF\x00\x00\x00\x00\x00\x12MIT-MAGIC-COOKIE-1\x00\x03\x01\x02\x03".to_vec()
+}
+
+test "the X server asks for a cookie, and nobody reaches it over the network" {
+    let args = server_args(":7", "/run/a b.xauth")
+    assert args.contains("/run/a b.xauth") && args.contains("-auth") && args.contains("-nolisten") && args.contains(":7")
+    assert args.contains("7680x4320x24")
+    assert server_args("", "/x").len() == args.len() - 1
+}
+
+test "programs find the new desktop, and learn neither the password nor of another desktop" {
+    let vars = [("HOME", "/home/a"), ("DISPLAY", ":0"), ("XAUTHORITY", "/old"), ("WAYLAND_DISPLAY", "wayland-0"), ("XDG_SESSION_TYPE", "tty"), ("BLOOD_RDP_PASSWORD", "secret")]
+    assert desktop_env(vars, ":7", "/new") == ["HOME=/home/a", "DISPLAY=:7", "XAUTHORITY=/new", "XDG_SESSION_TYPE=x11"]
+}
+
+test "the X server's reason is found among its other words" {
+    let text = "(EE) \nFatal server error:\n(EE) Server is already active for display 7\n\tIf this server is no longer running, remove /tmp/.X7-lock\n"
+    assert fatal_reason(text) == "Server is already active for display 7"
+    assert fatal_reason("sh: line 1: exec: Xvfb: not found\n") == "sh: line 1: exec: Xvfb: not found"
+    assert fatal_reason("") == "nothing"
+    assert fatal_reason("Fatal server error:\n") == "Fatal server error:"
+}
+
+test "the list of children may be empty or odd" {
+    assert parse_children("12 345 \n") == [12, 345]
+    assert parse_children("") == []
+    assert parse_children("12 x -1 99999999999 7") == [12, 7]
+}
+
+test "programs are asked once to leave, and the X server after them" {
+    let farewell = Farewell.new(10)
+    assert farewell.next([10, 11, 12], 0) == .Ask { pids: [11, 12], wait_ms: 2000 }
+    // 12 left, and its child 13 was adopted.
+    assert farewell.next([10, 11, 13], 300) == .Ask { pids: [13], wait_ms: 1700 }
+    assert farewell.next([10], 500) == .Ask { pids: [10], wait_ms: 2000 }
+    assert farewell.next([10], 600) == .Ask { pids: [], wait_ms: 1900 }
+    assert farewell.next([], 700) == .Done
+}
+
+test "what does not leave is killed, and what cannot be killed is left alone" {
+    let farewell = Farewell.new(10)
+    assert farewell.next([10, 11], 0) == .Ask { pids: [11], wait_ms: 2000 }
+    assert farewell.next([10, 11], 2000) == .Kill { pids: [11], wait_ms: 1000 }
+    assert farewell.next([10, 11], 3000) == .Ask { pids: [10], wait_ms: 2000 }
+    assert farewell.next([10, 11], 5000) == .Kill { pids: [10], wait_ms: 1000 }
+    assert farewell.next([10, 11], 6000) == .Done
+    let late = Farewell.new(10)
+    assert late.next([11], 9000) == .Done
+}
+
+test "the first size comes at once, and of those that follow only the newest" {
+    let sizes = Sizes.new()
+    assert sizes.rest(1000) is .None && sizes.take_due(1000) is .None
+    sizes.want(SIZE)
+    assert sizes.rest(1000) == .Some(0)
+    assert sizes.take_due(1000) == .Some(SIZE)
+    assert sizes.take_due(1000) is .None
+
+    let last = rdp.Desktop { width: 1200, height: 800 }
+    sizes.want(rdp.Desktop { width: 1100, height: 750 })
+    assert sizes.take_due(1050) is .None
+    assert sizes.rest(1050) == .Some(150)
+    sizes.want(last)
+    assert sizes.take_due(1199) is .None
+    assert sizes.take_due(1200) == .Some(last)
+    assert sizes.rest(1200) is .None
+}

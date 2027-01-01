@@ -1,0 +1,92 @@
+/// The desktop that all clients share, started for the first of them.
+namespace rdp.desktop
+
+/// How long the keeper has to say where the desktop is, and how long to end one. Both are more than it
+/// takes, as it has limits of its own.
+const ANSWER_MS: u64 = 15_000
+const END_MS: u64 = 8_000
+
+priv struct Running { priv keeper: std.sys.IoChild, priv place: Place }
+
+/// Where the desktop comes from, for all tasks. It has to be closed, as a `Shared` has to, but tasks could not
+/// borrow it if it were called linear.
+pub struct Host {
+    priv command: str
+    priv display: str
+    /// The environment of the keeper. It is taken at the start, as tasks may not look at it.
+    priv env: Vec<str>
+    priv running: Shared<Mutex<Option<Running>>>
+}
+
+/// For a desktop that runs `command`, on the `display` with this name or on any if that is empty.
+pub fn Host.new(command: str, display: str) -> Host needs { std.sys.Env } {
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != PASSWORD]
+    Host { command: command.clone(), display: display.clone(), env, running: Shared.new_mutex(Option<Running>.None) }
+}
+
+/// Ends the desktop, if there is one.
+pub fn Host.close(move h: Host) needs { std.sys.Process } {
+    let Host { running, .. } = move h
+    running.release_mutex_with { move slot => if move slot is .Some(one) { one.stop() } }
+}
+
+/// The desktop, in this size: the one that runs, or a new one.
+pub fn Host.enter(h: Host, size: rdp.Desktop) -> Place needs { Sys, std.sys.Process } fails { Failed } {
+    h.running.with_mutex { mut slot =>
+        if std.mem.take(mut slot) is .Some(one) {
+            if one.is_alive() {
+                let place = put(mut slot, move one)
+                resize(place, size)?
+                return place
+            }
+            one.stop() // first, as the next one may want the same display
+        }
+        put(mut slot, start(Order { command: h.command.clone(), size, display: h.display.clone() }, h.env)?)
+    }
+}
+
+priv fn put(mut slot: Option<Running>, move one: Running) -> Place needs { std.sys.Process } {
+    let place = one.place.clone()
+    if std.mem.replace(mut slot, .Some(one)) is .Some(stale) { stale.stop() }
+    place
+}
+
+/// Starts the keeper, which is this program once more, and waits until the desktop is there.
+priv fn start(order: Order, env: Vec<str>) -> Running needs { std.sys.Process } fails { Failed } {
+    // Not the path of the program, where there may be a newer version by now.
+    let command = std.sys.command("/proc/self/exe")
+    command.args = order.to_args()
+    command.env = .Some(env.clone())
+    let options = background(.Capture, .Inherit)
+    options.stdin = .Pipe
+    let keeper = std.sys.spawn_io(command, options) catch { e => fail Failed { reason: "cannot start the desktop: ${e.kind}" } }
+    let said = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(said.view_of(), '\n') is .None {
+        if (keeper.read_stdout_within(mut said, ANSWER_MS * NS_PER_MS) ?? 0) == 0 { break }
+    }
+    match Place.from_line(std.text.from_utf8_lossy(said.view_of())) {
+        .Some(place) => Running { keeper, place },
+        .None => {
+            stop(move keeper)
+            fail Failed { reason: "there is no desktop" }
+        }
+    }
+}
+
+/// Whether the desktop has neither ended nor begun to. The keeper says nothing before that.
+priv fn Running.is_alive(mut r: Running) -> bool {
+    let word = std.bytes.Bytes.new()
+    (try r.keeper.read_stdout_within(mut word, 0)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+}
+
+priv fn Running.stop(move r: Running) needs { std.sys.Process } {
+    let Running { keeper, .. } = move r
+    stop(move keeper)
+}
+
+/// Breaks the lifeline and waits until the keeper has cleaned up.
+priv fn stop(move keeper: std.sys.IoChild) needs { std.sys.Process } {
+    keeper.close_stdin()
+    let _ = keeper.wait_within(END_MS * NS_PER_MS) ?? .None
+    keeper.abort()
+}

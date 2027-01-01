@@ -106,7 +106,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     }
     link.stop_waiting()?
     let (width, height) = (session.desktop.width.to_u64(), session.desktop.height.to_u64())
-    let pipeline = Pipeline.start(session, client, mut link.tx)
+    let pipeline = Pipeline.start(session, client, options.resizable, mut link.tx)
     let sound_channel: Option<rdp.ChannelId> = .None
     for channel in session.channels {
         if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
@@ -289,6 +289,9 @@ priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64)
 /// Notes that `area` of the desktop may have changed. Not while `is_drawing`: the picture being sent
 /// does not show the change, so the mark would be lost.
 pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
+
+/// The desktop the client asks for, if it did since the last call.
+pub fn Peer.take_wanted(mut p: Peer) -> Option<rdp.Desktop> { p.pipeline.take_wanted() }
 
 /// Moves the session to a new desktop size, via Reset in the graphics pipeline or
 /// deactivation-reactivation for clients without it.

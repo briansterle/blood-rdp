@@ -1,0 +1,114 @@
+namespace rdp.server
+
+const VIA: rdp.ChannelId = rdp.ChannelId { raw: 1004 }
+
+/// A pipeline towards a client whose dynamic channels are on `VIA`.
+priv fn towards(graphics: bool, resizable: bool, mut tx: Vec<u8>) -> Pipeline {
+    let sender = rdp.Sender { side: .Server, user: rdp.UserId(1007) }
+    let session = rdp.Session { sender, channels: [rdp.Channel { name: rdp.DYNAMIC_CHANNEL, id: VIA }], peer: rdp.Capabilities { width: 800, height: 600 }, desktop: rdp.Desktop { width: 800, height: 600 } }
+    let client = rdp.ClientData { width: 800, height: 600, name: "test", early: if graphics { rdp.SUPPORTS_GRAPHICS_PIPELINE } else { 0 } }
+    Pipeline.start(session, client, resizable, mut tx)
+}
+
+/// Gives the pipeline a whole message on `VIA`, and returns whether it took it.
+priv fn say(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) -> bool {
+    let chunk: Vec<u8> = []
+    chunk.push_u32_le(message.len().to_u32())
+    chunk.push_u32_le(3) // the first part and the last
+    chunk.push_bytes(message)
+    (try p.receive(chunk, 0, .None, mut tx)) is .Ok(_)
+}
+
+/// A dynamic message with data for the channel of the sizes.
+priv fn layout(monitors: [rdp.MonitorLayout]) -> Vec<u8> {
+    let message: Vec<u8> = [0x30, 2]
+    rdp.encode_monitor_layout(monitors, mut message)
+    message
+}
+
+/// How often `tx` asks for a channel with this name.
+priv fn offers(tx: [u8], name: str) -> u64 {
+    std.text.from_utf8_lossy(tx).split(name).len() - 1
+}
+
+const VERSION: [u8; 4] = [0x50, 0, 1, 0]
+const TAKEN: [u8; 6] = [0x10, 2, 0, 0, 0, 0]
+
+test "a client without the graphics pipeline can still ask for another desktop" {
+    let tx: Vec<u8> = []
+    let p = towards(false, true, mut tx)
+    assert p.carries(VIA) && !p.is_undecided()
+    assert say(mut p, VERSION, mut tx)
+    assert offers(tx, rdp.DISPLAY_CHANNEL) == 1 && offers(tx, rdp.graphics.CHANNEL) == 0
+    tx.clear()
+    assert say(mut p, TAKEN, mut tx)
+    assert tx.len() > 0 // what it may ask for
+    assert p.take_wanted() is .None
+
+    let small = rdp.MonitorLayout.primary(rdp.Desktop { width: 1000, height: 700 }, 100)
+    assert say(mut p, layout([small]), mut tx)
+    assert say(mut p, layout([rdp.MonitorLayout { width: 1200, ..small }]), mut tx)
+    assert p.take_wanted() == .Some(rdp.Desktop { width: 1200, height: 700 }) // the newest counts
+    assert p.take_wanted() is .None
+}
+
+test "both channels are offered once, however often the client says hello" {
+    let tx: Vec<u8> = []
+    let p = towards(true, true, mut tx)
+    for _ in 0..3 { assert say(mut p, VERSION, mut tx) }
+    assert offers(tx, rdp.DISPLAY_CHANNEL) == 1 && offers(tx, rdp.graphics.CHANNEL) == 1
+}
+
+test "the size of somebody's monitor is not offered, and not taken either" {
+    let tx: Vec<u8> = []
+    let p = towards(true, false, mut tx)
+    assert say(mut p, VERSION, mut tx)
+    assert offers(tx, rdp.DISPLAY_CHANNEL) == 0
+    tx.clear()
+    assert say(mut p, TAKEN, mut tx)
+    assert say(mut p, layout([rdp.MonitorLayout.primary(rdp.Desktop { width: 1000, height: 700 }, 100)]), mut tx)
+    assert tx.len() == 0 && p.take_wanted() is .None
+    assert !towards(false, false, mut tx).carries(VIA)
+}
+
+test "layouts that make no sense are passed over, and the session goes on" {
+    let tx: Vec<u8> = []
+    let p = towards(true, true, mut tx)
+    assert say(mut p, VERSION, mut tx)
+    assert say(mut p, TAKEN, mut tx)
+    let good = rdp.MonitorLayout.primary(rdp.Desktop { width: 1000, height: 700 }, 100)
+    let bad = [
+        rdp.MonitorLayout { width: 0, ..good },
+        rdp.MonitorLayout { width: 1001, ..good },
+        rdp.MonitorLayout { height: std.u32.MAX, ..good },
+        rdp.MonitorLayout { orientation: 1, ..good },
+    ]
+    for one in bad { assert say(mut p, layout([one]), mut tx) }
+    assert say(mut p, layout([]), mut tx)
+    assert say(mut p, [0x30, 2, 1, 2, 3], mut tx)
+    assert p.take_wanted() is .None
+    assert say(mut p, layout([good]), mut tx)
+    assert p.take_wanted() is .Some(_)
+}
+
+test "graphics reports of a client without the pipeline are passed over" {
+    let tx: Vec<u8> = []
+    let p = towards(false, true, mut tx)
+    let hello: Vec<u8> = [0x30, 1]
+    rdp.graphics.Report.Versions(rdp.graphics.offered_versions(true)).encode(mut hello)
+    assert say(mut p, VERSION, mut tx)
+    assert say(mut p, hello, mut tx)
+    assert !p.is_ready()
+}
+
+test "no dynamic message traps" (seed: u64, mut tape: std.Tape) {
+    let tx: Vec<u8> = []
+    let p = towards(tape.pick(2) == 0, true, mut tx)
+    for _ in 0..8 {
+        let message: Vec<u8> = [[0x50u8, 0x10, 0x20, 0x24, 0x30, 0x40][tape.pick(6)], tape.pick(4).to_u8()]
+        for _ in 0..tape.pick(80) { message.push(if tape.pick(2) == 0 { 0 } else { tape.pick(256).to_u8() }) }
+        let _ = say(mut p, message, mut tx)
+        let size = p.take_wanted() ?? rdp.LARGEST_DESKTOP
+        assert size.width <= rdp.LARGEST_DESKTOP.width && size.height <= rdp.LARGEST_DESKTOP.height
+    }
+}

@@ -57,12 +57,18 @@ which has to be in the same folder or in PATH, for each one you open.
 Server
 ------
 
-    BLOOD_RDP_PASSWORD=... blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N]
+    BLOOD_RDP_PASSWORD=... blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N] [--start COMMAND]
 
 Shares an X11 display with up to 32 clients at a time. They all see and control
 the same screen. Only NAME may connect. Without -u there is no login, and anyone
 who can reach the port sees the screen and can use it. The server listens on
 127.0.0.1 unless --bind says otherwise.
+
+With --start the server shares a desktop of its own instead, which runs COMMAND,
+such as startxfce4 or openbox-session. It needs Xvfb, which is in the package
+xorg-x11-server-Xvfb on Fedora. The desktop starts at the first login, and its
+size follows the window of the client that last asked for one. It stays when the
+clients leave, and ends with COMMAND or with the server.
 
 Its certificate and key are made on the first start and kept in
 ~/.config/blood-rdp/server.pem. Remove the file to get new ones.
@@ -71,9 +77,10 @@ Its certificate and key are made on the first start and kept in
 Limits
 ------
 
-The server needs X11 and resizes the session when the screen changes size. The
-clipboard carries plain text up to 1 MiB and pictures, but no files. The client
-fetches a picture when you leave its window, as only then you can paste it. It hears
+The server needs X11 and resizes the session when the screen changes size. It
+never changes the size of a screen that it did not start itself. The clipboard
+carries plain text up to 1 MiB and pictures, but no files. The client fetches a
+picture when you leave its window, as only then you can paste it. It hears
 what the server's default output plays, if PulseAudio or PipeWire runs there.
 The client shares folders, but blood-rdp-server does not show the folders of its
 clients. Shared folders have been tried with xrdp, not yet with Windows. There is
