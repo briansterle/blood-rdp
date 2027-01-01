@@ -93,11 +93,11 @@ static void read_pointer(cast *c, struct spa_buffer *b) {
 }
 
 static int has_picture(const cast *c, const struct spa_buffer *b) {
-    if (b->n_datas < 1) return 0;
+    if (c->width == 0 || c->height == 0 || b->n_datas < 1) return 0;
     const struct spa_data *d = &b->datas[0];
     const struct spa_meta_header *head = spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *head);
     if (head && head->flags & SPA_META_HEADER_FLAG_CORRUPTED) return 0;
-    if (!d->data || d->chunk->size == 0 || d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) return 0;
+    if (!d->data || !d->chunk || d->chunk->size == 0 || d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) return 0;
     if (d->chunk->stride < (int32_t)(c->width * 4)) return 0;
     return (uint64_t)d->chunk->offset + (uint64_t)d->chunk->stride * (c->height - 1) + c->width * 4 <= d->maxsize;
 }
@@ -153,7 +153,7 @@ static void on_process(void *user) {
     struct pw_buffer *b;
     while ((b = pw_stream_dequeue_buffer(c->stream))) {
         read_pointer(c, b->buffer);
-        if (c->width == 0 || !has_picture(c, b->buffer)) {
+        if (c->width == 0 || c->height == 0 || !has_picture(c, b->buffer)) {
             pw_stream_queue_buffer(c->stream, b);
             continue;
         }
@@ -187,8 +187,12 @@ static void on_param(void *user, uint32_t id, const struct spa_pod *param) {
     cast *c = user;
     struct spa_video_info_raw info = {0};
     if (id != SPA_PARAM_Format || !param || spa_format_video_raw_parse(param, &info) < 0) return;
-    if (info.size.width > 0xFFFF || info.size.height > 0xFFFF) return;
+    if (info.size.width == 0 || info.size.height == 0 || info.size.width > 16384 || info.size.height > 16384) return;
     if (c->width != info.size.width || c->height != info.size.height) {
+        if (c->newest) {
+            pw_stream_queue_buffer(c->stream, c->newest);
+            c->newest = NULL;
+        }
         c->is_resized = c->width != 0;
         c->width = info.size.width;
         c->height = info.size.height;
@@ -321,7 +325,7 @@ static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint3
 
 /* Copies rectangles of the newest picture to the same places in `pixels`. */
 void rc_grab(cast *c, const uint32_t *rects, size_t n, uint32_t *pixels, size_t room) {
-    if (!c->newest || room < (size_t)c->width * c->height) return;
+    if (!c->newest || !has_picture(c, c->newest->buffer) || room < (size_t)c->width * c->height) return;
     for (size_t i = 0; i + 4 <= n; i += 4) {
         uint32_t x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
         if (x > c->width || w > c->width - x || y > c->height || h > c->height - y) continue;
