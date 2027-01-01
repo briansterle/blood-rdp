@@ -1,0 +1,283 @@
+/// The clipboard static virtual channel (`cliprdr`, [MS-RDPECLIP]).
+///
+/// Both sides run the same state machine over whole channel messages. It carries only plain text
+/// as CF_UNICODETEXT, with CRLF on the wire and LF locally, and fetches what the peer announces
+/// right away so that a paste never has to wait on the network.
+namespace rdp
+
+/// Static virtual channel name requested during MCS connect.
+pub const CLIPBOARD_CHANNEL: str = "cliprdr"
+
+/// Largest local text accepted, in UTF-8 bytes.
+pub const MAX_CLIPBOARD_TEXT: u64 = 1024 * 1024
+
+/// Largest CF_UNICODETEXT payload on the wire: 1 MiB of LF expanded to UTF-16LE CRLF, plus NUL.
+pub const MAX_CLIPBOARD_WIRE: u64 = 4 * MAX_CLIPBOARD_TEXT + 2
+
+/// Largest `cliprdr` message (8-byte header plus body) a `Joiner` should accept.
+pub const MAX_CLIPBOARD_MESSAGE: u64 = MAX_CLIPBOARD_WIRE + 8
+
+const CB_MONITOR_READY: u16 = 0x0001
+const CB_FORMAT_LIST: u16 = 0x0002
+const CB_FORMAT_LIST_RESPONSE: u16 = 0x0003
+const CB_FORMAT_DATA_REQUEST: u16 = 0x0004
+const CB_FORMAT_DATA_RESPONSE: u16 = 0x0005
+const CB_CLIP_CAPS: u16 = 0x0007
+
+const CB_RESPONSE_OK: u16 = 0x0001
+const CB_RESPONSE_FAIL: u16 = 0x0002
+
+const CB_CAPSTYPE_GENERAL: u16 = 0x0001
+const CB_CAPSTYPE_GENERAL_LEN: u16 = 12
+const CB_CAPS_VERSION_2: u32 = 2
+const CB_USE_LONG_FORMAT_NAMES: u32 = 0x0000_0002
+
+const CF_UNICODETEXT: u32 = 13
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardRole { Client, Server }
+
+/// State machine for one side of the `cliprdr` channel.
+pub struct Clipboard {
+    priv role: ClipboardRole
+    priv ready: bool
+    /// True only once the peer has advertised CB_USE_LONG_FORMAT_NAMES.
+    priv long_names: bool
+    priv has_local: bool
+    priv local: str
+    /// Whether we sent a format data request and are still waiting for its response.
+    priv requesting: bool
+    /// Local text was set before the channel finished starting.
+    priv announce_pending: bool
+    /// Last text received from the peer, kept so its local echo is not sent back.
+    priv last_remote: Option<str>
+}
+
+pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
+    Clipboard {
+        role
+        ready: false
+        long_names: false
+        has_local: false
+        local: ""
+        requesting: false
+        announce_pending: false
+        last_remote: .None
+    }
+}
+
+/// Begins the clipboard handshake. Call once the session is active.
+pub fn Clipboard.start(c: Clipboard, mut out: Vec<Vec<u8>>) {
+    if c.role == .Server {
+        out.push(encode_caps())
+        out.push(encode_header(CB_MONITOR_READY, 0, []))
+    }
+}
+
+/// Records new local text and announces CF_UNICODETEXT to the peer when ready.
+/// Text over `MAX_CLIPBOARD_TEXT` or echoing the last text from the peer is ignored.
+pub fn Clipboard.set_local(mut c: Clipboard, text: str, mut out: Vec<Vec<u8>>) {
+    if text.len() > MAX_CLIPBOARD_TEXT { return }
+    if c.last_remote == .Some(text.clone()) || (c.has_local && c.local == text) { return }
+    c.last_remote = .None
+    c.has_local = true
+    c.local = text.clone()
+    if c.ready {
+        out.push(encode_format_list(c.long_names, true))
+        c.announce_pending = false
+    } else {
+        c.announce_pending = true
+    }
+}
+
+/// Handles one whole `cliprdr` message and appends any replies to `out`.
+/// Returns new text from the peer, already converted to LF, when a fetch completes.
+pub fn Clipboard.receive(mut c: Clipboard, message: [u8], mut out: Vec<Vec<u8>>) -> Option<str> fails { Error } {
+    let r = Reader.new(message)
+    let msg_type = r.u16_le()?
+    let msg_flags = r.u16_le()?
+    let data_len = r.u32_le()?.to_u64()
+    if data_len > r.remaining() { fail Error.Malformed { part: .Channel } }
+    // Slice to data_len: xrdp appends 4 trailing zero bytes to caps and monitor ready.
+    let body = r.take(data_len)?
+
+    match msg_type {
+        CB_CLIP_CAPS => {
+            c.long_names = read_long_names(body)?
+            if c.role == .Server && !c.ready {
+                c.ready = true
+                c.flush_pending(mut out)
+            }
+        }
+        CB_MONITOR_READY => {
+            if c.role == .Client {
+                c.ready = true
+                out.push(encode_caps())
+                c.flush_pending(mut out)
+            }
+        }
+        CB_FORMAT_LIST => {
+            if c.role == .Server && !c.ready { c.ready = true }
+            let has_text = has_unicode_text(body, c.long_names)?
+            out.push(encode_header(CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, []))
+            if has_text {
+                let req: Vec<u8> = []
+                req.push_u32_le(CF_UNICODETEXT)
+                out.push(encode_header(CB_FORMAT_DATA_REQUEST, 0, req))
+                c.requesting = true
+            } else {
+                c.requesting = false
+            }
+        }
+        CB_FORMAT_DATA_REQUEST => {
+            let req = Reader.new(body)
+            let format = req.u32_le()?
+            if format == CF_UNICODETEXT && c.has_local {
+                let encoded = encode_text(c.local)
+                if encoded.len() <= MAX_CLIPBOARD_WIRE {
+                    out.push(encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, encoded))
+                    return .None
+                }
+            }
+            out.push(encode_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, []))
+        }
+        CB_FORMAT_DATA_RESPONSE => {
+            if !c.requesting { return .None }
+            c.requesting = false
+            if msg_flags & CB_RESPONSE_OK == 0 { return .None }
+            if body.len() > MAX_CLIPBOARD_WIRE { return .None }
+            let text = decode_text(body)
+            if text.len() > MAX_CLIPBOARD_TEXT { return .None }
+            c.last_remote = .Some(text.clone())
+            c.has_local = true
+            c.local = text.clone()
+            return .Some(text)
+        }
+        // Format list acks, temp dir, lock/unlock and file contents need no action here.
+        _ => {}
+    }
+    .None
+}
+
+priv fn Clipboard.flush_pending(mut c: Clipboard, mut out: Vec<Vec<u8>>) {
+    if c.announce_pending && c.has_local {
+        c.announce_pending = false
+        out.push(encode_format_list(c.long_names, true))
+    }
+}
+
+priv fn encode_header(msg_type: u16, msg_flags: u16, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + body.len())
+    out.push_u16_le(msg_type)
+    out.push_u16_le(msg_flags)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn encode_caps() -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(1) // cCapabilitiesSets
+    body.push_u16_le(0) // pad1
+    body.push_u16_le(CB_CAPSTYPE_GENERAL)
+    body.push_u16_le(CB_CAPSTYPE_GENERAL_LEN)
+    body.push_u32_le(CB_CAPS_VERSION_2)
+    body.push_u32_le(CB_USE_LONG_FORMAT_NAMES)
+    encode_header(CB_CLIP_CAPS, 0, body)
+}
+
+priv fn encode_format_list(long_names: bool, has_text: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if has_text {
+        body.push_u32_le(CF_UNICODETEXT)
+        if long_names {
+            body.push_u16_le(0)
+        } else {
+            body.resize_u8(body.len() + 32, 0)
+        }
+    }
+    encode_header(CB_FORMAT_LIST, 0, body)
+}
+
+priv fn read_long_names(body: [u8]) -> bool fails { Error } {
+    let r = Reader.new(body)
+    let count = r.u16_le()?.to_u64()
+    r.skip(2)? // pad1
+    let long_names = false
+    for _ in 0..count {
+        let kind = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        if len < 4 { fail Error.Malformed { part: .Channel } }
+        let set_body = r.take(len - 4)?
+        if kind == CB_CAPSTYPE_GENERAL && set_body.len() >= 8 {
+            let sr = Reader.new(set_body)
+            sr.skip(4)? // version
+            long_names = sr.u32_le()? & CB_USE_LONG_FORMAT_NAMES != 0
+        }
+    }
+    long_names
+}
+
+priv fn has_unicode_text(body: [u8], long_names: bool) -> bool fails { Error } {
+    let r = Reader.new(body)
+    if !long_names {
+        while r.remaining() >= 36 {
+            let id = r.u32_le()?
+            r.skip(32)?
+            if id == CF_UNICODETEXT { return true }
+        }
+        return false
+    }
+    // Some clients leave trailing padding shorter than one entry.
+    while r.remaining() >= 6 {
+        let id = r.u32_le()?
+        let terminated = false
+        while r.remaining() >= 2 {
+            if r.u16_le()? == 0 {
+                terminated = true
+                break
+            }
+        }
+        if !terminated { fail Error.Malformed { part: .Channel } }
+        if id == CF_UNICODETEXT { return true }
+    }
+    false
+}
+
+/// Encodes local text as NUL-terminated UTF-16LE with CRLF line endings.
+priv fn encode_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() * 2 + 2)
+    let prev_cr = false
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar == 10 && !prev_cr { out.push_u16_le(13) }
+        prev_cr = scalar == 13
+        if scalar < 0x10000 {
+            out.push_u16_le(scalar.to_u16())
+        } else {
+            let rest = scalar - 0x10000
+            out.push_u16_le((0xD800 + (rest >> 10)).to_u16())
+            out.push_u16_le((0xDC00 + (rest & 0x3FF)).to_u16())
+        }
+    }
+    out.push_u16_le(0)
+    out
+}
+
+/// Decodes NUL-terminated UTF-16LE text and turns CRLF into LF.
+priv fn decode_text(bytes: [u8]) -> str {
+    let raw = utf16_to_str(bytes)
+    let src = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == 13 && i + 1 < src.len() && src[i + 1] == 10 {
+            out.push_byte(10)
+            i += 2
+        } else {
+            out.push_byte(src[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

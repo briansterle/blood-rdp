@@ -1,0 +1,141 @@
+namespace rdp
+
+/// Delivers queued messages from one side to the other until both are quiet.
+/// Returns the last text received by client and server.
+priv fn exchange(mut client: Clipboard, mut server: Clipboard, mut to_server: Vec<Vec<u8>>, mut to_client: Vec<Vec<u8>>) -> (Option<str>, Option<str>) fails { Error } {
+    let client_got: Option<str> = .None
+    let server_got: Option<str> = .None
+    let steps: u64 = 0
+    while to_server.len() > 0 || to_client.len() > 0 {
+        steps += 1
+        assert steps < 32 // a bounce would loop forever
+        if to_client.len() > 0 {
+            let batch = std.mem.take(mut to_client)
+            for msg in batch {
+                if client.receive(msg, mut to_server)? is .Some(text) { client_got = .Some(text) }
+            }
+        }
+        if to_server.len() > 0 {
+            let batch = std.mem.take(mut to_server)
+            for msg in batch {
+                if server.receive(msg, mut to_client)? is .Some(text) { server_got = .Some(text) }
+            }
+        }
+    }
+    (client_got, server_got)
+}
+
+test "client and server exchange text both ways with long format names" {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
+
+    client.set_local("hello\nfrom client\r\nend", mut to_server)
+    let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert server_got == .Some("hello\nfrom client\nend")
+    // Echoing what arrived must not send anything back.
+    client.set_local("hello\nfrom client\r\nend", mut to_server)
+    server.set_local("hello\nfrom client\nend", mut to_client)
+    assert to_server.len() == 0
+    assert to_client.len() == 0
+
+    server.set_local("back from server\nline 2", mut to_client)
+    let (client_got, _) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert client_got == .Some("back from server\nline 2")
+    client.set_local("back from server\nline 2", mut to_server)
+    assert to_server.len() == 0
+}
+
+test "emoji and empty text survive the clipboard wire" {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
+
+    client.set_local("drop \u{1FA78} and grin \u{1F600}", mut to_server)
+    let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert server_got == .Some("drop \u{1FA78} and grin \u{1F600}")
+
+    server.set_local("", mut to_client)
+    let (client_got, _) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert client_got == .Some("")
+}
+
+test "text set before the handshake is announced once ready" {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    client.set_local("early text", mut to_server)
+    assert to_server.len() == 0
+    server.start(mut to_client)
+    let (_, server_got) = exchange(mut client, mut server, mut to_server, mut to_client)?
+    assert server_got == .Some("early text")
+}
+
+test "short format names work when a peer omits long name support" {
+    let client = Clipboard.new(.Client)
+    let to_server: Vec<Vec<u8>> = []
+    // Monitor ready without prior caps: peer does not support long format names.
+    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
+    assert to_server.len() == 1 // client caps
+    to_server.clear()
+
+    // Short format list announcing CF_UNICODETEXT (13) in a 36-byte entry.
+    let list: Vec<u8> = [2, 0, 0, 0, 36, 0, 0, 0, 13, 0, 0, 0]
+    list.resize_u8(list.len() + 32, 0)
+    assert client.receive(list, mut to_server)? == .None
+    assert to_server.len() == 2 // format list response + format data request
+    assert to_server[0][0] == 3
+    assert to_server[1][0] == 4
+
+    // Sending local text must use a 36-byte short format entry.
+    to_server.clear()
+    client.set_local("hi", mut to_server)
+    assert to_server.len() == 1
+    assert to_server[0].len() == 8 + 36
+}
+
+test "xrdp trailing zero padding on caps and monitor ready is accepted" {
+    let client = Clipboard.new(.Client)
+    let to_server: Vec<Vec<u8>> = []
+    // CB_CLIP_CAPS with dataLen=16 followed by 4 extra zero bytes, as xrdp sends.
+    let caps = b"\x07\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01\x00\x0c\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
+    let ready = b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert client.receive(caps, mut to_server)? == .None
+    assert client.receive(ready, mut to_server)? == .None
+    assert to_server.len() == 1
+    // Long format names must be active: 6-byte entry.
+    to_server.clear()
+    client.set_local("ok", mut to_server)
+    assert to_server[0].len() == 8 + 6
+}
+
+test "oversized local text is ignored" {
+    let client = Clipboard.new(.Client)
+    let server = Clipboard.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let _ = exchange(mut client, mut server, mut to_server, mut to_client)?
+    let big: Vec<u8> = Vec.filled(MAX_CLIPBOARD_TEXT + 1, 65)
+    client.set_local(std.text.from_utf8_lossy(big), mut to_server)
+    assert to_server.len() == 0
+}
+
+test "no clipboard decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let msg: Vec<u8> = []
+    for i in 0..tape.pick(300) {
+        msg.push(if i < 20 && tape.pick(3) > 0 { tape.pick(12).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    for role in [ClipboardRole.Client, .Server] {
+        let c = Clipboard.new(role)
+        let out: Vec<Vec<u8>> = []
+        let _ = try c.receive(msg, mut out)
+    }
+}

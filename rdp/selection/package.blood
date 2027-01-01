@@ -1,0 +1,22 @@
+/// `rdp.selection`: watches and owns the X11 CLIPBOARD selection over its own XCB connection.
+///
+/// `selection_shim.c` and XCB run as trusted native code.
+Package {
+    name: "rdp.selection"
+    caps: [.Env]
+    deps: [
+        Dep { name: "rdp" },
+    ]
+    ffi: Ffi {
+        symbols: ["rx_*"]
+        linux: Link {
+            c_sources: ["selection_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2"]
+            libs: ["xcb", "xcb-xfixes"]
+        }
+        macos: Link {
+            c_sources: ["no_selection_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+}

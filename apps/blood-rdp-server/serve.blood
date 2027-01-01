@@ -7,6 +7,7 @@ priv struct Totals { frames: u64 = 0, bytes: u64 = 0 }
 
 const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
 const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
+const CLIPBOARD: std.sys.Token = std.sys.Token { raw: 2 }
 
 /// How long one picture may take to send before a newer one replaces the rest of it. Finishing it
 /// keeps moving content in one piece; giving up keeps a slow link from showing the past.
@@ -24,7 +25,7 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection: Option<rdp.selection.Selection>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -33,6 +34,9 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut total
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    if selection is .Some(sel) {
+        std.sys.Poll.register(mut poller, sel.fd(), CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    }
     let wakeups: Vec<std.sys.PollEvent> = []
     let waited_for_room = false
     let later: Vec<rdp.codec.Rect> = []
@@ -40,6 +44,12 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut total
     while true {
         events.clear()
         peer.listen(mut events)?
+        if peer.take_clipboard() is .Some(text) {
+            if selection is .Some(sel) { sel.set(text) }
+        }
+        if selection is .Some(sel) {
+            if sel.take() is .Some(text) { peer.set_clipboard(text)? }
+        }
         screen.play(events)
         screen.changes(mut areas)?
         if screen.take_pointer() is .Some(shape) { peer.point(shape)? }

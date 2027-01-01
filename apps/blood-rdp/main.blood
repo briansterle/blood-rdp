@@ -44,7 +44,10 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
             height: size.height
             name: "blood-rdp"
             early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
-            channels: [rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL }]
+            channels: [
+                rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL },
+                rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL },
+            ]
         }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
@@ -88,6 +91,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
     defer window.close()
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
+    if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
     client.drain()?
     while true {
         if client.session.desktop != size {
@@ -95,6 +99,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
             window.resize(size)?
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
+        if client.take_clipboard() is .Some(text) { window.set_clipboard(text) }
         let damage = client.screen.take_damage()
         let exposed = events.contains(.Exposed)
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
@@ -105,11 +110,14 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, 
             match event {
                 .Quit => return,
                 .Input(one) => input.push(one),
-                .Readable | .Exposed => {} // handled below and on the next turn
+                .Readable | .Exposed | .Clipboard => {} // handled below and on the next turn
             }
         }
         // Input leaves before pictures are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
+        if events.contains(.Clipboard) {
+            if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
+        }
         if events.contains(.Readable) {
             client.pump_ready()?
             window.listen_again()

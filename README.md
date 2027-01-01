@@ -60,8 +60,9 @@ Its certificate and key are made on the first start and kept in
 Limits
 ------
 
-The server needs X11 and ends the session when the screen changes size. There is
-no sound, clipboard, or drive and printer sharing.
+The server needs X11 and ends the session when the screen changes size. The
+clipboard carries plain text only (UTF-16LE, up to 1 MiB). There is no sound,
+or drive and printer sharing.
 
 
 License

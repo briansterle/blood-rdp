@@ -1,4 +1,4 @@
 Workspace {
-    members: ["rdp", "rdp/tls", "rdp/codec", "rdp/graphics", "rdp/h264", "rdp/nla", "rdp/link", "rdp/client", "rdp/server", "rdp/screen", "rdp/window", "apps/*"]
+    members: ["rdp", "rdp/tls", "rdp/codec", "rdp/graphics", "rdp/h264", "rdp/nla", "rdp/link", "rdp/client", "rdp/server", "rdp/screen", "rdp/selection", "rdp/window", "apps/*"]
     toolchain: "0.0.29"
 }

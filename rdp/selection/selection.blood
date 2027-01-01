@@ -1,0 +1,50 @@
+namespace rdp.selection
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+/// Each task owns its own `Handle`, and the shim keeps no global state.
+pub shareable extern service Sys {
+    priv fn open(name: [u8], limit: u64) -> Option<Handle> = "rx_open"
+    priv fn close(s: Handle) = "rx_close"
+    priv fn fd(s: Handle) -> i32 = "rx_fd"
+    priv fn poll(s: Handle) -> i64 = "rx_poll"
+    priv fn copy(s: Handle, mut out: [u8]) -> u64 = "rx_copy"
+    priv fn set(s: Handle, text: [u8]) = "rx_set"
+}
+
+pub linear struct Selection { priv handle: Handle }
+
+/// Opens an X11 clipboard watcher on `name` (or `$DISPLAY` if empty).
+/// Returns `.None` when there is no X11 display or XFIXES is missing.
+pub fn Selection.open(name: str) -> Option<Selection> needs { Sys } {
+    let handle = Sys.open(std.bytes.of_str(name), rdp.MAX_CLIPBOARD_TEXT)?
+    .Some(Selection { handle })
+}
+
+pub fn Selection.close(move s: Selection) needs { Sys } {
+    let Selection { handle } = move s
+    Sys.close(handle)
+}
+
+/// Becomes readable when clipboard events arrive. Call `take` once before waiting on it,
+/// because XCB may already have buffered an event.
+pub fn Selection.fd(s: Selection) -> i32 needs { Sys } { Sys.fd(s.handle) }
+
+/// Processes pending X11 selection events without blocking.
+/// Returns new text when another X11 client placed UTF-8 text on CLIPBOARD.
+pub fn Selection.take(s: Selection) -> Option<str> needs { Sys } {
+    let size = Sys.poll(s.handle)
+    if size < 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let got = Sys.copy(s.handle, mut buf)
+    buf.truncate(got)
+    .Some(std.text.from_utf8_lossy(buf))
+}
+
+/// Claims ownership of CLIPBOARD and serves `text` as UTF8_STRING.
+pub fn Selection.set(s: Selection, text: str) needs { Sys } {
+    if text.len() > rdp.MAX_CLIPBOARD_TEXT { return }
+    Sys.set(s.handle, std.bytes.of_str(text))
+}

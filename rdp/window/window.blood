@@ -18,6 +18,9 @@ pub extern service Sys {
     priv fn hide_pointer(w: Handle) = "rw_hide_pointer"
     priv fn rearm(w: Handle) = "rw_rearm"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
+    priv fn clipboard_len(w: Handle, limit: u64) -> i64 = "rw_clipboard_len"
+    priv fn clipboard_copy(w: Handle, mut out: [u8]) -> u64 = "rw_clipboard_copy"
+    priv fn set_clipboard(w: Handle, text: [u8]) = "rw_set_clipboard"
 }
 
 @derive(Copy, Eq, Show)
@@ -32,6 +35,8 @@ pub enum Event {
     Input(rdp.Input),
     /// The window must be drawn again.
     Exposed,
+    /// The local clipboard changed.
+    Clipboard,
 }
 
 pub linear struct Window {
@@ -73,6 +78,22 @@ pub fn Window.point(w: Window, pointer: rdp.Pointer) needs { Sys } {
 }
 
 pub fn Window.listen_again(w: Window) needs { Sys } { Sys.rearm(w.handle) }
+
+/// Returns the local clipboard text if there is one within `rdp.MAX_CLIPBOARD_TEXT`.
+pub fn Window.clipboard(w: Window) -> Option<str> needs { Sys } {
+    let size = Sys.clipboard_len(w.handle, rdp.MAX_CLIPBOARD_TEXT)
+    if size < 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let got = Sys.clipboard_copy(w.handle, mut buf)
+    buf.truncate(got)
+    .Some(std.text.from_utf8_lossy(buf))
+}
+
+/// Replaces the local clipboard with `text`.
+pub fn Window.set_clipboard(w: Window, text: str) needs { Sys } {
+    if text.len() > rdp.MAX_CLIPBOARD_TEXT { return }
+    Sys.set_clipboard(w.handle, std.bytes.of_str(text))
+}
 
 /// Sleeps until something happens, then appends everything that has.
 pub fn Window.wait(mut w: Window, mut events: Vec<Event>) needs { Sys } {
@@ -127,6 +148,7 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) {
             } else { events.push(.Input(.Locks { bits: raw.locks.to_u8() })) }
         }
         8 => events.push(.Exposed),
+        9 => events.push(.Clipboard),
         _ => {} // events SDL sends that nothing here uses
     }
 }

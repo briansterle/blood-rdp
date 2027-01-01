@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED };
+enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD };
 
 typedef struct rw_event {
     uint32_t kind;
@@ -30,6 +30,8 @@ typedef struct rw_window {
     SDL_Semaphore *rearm;
     SDL_AtomicInt stop;
     int fd;
+    char *clip;
+    size_t clip_len;
 } rw_window;
 
 static int SDLCALL watch(void *data) {
@@ -56,6 +58,7 @@ void rw_close(rw_window *w) {
     if (w->texture) SDL_DestroyTexture(w->texture);
     if (w->renderer) SDL_DestroyRenderer(w->renderer);
     if (w->window) SDL_DestroyWindow(w->window);
+    SDL_free(w->clip);
     free(w);
     SDL_Quit();
 }
@@ -220,7 +223,46 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: prepare(w); out->kind = EV_EXPOSED; break;
     case SDL_EVENT_WINDOW_EXPOSED: w->stale = true; out->kind = EV_EXPOSED; break;
+    case SDL_EVENT_CLIPBOARD_UPDATE: out->kind = EV_CLIPBOARD; break;
     default: out->kind = EV_NONE; break;
     }
     return 1;
+}
+
+/* Fetches the clipboard text if it exists and fits in `limit`. Call `rw_clipboard_copy` after. */
+int64_t rw_clipboard_len(rw_window *w, uint64_t limit) {
+    SDL_free(w->clip);
+    w->clip = NULL;
+    w->clip_len = 0;
+    if (!SDL_HasClipboardText()) return -1;
+    char *text = SDL_GetClipboardText();
+    if (!text) return -1;
+    size_t len = strlen(text);
+    if (len > (size_t)limit) {
+        SDL_free(text);
+        return -1;
+    }
+    w->clip = text;
+    w->clip_len = len;
+    return (int64_t)len;
+}
+
+uint64_t rw_clipboard_copy(rw_window *w, uint8_t *out, size_t cap) {
+    if (!w->clip) return 0;
+    size_t n = w->clip_len < cap ? w->clip_len : cap;
+    if (n > 0) memcpy(out, w->clip, n);
+    SDL_free(w->clip);
+    w->clip = NULL;
+    w->clip_len = 0;
+    return (uint64_t)n;
+}
+
+void rw_set_clipboard(rw_window *w, const uint8_t *text, size_t n) {
+    (void)w;
+    char *copy = malloc(n + 1);
+    if (!copy) return;
+    if (n > 0) memcpy(copy, text, n);
+    copy[n] = 0;
+    SDL_SetClipboardText(copy);
+    free(copy);
 }
