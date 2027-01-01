@@ -5,6 +5,11 @@ BINDIR = $(DESTDIR)$(PREFIX)/bin
 SHAREDIR = $(DESTDIR)$(PREFIX)/share
 UNITDIR = $(DESTDIR)$(PREFIX)/lib/systemd/user
 
+# Desktops find a new file type in a database. Whoever makes a package updates it there.
+ifeq ($(DESTDIR),)
+refresh = @update-mime-database $(SHAREDIR)/mime; update-desktop-database $(SHAREDIR)/applications; true
+endif
+
 all: client server manager
 
 client:
@@ -26,9 +31,11 @@ install:
 	install -d $(BINDIR)
 	for p in $(wildcard out/blood-rdp out/blood-rdp-server out/blood-rdp-manager); do install -m 755 $$p $(BINDIR) || exit 1; done
 ifneq ($(wildcard out/blood-rdp-manager),)
-	install -d $(SHAREDIR)/applications $(SHAREDIR)/icons/hicolor/scalable/apps
+	install -d $(SHAREDIR)/applications $(SHAREDIR)/icons/hicolor/scalable/apps $(SHAREDIR)/mime/packages
 	install -m 644 share/blood-rdp.desktop $(SHAREDIR)/applications
 	install -m 644 share/blood-rdp.svg $(SHAREDIR)/icons/hicolor/scalable/apps
+	install -m 644 share/blood-rdp.xml $(SHAREDIR)/mime/packages
+	$(call refresh)
 endif
 ifneq ($(wildcard out/blood-rdp-server),)
 	install -d $(UNITDIR)
@@ -39,6 +46,8 @@ endif
 uninstall:
 	rm -f $(BINDIR)/blood-rdp $(BINDIR)/blood-rdp-server $(BINDIR)/blood-rdp-manager
 	rm -f $(SHAREDIR)/applications/blood-rdp.desktop $(SHAREDIR)/icons/hicolor/scalable/apps/blood-rdp.svg
+	rm -f $(SHAREDIR)/mime/packages/blood-rdp.xml
+	$(call refresh)
 	rm -f $(UNITDIR)/blood-rdp-server.service
 
 .PHONY: all client server manager test install uninstall
