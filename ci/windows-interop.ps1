@@ -36,9 +36,9 @@ function Check($what, [scriptblock]$do) {
 }
 Add-Type -AssemblyName System.Windows.Forms
 $size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-Check "the desktop is $($size.Width)x$($size.Height)" { $size.Width -eq 1100 -and $size.Height -eq 700 }
+Check "the desktop is $($size.Width)x$($size.Height)" { $size.Width -eq 900 -and $size.Height -eq 600 }
 Check 'the shared folder is there' { Test-Path "$there\big.bin" }
-Check 'a file of 3 MB arrives whole' { (Get-FileHash "$there\big.bin").Hash -eq (Get-Content "$there\big.txt") }
+Check 'a file of 3 MB arrives whole' { (Test-Path "$there\big.txt") -and (Get-FileHash "$there\big.bin").Hash -eq (Get-Content "$there\big.txt") }
 Check 'a file goes back' { Copy-Item "$env:SystemRoot\System32\notepad.exe" "$there\back.bin" -ErrorAction Stop; $true }
 Check 'a file gets a new name' { Rename-Item "$there\old.txt" 'new name.txt' -ErrorAction Stop; (Get-Content "$there\new name.txt") -eq 'old' }
 Check 'a file gets another time' { (Get-Item "$there\new name.txt").LastWriteTimeUtc = [datetime]'2001-09-09'; (Get-Item "$there\new name.txt").LastWriteTimeUtc -eq [datetime]'2001-09-09' }
@@ -59,7 +59,7 @@ $env:BLOOD_RDP_PASSWORD = 'certainly wrong'
 & "$out/blood-rdp.exe" 127.0.0.2 -u rdptry --screenshot "$out/interop-wrong.png"
 Tell ($LASTEXITCODE -ne 0) 'a wrong password is refused'
 $env:BLOOD_RDP_PASSWORD = $password
-$client = Start-Process "$out/blood-rdp.exe" @('127.0.0.2', '-u', 'rdptry', '--size', '1100x700', '--drive', "try=$shared") -PassThru -RedirectStandardError "$out/interop-client.log"
+$client = Start-Process "$out/blood-rdp.exe" @('127.0.0.2', '-u', 'rdptry', '--size', '900x600', '--drive', "try=$shared") -PassThru -RedirectStandardError "$out/interop-client.log"
 Start-Sleep 20
 Look 'interop-signing-in'
 Set-Clipboard 'from outside'
