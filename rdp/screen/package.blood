@@ -16,8 +16,9 @@ Package {
             libs: ["xcb", "xcb-damage", "xcb-shm", "xcb-xfixes", "xcb-xtest"]
         }
         macos: Link {
-            c_sources: ["no_screen_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            c_sources: ["mac_screen_shim.m"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-fobjc-arc"]
+            frameworks: ["AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "IOKit", "ScreenCaptureKit"]
         }
         windows: Link {
             c_sources: ["win_screen_shim.c"]

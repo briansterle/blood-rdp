@@ -26,9 +26,9 @@ installs to /usr/local, or elsewhere with PREFIX, together with the manual pages
 runs the tests. The programs need a processor with AVX2, which most have since
 2013. For others, build with BLOOD_CPU=generic.
 
-On a Mac with Apple Silicon, `brew install sdl3 openh264` and `make client` build the
-client. `share/package-macos.sh` wraps the manager and the client in `out/blood-rdp.app`.
-Neither has been tried on macOS yet.
+On a Mac with Apple Silicon, `brew install sdl3 openh264` and `make` build all three
+programs. `share/package-macos.sh` wraps the manager and the client in `out/blood-rdp.app`,
+which has not been tried yet, and neither has the manager by itself.
 
 Client, manager and server also compile for Windows 10 and 11 on x86-64, but have not
 been linked or tried there yet. Linking needs Visual Studio's C++ tools, SDL3 and
@@ -138,6 +138,13 @@ On Wayland it shares the primary monitor of GNOME without a question. Other desk
 ask at the first login what to share. Allow keyboard and mouse there too, or the
 question comes again the next time. The answer is kept in
 ~/.config/blood-rdp/desktop-portal.token. Remove the file to be asked again.
+
+On a Mac it shares the main display, with its clipboard and sound. macOS asks whether the
+program that you start it from, such as a terminal, may record the screen and control the
+computer. Allow both in System Settings under Privacy & Security, and start the server
+again. Without the second, clients only watch. They send Ctrl, Alt and the Windows key,
+which are Control, Option and Command here. Microphones are not shared, and --start does
+not work.
 
 With --start the server shares a desktop of its own instead, which runs COMMAND,
 such as startxfce4 or openbox-session. It needs Xvfb, which is in the package

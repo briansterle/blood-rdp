@@ -13,8 +13,9 @@ Package {
             libs: ["pulse", "pipewire-0.3"]
         }
         macos: Link {
-            c_sources: ["no_sound_shim.c", "no_mic_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            c_sources: ["mac_sound_shim.m", "no_mic_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-fobjc-arc"]
+            frameworks: ["AVFAudio", "CoreGraphics", "CoreMedia", "ScreenCaptureKit"]
         }
         windows: Link {
             c_sources: ["win_sound_shim.c", "no_mic_shim.c"]

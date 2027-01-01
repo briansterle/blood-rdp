@@ -15,8 +15,9 @@ Package {
             libs: ["xcb", "xcb-xfixes"]
         }
         macos: Link {
-            c_sources: ["no_selection_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            c_sources: ["mac_selection_shim.m"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-fobjc-arc"]
+            frameworks: ["AppKit"]
         }
         windows: Link {
             c_sources: ["win_selection_shim.c"]

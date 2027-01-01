@@ -151,7 +151,7 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
                 Sys.button(s.handle, number, if key == .Down { 1 } else { 0 })
             }
             .Wheel { delta, horizontal, .. } => {
-                if std.os.target() is .Windows {
+                if std.os.target() is .Windows | .MacOs {
                     Sys.wheel(s.handle, delta.to_i32(), if horizontal { 1 } else { 0 })
                 } else {
                     s.scroll(delta.to_i32(), horizontal)

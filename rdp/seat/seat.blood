@@ -56,7 +56,11 @@ pub fn Seat.close(move s: Seat) needs { Sys } {
 
 priv fn from_x11(e: rdp.screen.Error) -> Error {
     match e {
-        .Unavailable => .Unavailable { reason: if std.os.target() is .Windows { "cannot capture the Windows desktop with DXGI Desktop Duplication" } else { "there is no X11 display to share" } },
+        .Unavailable => .Unavailable { reason: match std.os.target() {
+            .Windows => "cannot capture the Windows desktop with DXGI Desktop Duplication",
+            .MacOs => "cannot capture the screen. Allow it in System Settings, Privacy & Security, Screen & System Audio Recording",
+            _ => "there is no X11 display to share",
+        } },
         .Lost => .Lost,
         .Resized => .Resized,
     }
