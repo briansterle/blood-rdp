@@ -99,20 +99,7 @@ pub fn ClipboardChannel.has_news(c: ClipboardChannel) -> bool { !c.news.is_empty
 /// Appends the next piece of what has to leave, `with_files` or without. Returns how much of it is of files.
 pub fn ClipboardChannel.push_piece(mut c: ClipboardChannel, from: Sender, with_files: bool, mut tx: Vec<u8>) -> u64 {
     let .Some(channel) = c.id else { return 0 }
-    let end = tx.len() + PIECE_BYTES
-    let files: u64 = 0
-    while tx.len() < end {
-        if !c.outbox.is_empty() && !c.parts.is_midway() {
-            c.outbox.push_some(from, channel, mut tx, end)
-        } else if !c.parts.is_empty() && (with_files || !c.outbox.is_empty()) {
-            let before = tx.len()
-            c.parts.push_some(from, channel, mut tx, end)
-            files += tx.len() - before
-        } else {
-            break
-        }
-    }
-    files
+    push_lanes(mut c.outbox, mut c.parts, from, channel, with_files, mut tx)
 }
 
 priv fn ClipboardChannel.send(mut c: ClipboardChannel, messages: [Vec<u8>]) {

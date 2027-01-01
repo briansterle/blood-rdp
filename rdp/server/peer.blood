@@ -72,6 +72,7 @@ pub linear struct Peer {
     priv pointers: Vec<rdp.PointerShape>
     priv next_pointer: u64
     priv clipboard: rdp.ClipboardChannel
+    priv folders: Folders
     priv courtesy: rdp.Courtesy
     priv sound_channel: Option<rdp.ChannelId>
     priv sound_joiner: rdp.Joiner
@@ -127,6 +128,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
     }
     let clipboard = rdp.ClipboardChannel.new(session.channels, .Server)
     let _ = clipboard.push_piece(session.sender, false, mut link.tx)
+    let folders = Folders.new(session.channels)
+    let _ = folders.push_piece(session.sender, false, mut link.tx)
     link.flush()?
     Peer {
         link
@@ -156,6 +159,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         pointers: []
         next_pointer: 0
         clipboard
+        folders
         courtesy: rdp.Courtesy.new()
         sound_channel
         sound_joiner: rdp.Joiner.new(rdp.MAX_SOUND_MESSAGE)
@@ -253,10 +257,19 @@ pub fn Peer.ask_part(mut p: Peer, wish: rdp.FileWish) { p.clipboard.ask_part(wis
 pub fn Peer.give_list(mut p: Peer, list: u32, move files: Option<Vec<rdp.LocalFile>>) { p.clipboard.give_list(list, files) }
 pub fn Peer.give_part(mut p: Peer, stream: u32, bytes: Option<Vec<u8>>) { p.clipboard.give_part(stream, bytes) }
 
+/// What the client said about the folders that it shares since the last call.
+pub fn Peer.take_folder_news(mut p: Peer) -> Vec<rdp.HostNews> { std.mem.take(mut p.folders.news) }
+
+/// Asks the client something about them, as `rdp.DriveAsk.encode` makes it.
+pub fn Peer.ask_folders(mut p: Peer, move message: Vec<u8>) { p.folders.ask(message) }
+
 /// Whether `listen` or `take_clipboard` has more to do as soon as the network takes it.
 pub fn Peer.is_sending(p: Peer) -> bool needs { std.sys.Clock } {
-    p.clipboard.is_urgent() || p.clipboard.has_news() || p.clipboard.is_sending() && p.courtesy.is_due(p.clock.elapsed_ms())
+    p.clipboard.is_urgent() || p.clipboard.has_news() || !p.folders.questions.is_empty() || p.has_load() && p.courtesy.is_due(p.clock.elapsed_ms())
 }
+
+/// Whether parts of files have to leave, which give way to everything else.
+priv fn Peer.has_load(p: Peer) -> bool { p.clipboard.is_sending() || p.folders.is_sending() }
 
 /// Where a picture may cost no more than this, plain sound would take too large a part of the network.
 const TIGHT: u64 = 32 * 1024
@@ -446,7 +459,7 @@ pub fn Peer.rest(mut p: Peer) -> Option<u64> needs { std.sys.Clock } {
     for tile in still { p.tracker.forget(tile) }
     p.still = still
     let sharpening: Option<u64> = if p.motion.next_settled() is .Some(next) { .Some(next - std.num.min(next, now)) } else { .None }
-    if !p.clipboard.is_sending() { return sharpening }
+    if !p.has_load() { return sharpening }
     let files = p.courtesy.rest(now)
     .Some(std.num.min(sharpening ?? files, files))
 }
@@ -667,7 +680,9 @@ pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net,
     p.link.rx = rx
     if !p.link.is_full() {
         let now = p.clock.elapsed_ms()
-        let files = p.clipboard.push_piece(p.session.sender, p.courtesy.is_due(now), mut p.link.tx)
+        let is_due = p.courtesy.is_due(now)
+        let files = p.clipboard.push_piece(p.session.sender, is_due, mut p.link.tx)
+        files += p.folders.push_piece(p.session.sender, is_due, mut p.link.tx)
         if files > 0 { p.courtesy.sent(files, p.link.way(), now) }
     }
     // The answers must not wait for the next reason to wake up.
@@ -716,6 +731,7 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
             for msg in mic_msgs { p.on_mic_message(msg) }
         }
         .Data { channel, payload } if p.clipboard.carries(channel) => p.clipboard.receive(payload),
+        .Data { channel, payload } if p.folders.channel == .Some(channel) => p.folders.receive(payload),
         .Data { channel, payload } if p.sound_channel == .Some(channel) => {
             let whole = try p.sound_joiner.take(payload)
             if whole is .Ok(.Some(message)) {

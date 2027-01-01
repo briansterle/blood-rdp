@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -46,7 +47,7 @@ static int receive_device(int from) {
     return fd;
 }
 
-static pid_t start_helper(const char *folder, int socket) {
+static pid_t start_helper(const char *folder, const char *options, int socket) {
     /* The helper finds its end of the socket under this number, and nothing else of ours. */
     enum { SOCKET = 3 };
     size_t count = 0;
@@ -56,8 +57,7 @@ static pid_t start_helper(const char *folder, int socket) {
     memcpy(with, environ, count * sizeof *with);
     with[count] = "_FUSE_COMMFD=3";
 
-    char *const words[] = {"fusermount3", "-o", "ro,nosuid,nodev,noatime,auto_unmount,fsname=blood-rdp,subtype=blood-rdp", "--",
-                           (char *)folder, NULL};
+    char *const words[] = {"fusermount3", "-o", (char *)options, "--", (char *)folder, NULL};
     pid_t pid = -1;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -81,28 +81,60 @@ static void sweep(const char *runtime) {
     closedir(all);
 }
 
-rm_mount *rm_open(void) {
+static rm_mount *rm_new(void) {
     rm_mount *m = calloc(1, sizeof *m);
-    if (!m) return NULL;
-    m->device = m->keeper = -1;
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime || *runtime != '/') runtime = "/tmp";
-    sweep(runtime);
-    int n = snprintf(m->folder, sizeof m->folder, "%s/blood-rdp-%d-XXXXXX", runtime, (int)getpid());
+    if (m) m->device = m->keeper = -1;
+    return m;
+}
+
+/* Mounts the folder, which is there, or frees everything. */
+static rm_mount *rm_attach(rm_mount *m, const char *options) {
     int ends[2] = {-1, -1};
-    if (n <= 0 || (size_t)n >= sizeof m->folder || !mkdtemp(m->folder)) {
-        m->folder[0] = 0;
-        goto fail;
-    }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) goto fail;
     m->keeper = ends[0];
-    m->helper = start_helper(m->folder, ends[1]);
+    m->helper = start_helper(m->folder, options, ends[1]);
     close(ends[1]);
     if (m->helper < 0) goto fail;
     m->device = receive_device(m->keeper);
     if (m->device < 0 || fcntl(m->device, F_SETFL, O_RDWR | O_NONBLOCK) != 0) goto fail;
     return m;
 fail:
+    rm_free(m);
+    return NULL;
+}
+
+rm_mount *rm_open(void) {
+    rm_mount *m = rm_new();
+    if (!m) return NULL;
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || *runtime != '/') runtime = "/tmp";
+    sweep(runtime);
+    int n = snprintf(m->folder, sizeof m->folder, "%s/blood-rdp-%d-XXXXXX", runtime, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof m->folder || !mkdtemp(m->folder)) {
+        m->folder[0] = 0;
+        rm_free(m);
+        return NULL;
+    }
+    return rm_attach(m, "ro,nosuid,nodev,noatime,auto_unmount,fsname=blood-rdp,subtype=blood-rdp");
+}
+
+/* Every client gets a folder of its own: ~/tsclient, or ~/tsclient-2 if that is taken, and so on. */
+rm_mount *rm_open_shares(void) {
+    const char *home = getenv("HOME");
+    struct stat above, here;
+    if (!home || *home != '/' || stat(home, &above) != 0) return NULL;
+    rm_mount *m = rm_new();
+    if (!m) return NULL;
+    for (int i = 1; i <= 99; i++) {
+        int n = i == 1 ? snprintf(m->folder, sizeof m->folder, "%s/tsclient", home)
+                       : snprintf(m->folder, sizeof m->folder, "%s/tsclient-%d", home, i);
+        if (n <= 0 || (size_t)n >= sizeof m->folder) break;
+        /* An empty folder that is no mount was left by a server that was killed. Removing it shows that it is. */
+        if (lstat(m->folder, &here) == 0 && here.st_dev == above.st_dev && S_ISDIR(here.st_mode)) rmdir(m->folder);
+        if (mkdir(m->folder, 0700) == 0) return rm_attach(m, "nosuid,nodev,noatime,auto_unmount,fsname=blood-rdp,subtype=blood-rdp");
+        if (errno != EEXIST) break;
+    }
+    m->folder[0] = 0;
     rm_free(m);
     return NULL;
 }

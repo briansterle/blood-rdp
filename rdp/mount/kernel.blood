@@ -9,6 +9,10 @@ const MAJOR: u32 = 7
 const MINOR: u32 = 31
 
 const ASYNC_READ: u32 = 1 << 0
+const OPEN_TRUNCATES: u32 = 1 << 3
+const BIG_WRITES: u32 = 1 << 5
+/// Forget what was in a file when its size or time changes.
+const WATCH_CHANGES: u32 = 1 << 12
 const PARALLEL_LISTS: u32 = 1 << 18
 const MAX_PAGES: u32 = 1 << 22
 
@@ -16,15 +20,37 @@ const MAX_PAGES: u32 = 1 << 22
 const READ_PAGES: u16 = 256
 const READS_AT_ONCE: u16 = 64
 
-/// How long the kernel may trust what it knows, in seconds. Nothing here ever changes.
+/// The largest write.
+const WRITE_BYTES: u64 = 256 * 1024
+
+/// How long the kernel may trust what it knows, in seconds.
 const FOREVER: u64 = 86400
 
-const EIO: u32 = 5
-const EINTR: u32 = 4
+const EPERM: u32 = 1
 const ENOENT: u32 = 2
+const EINTR: u32 = 4
+const EIO: u32 = 5
+const EBADF: u32 = 9
+const EACCES: u32 = 13
+const EEXIST: u32 = 17
+const EXDEV: u32 = 18
+const ENOTDIR: u32 = 20
+const EISDIR: u32 = 21
+const EINVAL: u32 = 22
+const EMFILE: u32 = 24
+const ENOSPC: u32 = 28
 const EROFS: u32 = 30
 const ENOSYS: u32 = 38
+const ENOTEMPTY: u32 = 39
+const EOPNOTSUPP: u32 = 95
 const ESTALE: u32 = 116
+
+// How a program opens a file.
+const ACCESS_MODE: u32 = 3
+const WRITE_ONLY: u32 = 1
+const READ_AND_WRITE: u32 = 2
+const MUST_BE_NEW: u32 = 0o200
+const EMPTIES: u32 = 0o1000
 
 /// The folder that everything is in.
 const ROOT: u64 = 1
@@ -34,21 +60,45 @@ enum Question {
     Hello { flags: u32 },
     Find { name: str },
     Look,
-    Open,
+    Open { flags: u32 },
     OpenFolder,
     Read { handle: u64, offset: u64, size: u64 },
-    List { offset: u64, size: u64 },
+    List { handle: u64, offset: u64, size: u64 },
     Close { handle: u64 },
-    CloseFolder,
+    CloseFolder { handle: u64 },
     Space,
     /// Nobody waits for that answer any more.
     Interrupt { id: u64 },
-    /// The kernel has forgotten something, and wants no answer.
-    Forget,
-    /// Nothing can be written here.
-    Write,
+    /// The kernel has forgotten these nodes, which it was told of so often, and wants no answer.
+    Forget { nodes: Vec<(u64, u64)> },
+    Create { name: str, flags: u32 },
+    Write { handle: u64, offset: u64, bytes: Vec<u8> },
+    /// A program closes a file, and wants to know whether everything went well.
+    Flush { handle: u64 },
+    /// Everything that was written has to be safe.
+    Sync { handle: u64 },
+    Adjust(Adjustment),
+    MakeFolder { name: str },
+    Remove { name: str, is_folder: bool },
+    Rename { name: str, folder: u64, to: str, flags: u32 },
+    /// A link, a pipe or a device.
+    MakeOther,
     Unknown,
 }
+
+/// What a program changes about a file without writing to it.
+@derive(Copy, Eq, Show)
+struct Adjustment {
+    size: Option<u64> = .None
+    accessed: Option<Moment> = .None
+    written: Option<Moment> = .None
+    mode: Option<u32> = .None
+    user: Option<u32> = .None
+    group: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+enum Moment { Now, At { ticks: u64 } }
 
 @derive(Eq, Show)
 struct Request { id: u64, node: u64, user: u32, group: u32, question: Question }
@@ -64,29 +114,94 @@ fn Request.decode(message: [u8]) -> Request fails { rdp.Error } {
     r.skip(HEADER_IN - 32)?
     let question: Question = match code {
         1 => .Find { name: until_nul(r.rest()) },
-        2 | 42 => .Forget,
+        2 => .Forget { nodes: [(node, r.u64_le()?)] },
         3 => .Look,
-        14 => .Open,
+        4 => .Adjust(Adjustment.decode(mut r)?),
+        6 | 8 | 13 => .MakeOther,
+        9 => {
+            r.skip(8)?
+            .MakeFolder { name: until_nul(r.rest()) }
+        }
+        10 | 11 => .Remove { name: until_nul(r.rest()), is_folder: code == 11 },
+        12 | 45 => {
+            let folder = r.u64_le()?
+            let flags: u32 = 0
+            if code == 45 {
+                flags = r.u32_le()?
+                r.skip(4)?
+            }
+            let names = r.rest()
+            let name = until_nul(names)
+            let second = std.num.min((names.find_index({ byte => byte == 0 }) ?? names.len()) + 1, names.len())
+            .Rename { name, folder, to: until_nul(names[second..]), flags }
+        }
+        14 => .Open { flags: r.u32_le()? },
         15 | 28 => {
             let handle = r.u64_le()?
             let offset = r.u64_le()?
             let size = r.u32_le()?.to_u64()
-            if code == 15 { .Read { handle, offset, size } } else { .List { offset, size } }
+            if code == 15 { .Read { handle, offset, size } } else { .List { handle, offset, size } }
+        }
+        16 => {
+            let handle = r.u64_le()?
+            let offset = r.u64_le()?
+            let size = r.u32_le()?.to_u64()
+            r.skip(20)?
+            .Write { handle, offset, bytes: r.take(size)?.to_vec() }
         }
         17 => .Space,
         18 => .Close { handle: r.u64_le()? },
+        20 => .Sync { handle: r.u64_le()? },
+        25 => .Flush { handle: r.u64_le()? },
         26 => {
             r.skip(12)?
             .Hello { flags: r.u32_le()? }
         }
         27 => .OpenFolder,
-        29 | 38 => .CloseFolder,
+        29 => .CloseFolder { handle: r.u64_le()? },
+        35 => {
+            let flags = r.u32_le()?
+            r.skip(12)?
+            .Create { name: until_nul(r.rest()), flags }
+        }
         36 => .Interrupt { id: r.u64_le()? },
-        // Set attributes, make, remove, rename, link, write and create.
-        4 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 16 | 21 | 24 | 35 | 43 | 45 | 47 => .Write,
+        42 => {
+            let count = r.u32_le()?
+            r.skip(4)?
+            let nodes: Vec<(u64, u64)> = []
+            for _ in 0..count { nodes.push((r.u64_le()?, r.u64_le()?)) }
+            .Forget { nodes }
+        }
         _ => .Unknown,
     }
     Request { id, node, user, group, question }
+}
+
+priv fn Adjustment.decode(mut r: rdp.Reader) -> Adjustment fails { rdp.Error } {
+    let which = r.u32_le()?
+    r.skip(12)?
+    let size = r.u64_le()?
+    r.skip(8)?
+    let (accessed, written) = (r.u64_le()?, r.u64_le()?)
+    r.skip(8)?
+    let (accessed_nanos, written_nanos) = (r.u32_le()?, r.u32_le()?)
+    r.skip(4)?
+    let mode = r.u32_le()?
+    r.skip(4)?
+    let (user, group) = (r.u32_le()?, r.u32_le()?)
+    Adjustment {
+        mode: if which & 1 << 0 != 0 { .Some(mode) } else { .None }
+        user: if which & 1 << 1 != 0 { .Some(user) } else { .None }
+        group: if which & 1 << 2 != 0 { .Some(group) } else { .None }
+        size: if which & 1 << 3 != 0 { .Some(size) } else { .None }
+        accessed: moment(which & 1 << 7 != 0, which & 1 << 4 != 0, accessed, accessed_nanos)
+        written: moment(which & 1 << 8 != 0, which & 1 << 5 != 0, written, written_nanos)
+    }
+}
+
+priv fn moment(is_now: bool, is_given: bool, seconds: u64, nanos: u32) -> Option<Moment> {
+    if is_now { return .Some(.Now) }
+    if is_given { .Some(.At { ticks: rdp.windows_time(seconds.cast_signed(), nanos.to_i64()) }) } else { .None }
 }
 
 /// Names of ours are UTF-8, so one that is not does not exist.
@@ -121,15 +236,16 @@ fn refuse(id: u64, error: u32) -> Vec<u8> {
     out
 }
 
-fn hello(id: u64, flags: u32) -> Vec<u8> {
+/// The answer to `Hello`, for a folder that programs can write to or not.
+fn hello(id: u64, flags: u32, writable: bool) -> Vec<u8> {
     let out = begin(id)
     out.push_u32_le(MAJOR)
     out.push_u32_le(MINOR)
     out.push_u32_le(READ_PAGES.to_u32() * 4096) // read ahead
-    out.push_u32_le(flags & (ASYNC_READ | PARALLEL_LISTS | MAX_PAGES))
+    out.push_u32_le(flags & (ASYNC_READ | PARALLEL_LISTS | MAX_PAGES | (if writable { OPEN_TRUNCATES | BIG_WRITES | WATCH_CHANGES } else { 0 })))
     out.push_u16_le(READS_AT_ONCE)
     out.push_u16_le(READS_AT_ONCE)
-    out.push_u32_le(4096) // largest write
+    out.push_u32_le(if writable { WRITE_BYTES.to_u32() } else { 4096 })
     out.push_u32_le(1) // times have nanoseconds
     out.push_u16_le(READ_PAGES)
     out.resize_u8(HEADER_OUT + 64, 0)
@@ -144,8 +260,12 @@ fn opened(id: u64, handle: u64) -> Vec<u8> {
     finish(out)
 }
 
-fn no_space(id: u64) -> Vec<u8> {
+/// How much room there is, in bytes.
+fn space(id: u64, total: u64, free: u64) -> Vec<u8> {
     let out = begin(id)
+    out.push_u64_le(total / 4096)
+    out.push_u64_le(free / 4096)
+    out.push_u64_le(free / 4096)
     out.resize_u8(HEADER_OUT + 40, 0)
     out.push_u32_le(4096)
     out.push_u32_le(255) // longest name
@@ -156,24 +276,66 @@ fn no_space(id: u64) -> Vec<u8> {
 
 /// What programs see of a file before they open it.
 @derive(Copy, Eq, Show)
-struct Look { node: u64, is_folder: bool, read_only: bool, size: u64, written: u64 }
+struct Look {
+    node: u64
+    /// What programs tell files apart by.
+    number: u64
+    is_folder: bool
+    read_only: bool
+    size: u64
+    written: u64
+    /// For how many seconds the kernel may trust this.
+    valid: u64
+}
 
 /// The answer to `Find`.
 fn found(request: Request, look: Look) -> Vec<u8> {
     let out = begin(request.id)
+    look.introduce(request, mut out)
+    finish(out)
+}
+
+/// The answer to `Create`.
+fn created(request: Request, look: Look, handle: u64) -> Vec<u8> {
+    let out = begin(request.id)
+    look.introduce(request, mut out)
+    out.push_u64_le(handle)
+    out.push_u64_le(0)
+    finish(out)
+}
+
+priv fn Look.introduce(look: Look, request: Request, mut out: Vec<u8>) {
     out.push_u64_le(look.node)
     out.push_u64_le(0)
-    out.push_u64_le(FOREVER)
-    out.push_u64_le(FOREVER)
+    out.push_u64_le(look.valid)
+    out.push_u64_le(look.valid)
     out.push_u64_le(0)
     look.encode(request, mut out)
+}
+
+/// The answer to `Write`.
+fn written(id: u64, bytes: u64) -> Vec<u8> {
+    let out = begin(id)
+    out.push_u64_le(bytes)
+    finish(out)
+}
+
+/// Tells the kernel that what it knows of a file is no longer true. Nobody asked for that.
+fn outdated(node: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    out.push_u64_le(0)
+    out.push_u64_le(node)
+    out.push_u64_le(0u64.wrapping_sub(1)) // not what is in it, which it may be waiting for
+    out.push_u64_le(0)
     finish(out)
 }
 
 /// The answer to `Look`.
 fn seen(request: Request, look: Look) -> Vec<u8> {
     let out = begin(request.id)
-    out.push_u64_le(FOREVER)
+    out.push_u64_le(look.valid)
     out.push_u64_le(0)
     look.encode(request, mut out)
     finish(out)
@@ -182,7 +344,7 @@ fn seen(request: Request, look: Look) -> Vec<u8> {
 /// The files belong to whoever looks, as only the user who mounted them may.
 priv fn Look.encode(look: Look, request: Request, mut out: Vec<u8>) {
     let (seconds, nanos) = if look.written == 0 { (0i64, 0i64) } else { rdp.unix_time(look.written) }
-    out.push_u64_le(look.node)
+    out.push_u64_le(look.number)
     out.push_u64_le(look.size)
     out.push_u64_le(look.size / 512 + (if look.size % 512 > 0 { 1 } else { 0 }))
     for _ in 0..3 { out.push_u64_le(seconds.cast_unsigned()) }
@@ -198,11 +360,11 @@ priv fn Look.encode(look: Look, request: Request, mut out: Vec<u8>) {
 }
 
 /// Appends a name to a list if it leaves it within `limit`. `next` is where the list goes on after it.
-fn push_name(mut out: Vec<u8>, limit: u64, node: u64, next: u64, is_folder: bool, name: str) -> bool {
+fn push_name(mut out: Vec<u8>, limit: u64, number: u64, next: u64, is_folder: bool, name: str) -> bool {
     let length = (24 + name.len() + 7) / 8 * 8
     if out.len() + length > limit { return false }
     let end = out.len() + length
-    out.push_u64_le(node)
+    out.push_u64_le(number)
     out.push_u64_le(next)
     out.push_u32_le(name.len().to_u32())
     out.push_u32_le(if is_folder { 4 } else { 8 })

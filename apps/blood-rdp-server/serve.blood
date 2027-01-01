@@ -11,6 +11,7 @@ const CLIPBOARD: std.sys.Token = std.sys.Token { raw: 2 }
 const SOUND: std.sys.Token = std.sys.Token { raw: 3 }
 const FILES: std.sys.Token = std.sys.Token { raw: 4 }
 const MIC: std.sys.Token = std.sys.Token { raw: 5 }
+const FOLDERS: std.sys.Token = std.sys.Token { raw: 6 }
 
 /// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
 const SOUND_CHUNK_BYTES: u64 = 3528
@@ -62,6 +63,15 @@ priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection, 
     for wish in mount.take_wishes() { peer.ask_part(wish) }
 }
 
+/// Shows the folders that the client shares, and asks it for what programs want of them.
+priv fn show_folders(mut peer: rdp.server.Peer, mut shares: rdp.mount.Shares) needs { std.sys.Stdio, std.sys.Clock, rdp.mount.Sys } {
+    shares.hear(peer.take_folder_news()) catch {
+        rdp.mount.NoFuse => std.sys.Stdio.eprintln("the client's folders cannot be shown here, as that needs fusermount3 from the package fuse3"),
+    }
+    shares.serve()
+    for message in shares.take_asks() { peer.ask_folders(message.clone()) }
+}
+
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
@@ -93,6 +103,9 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
     let mount = rdp.mount.Mount.new()
     defer mount.close()
     let watches_mount = false
+    let shares = rdp.mount.Shares.new()
+    defer shares.close()
+    let watches_shares = false
     let wakeups: Vec<std.sys.PollEvent> = []
     let waited_for_room = false
     let later: Vec<rdp.codec.Rect> = []
@@ -128,6 +141,11 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
         if !watches_mount && mount.fd() >= 0 {
             watches_mount = true
             std.sys.Poll.register(mut poller, mount.fd(), FILES, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        }
+        show_folders(mut peer, mut shares)
+        if !watches_shares && shares.fd() >= 0 {
+            watches_shares = true
+            std.sys.Poll.register(mut poller, shares.fd(), FOLDERS, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
         }
         if peer.take_wanted() is .Some(size) { sizes.want(size) }
         // While the network is busy with the last size, a newer one would only add to that.

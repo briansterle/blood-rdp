@@ -226,15 +226,21 @@ priv fn open_folders(args: Plan, mut folders: rdp.drive.Folders) -> Vec<str> nee
     names
 }
 
-/// Does one thing that the server wants of the shared folders.
+/// Most answers about the shared folders to send at once. Together they need fewer packets, of which the
+/// network takes only so many at a time.
+const ERRANDS: u64 = 64
+
+/// Does what the server wants of the shared folders, as far as its answers are small.
 priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
-    match client.next_errand() {
-        .Some(.Forget) => folders.forget(),
-        .Some(.Ask { message }) => {
-            let request = rdp.DriveRequest.decode(message)?
-            client.answer(request.answer(folders.answer(request.device, request.file, request.action)))
+    for _ in 0..ERRANDS {
+        match client.next_errand() {
+            .Some(.Forget) => folders.forget(),
+            .Some(.Ask { message }) => {
+                let request = rdp.DriveRequest.decode(message)?
+                client.answer(request.answer(folders.answer(request.device, request.file, request.action)))
+            }
+            .None => break,
         }
-        .None => {}
     }
     client.send_answers()?
 }

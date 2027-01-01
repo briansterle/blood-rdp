@@ -101,8 +101,8 @@ priv fn Depot.locate(d: Depot, node: u64) -> Option<(u64, u64)> {
 pub fn Depot.ask(mut d: Depot, message: [u8]) {
     let .Ok(request) = try Request.decode(message) else { return }
     match request.question {
-        .Forget => {}
-        .Hello { flags } => d.answers.push(hello(request.id, flags)),
+        .Forget { .. } => {}
+        .Hello { flags } => d.answers.push(hello(request.id, flags, false)),
         .Find { name } => {
             let at: Option<u64> = if request.node == ROOT {
                 let place = d.trees.find_index({ one => one.nodes[0].name == name })
@@ -119,27 +119,27 @@ pub fn Depot.ask(mut d: Depot, message: [u8]) {
             }
         }
         .Look => d.look(request, request.node),
-        .Open => d.open(request),
-        .OpenFolder | .Close { .. } | .CloseFolder => {
+        .Open { .. } => d.open(request),
+        .OpenFolder | .Close { .. } | .CloseFolder { .. } => {
             if request.question is .Close { handle } { d.handles.retain({ one => one.id != handle }) }
             d.answers.push(if request.question == .OpenFolder { opened(request.id, 0) } else { done(request.id) })
         }
         .Read { handle, offset, size } => d.read(request, handle, offset, size),
-        .List { offset, size } => d.list(request, offset, size),
-        .Space => d.answers.push(no_space(request.id)),
+        .List { offset, size, .. } => d.list(request, offset, size),
+        .Space => d.answers.push(space(request.id, 0, 0)),
         .Interrupt { id } => {
             if d.jobs.any({ job => job.request.id == id }) { d.answers.push(refuse(id, EINTR)) }
             d.jobs.retain({ job => job.request.id != id })
         }
-        .Write => d.answers.push(refuse(request.id, EROFS)),
-        .Unknown => d.answers.push(refuse(request.id, ENOSYS)),
+        .Flush { .. } | .Sync { .. } | .Unknown => d.answers.push(refuse(request.id, ENOSYS)),
+        _ => d.answers.push(refuse(request.id, EROFS)),
     }
 }
 
 /// Answers `Find` and `Look`, as soon as the size is known.
 priv fn Depot.look(mut d: Depot, request: Request, node: u64) {
     let look: Look = if node == ROOT {
-        Look { node: ROOT, is_folder: true, read_only: false, size: 0, written: 0 }
+        Look { node: ROOT, number: ROOT, is_folder: true, read_only: false, size: 0, written: 0, valid: FOREVER }
     } else {
         let .Some((tree, at)) = d.locate(node) else {
             d.answers.push(refuse(request.id, ESTALE))
@@ -156,7 +156,8 @@ priv fn Depot.look(mut d: Depot, request: Request, node: u64) {
             }
             return
         }
-        Look { node, is_folder: one.is_folder, read_only: one.read_only, size, written: one.written }
+        // Nothing here ever changes.
+        Look { node, number: node, is_folder: one.is_folder, read_only: one.read_only, size, written: one.written, valid: FOREVER }
     }
     d.answers.push(if request.question == .Look { seen(request, look) } else { found(request, look) })
 }
@@ -302,6 +303,11 @@ priv fn Depot.settle(mut d: Depot) {
         let is_read = readers.any({ h => h.node == chunk.node && h.next >= end })
         is_wanted || !chunk.failed && !(is_read && chunk.is_here())
     })
+    // Programs that read here and there would otherwise keep all that they left out.
+    while d.chunks.len() > MOST_CHUNKS {
+        let .Some(i) = d.chunks.find_index({ chunk => chunk.is_here() && !waiting.any({ w => w.0 == chunk.node && w.1 < chunk.offset + chunk.length && w.2 > chunk.offset }) }) else { return }
+        let _ = d.chunks.try_remove(i)
+    }
 }
 
 /// The answer to a read, if all of it is here.

@@ -148,7 +148,7 @@ priv fn other_id(id: u32) -> u32 {
 @derive(Copy)
 struct ServerOffer { kinds: u32 = IO_KINDS, extended: u32 = 0, drives: bool = false }
 
-priv fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
+fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
     let r = Reader.new(body)
     let count = r.u16_le()?
     r.skip(2)?

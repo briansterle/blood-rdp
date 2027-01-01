@@ -6,7 +6,7 @@ priv fn file(name: str, size: u64) -> rdp.CopiedFile { rdp.CopiedFile { name: na
 priv fn folder(name: str) -> rdp.CopiedFile { rdp.CopiedFile { name: name.clone(), is_folder: true } }
 
 /// A question as the kernel puts it.
-priv fn question(id: u64, code: u32, node: u64, body: [u8]) -> Vec<u8> {
+fn question(id: u64, code: u32, node: u64, body: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_u32_le((HEADER_IN + body.len()).to_u32())
     out.push_u32_le(code)

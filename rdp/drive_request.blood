@@ -129,6 +129,7 @@ pub enum DriveReply {
 @derive(Copy, Eq, Show)
 pub enum DriveFailure {
     NoMoreFiles,
+    EndOfFile,
     NoSuchFile,
     /// A folder on the way to the file is missing.
     NoSuchPath,
@@ -385,6 +386,7 @@ priv fn Disposition.outcome(how: Disposition) -> u8 {
 priv fn DriveFailure.status(why: DriveFailure) -> u32 {
     match why {
         .NoMoreFiles => 0x8000_0006,
+        .EndOfFile => 0xC000_0011,
         .Other => 0xC000_0001,
         .BadHandle => 0xC000_0008,
         .BadRequest => 0xC000_000D,

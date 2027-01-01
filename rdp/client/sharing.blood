@@ -6,8 +6,9 @@ namespace rdp.client
 const MAX_ASKED: u64 = 1024
 const MAX_ASKED_BYTES: u64 = 4 * rdp.MAX_DRIVE_MESSAGE
 
-/// Most messages of the handshake that wait behind an answer.
-const MAX_LEAVING: u64 = 64
+/// Most messages that wait to leave when the server wants to shake hands again. Small answers fill a piece with
+/// fewer than that.
+const MAX_LEAVING: u64 = 2048
 
 /// How much leaves before the caller looks for input again.
 const TURN_BYTES: u64 = 256 * 1024
@@ -72,23 +73,23 @@ priv fn Sharing.take(mut s: Sharing, payload: [u8]) fails { rdp.Error } {
             s.asked.push_back(message)
         }
     }
-    if s.leaving.len() + replies.len() > MAX_LEAVING { fail .Malformed { part: .Channel } }
+    if !replies.is_empty() && s.leaving.len() >= MAX_LEAVING { fail .Malformed { part: .Channel } }
     for reply in move replies { s.leaving.push(reply) }
 }
 
-/// What to do next. There is nothing while the last answer is on its way, which bounds memory.
+/// What to do next. There is nothing while answers fill a piece, which bounds memory.
 fn Sharing.next(mut s: Sharing) -> Option<Errand> {
     if s.forget {
         s.forget = false
         return .Some(.Forget)
     }
-    if !s.leaving.is_empty() { return .None }
+    if s.leaving.bytes() >= rdp.PIECE_BYTES { return .None }
     let .Some(message) = s.asked.pop_front() else { return .None }
     s.asked_bytes -= message.len()
     .Some(.Ask { message })
 }
 
-fn Sharing.has_errand(s: Sharing) -> bool { s.forget || s.leaving.is_empty() && !s.asked.is_empty() }
+fn Sharing.has_errand(s: Sharing) -> bool { s.forget || s.leaving.bytes() < rdp.PIECE_BYTES && !s.asked.is_empty() }
 
 /// Appends the next piece of what has to leave.
 fn Sharing.push_piece(mut s: Sharing, from: rdp.Sender, mut tx: Vec<u8>) {
@@ -132,7 +133,7 @@ fn Client.push_pieces(mut c: Client) needs { std.sys.Clock, rdp.link.Sys } {
     if files > 0 { c.courtesy.sent(files, c.link.way(), now) }
 }
 
-/// What the server wants of the shared folders next, if its last question is answered.
+/// What the server wants of the shared folders next, unless there are enough answers to send.
 pub fn Client.next_errand(mut c: Client) -> Option<Errand> { c.sharing.next() }
 
 /// Takes the answer to the last errand, as `rdp.DriveRequest.answer` makes it.

@@ -1,0 +1,390 @@
+/// The server's side of shared folders ([MS-RDPEFS]): the handshake, questions about files, and what the client
+/// answers. `drive.blood` and `drive_request.blood` are the client's side.
+namespace rdp
+
+const DEVICE_REPLY: u16 = 0x6472
+const DEVICES_GONE: u16 = 0x444D
+
+const PRINTER_SET: u16 = 2
+const PORT_SET: u16 = 3
+const SMART_CARD_SET: u16 = 5
+
+const NOT_SUPPORTED: u32 = 0xC000_00BB
+
+/// Most devices that a client may offer at a time.
+const MAX_DEVICES: u32 = 256
+
+const CAN_LIST: u32 = 0x1
+const CAN_SEE: u32 = 0x80
+const CAN_SET: u32 = 0x100
+const CAN_REMOVE: u32 = 0x1_0000
+const SYNCHRONIZE: u32 = 0x10_0000
+const SHARE_ALL: u32 = 1 | 2 | 4
+/// Answers come when the work is done, which those who open with SYNCHRONIZE have to ask for.
+const WAITS: u32 = 0x20
+
+/// What the client said.
+@derive(Eq, Show)
+pub enum HostNews {
+    /// The client shares a folder by this name. It may share another one under the same number later.
+    Added { device: u32, name: str },
+    Gone { device: u32 },
+    /// An answer to the question with this number. `DriveReply.decode` reads it.
+    Answered { device: u32, question: u32, status: u32, body: Vec<u8> },
+}
+
+/// The first message to a client. Any number tells one client from another.
+pub fn greet_drives(client: u32) -> Vec<u8> { host_id(SERVER_ANNOUNCE, client) }
+
+priv fn host_id(kind: u16, client: u32) -> Vec<u8> {
+    let message = begin_drive_message(kind)
+    message.push_u16_le(VERSION_MAJOR)
+    message.push_u16_le(VERSION_MINOR)
+    message.push_u32_le(client)
+    message
+}
+
+/// Takes one whole message, and appends what to send to `out`.
+pub fn hear_drives(message: [u8], mut out: Vec<Vec<u8>>) -> Vec<HostNews> fails { Error } {
+    let r = Reader.new(message)
+    if r.u16_le()? != CORE { return [] } // about printers
+    match r.u16_le()? {
+        CLIENT_ID_CONFIRM => {
+            r.skip(4)?
+            let client = r.u32_le()?
+            out.push(host_capabilities())
+            out.push(host_id(CLIENT_ID_CONFIRM, client))
+            []
+        }
+        CLIENT_CAPABILITY => {
+            // Both sides use the same form. Clients hold their folders back until somebody has logged on.
+            let offer = ServerOffer.decode(r.rest())?
+            if offer.extended & SAYS_LOGGED_ON != 0 { out.push(begin_drive_message(USER_LOGGED_ON)) }
+            []
+        }
+        DEVICE_LIST => take_devices(mut r, mut out)?,
+        DEVICES_GONE => {
+            let count = std.num.min(r.u32_le()?, MAX_DEVICES)
+            let news: Vec<HostNews> = []
+            for _ in 0..count { news.push(.Gone { device: r.u32_le()? }) }
+            news
+        }
+        IO_COMPLETION => {
+            let device = r.u32_le()?
+            let question = r.u32_le()?
+            let status = r.u32_le()?
+            [.Answered { device, question, status, body: r.rest().to_vec() }]
+        }
+        _ => [], // such as the client's name, which is known
+    }
+}
+
+priv fn take_devices(mut r: Reader, mut out: Vec<Vec<u8>>) -> Vec<HostNews> fails { Error } {
+    let news: Vec<HostNews> = []
+    let count = r.u32_le()?
+    if count > MAX_DEVICES { fail Error.Malformed { part: .Channel } }
+    for _ in 0..count {
+        let kind = r.u32_le()?
+        let device = r.u32_le()?
+        let short = r.take(8)?.to_vec()
+        let data = r.counted()?.to_vec()
+        let is_folder = kind == FILE_SYSTEM_DEVICE
+        if is_folder { news.push(.Added { device, name: shared_name(short, data) }) }
+        let reply = begin_drive_message(DEVICE_REPLY)
+        reply.push_u32_le(device)
+        reply.push_u32_le(if is_folder { 0 } else { NOT_SUPPORTED })
+        out.push(reply)
+    }
+    news
+}
+
+/// The long name if there is one, which is UTF-16 from some clients and ASCII from others.
+priv fn shared_name(short: [u8], long: [u8]) -> str {
+    let is_wide = long.len() >= 4 && long[1] == 0
+    let name = if is_wide { utf16_to_str(long) } else { ascii_name(if long.len() > 1 { long } else { short }) }
+    if name.ends_with(":") { name[..name.len() - 1].clone() } else { name }
+}
+
+priv fn ascii_name(bytes: [u8]) -> str {
+    let end = bytes.find_index({ byte => byte == 0 }) ?? bytes.len()
+    std.text.from_utf8_lossy(bytes[..end])
+}
+
+priv fn host_capabilities() -> Vec<u8> {
+    let out = begin_drive_message(SERVER_CAPABILITY)
+    out.push_u16_le(5)
+    out.push_u16_le(0)
+    out.push_u16_le(GENERAL_SET)
+    out.push_u16_le(44)
+    out.push_u32_le(SET_VERSION)
+    out.push_u32_le(2) // system: Windows NT
+    out.push_u32_le(0) // its version
+    out.push_u16_le(VERSION_MAJOR)
+    out.push_u16_le(VERSION_MINOR)
+    out.push_u32_le(0xFFFF)
+    out.push_u32_le(0)
+    out.push_u32_le(EXTENDED_PDUS)
+    out.push_u32_le(ASYNC_IO)
+    out.push_u32_le(0)
+    out.push_u32_le(0) // devices needed before the user logs on
+    for (set, version) in [(PRINTER_SET, 1u32), (PORT_SET, 1u32), (DRIVE_SET, SET_VERSION), (SMART_CARD_SET, 1u32)] {
+        out.push_u16_le(set)
+        out.push_u16_le(8)
+        out.push_u32_le(version)
+    }
+    out
+}
+
+/// A question about a shared folder or a file in it.
+@derive(Eq, Show)
+pub enum DriveAsk {
+    /// Paths start with `\`, which alone is the shared folder itself.
+    Open { path: str, access: Access, how: Disposition, kind: FileKind },
+    Close,
+    Read { offset: u64, length: u32 },
+    Write { offset: u64, data: Vec<u8> },
+    Query(FileQuery),
+    Change(FileChange),
+    /// How much room there is.
+    Space,
+    /// The next name in a folder. `first` starts the list: the folder, and a name with wildcards.
+    List { first: Option<str> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access {
+    /// See what it is and how large, or what is in a folder.
+    Look,
+    /// Change its times and attributes.
+    Adjust,
+    Remove,
+    /// The same for a file that is read-only, which has to be changed first.
+    Unlock,
+    Read,
+    Write,
+    Both,
+}
+
+priv fn Access.bits(access: Access) -> u32 {
+    SYNCHRONIZE | CAN_SEE | match access {
+        .Look => CAN_LIST,
+        .Adjust => CAN_SET,
+        .Remove => CAN_REMOVE,
+        .Unlock => CAN_REMOVE | CAN_SET,
+        .Read => 0x8000_0000,
+        .Write => 0x4000_0000,
+        .Both => 0xC000_0000,
+    }
+}
+
+/// The message that asks `device`. `file` is the number that answered `Open`.
+pub fn DriveAsk.encode(ask: DriveAsk, device: u32, file: u32, question: u32) -> Vec<u8> {
+    let (major, minor) = match ask {
+        .Open { .. } => (IRP_OPEN, 0u32),
+        .Close => (IRP_CLOSE, 0u32),
+        .Read { .. } => (IRP_READ, 0u32),
+        .Write { .. } => (IRP_WRITE, 0u32),
+        .Query(_) => (IRP_QUERY, 0u32),
+        .Change(_) => (IRP_CHANGE, 0u32),
+        .Space => (IRP_QUERY_VOLUME, 0u32),
+        .List { .. } => (IRP_DIRECTORY, LIST_DIRECTORY),
+    }
+    let out = begin_drive_message(IO_REQUEST)
+    for value in [device, file, question, major, minor] { out.push_u32_le(value) }
+    match ask {
+        .Open { path, access, how, kind } => {
+            out.push_u32_le(access.bits())
+            out.push_u64_le(0) // room to set aside
+            out.push_u32_le(0) // attributes
+            out.push_u32_le(SHARE_ALL)
+            out.push_u32_le(how.number())
+            out.push_u32_le(WAITS | match kind { .Any => 0u32, .File => WANTS_FILE, .Directory => WANTS_DIRECTORY })
+            push_path(mut out, path)
+        }
+        .Close => out.resize_u8(out.len() + 32, 0),
+        .Read { offset, length } => {
+            out.push_u32_le(length)
+            out.push_u64_le(offset)
+            out.resize_u8(out.len() + 20, 0)
+        }
+        .Write { offset, data } => {
+            out.push_u32_le(data.len().to_u32())
+            out.push_u64_le(offset)
+            out.resize_u8(out.len() + 20, 0)
+            out.push_bytes(data)
+        }
+        .Query(what) => push_class(mut out, match what { .Basic => 4u32, .Standard => 5u32, .AttributeTag => 35u32 }, []),
+        .Change(change) => {
+            let (class, body) = change.encode()
+            push_class(mut out, class, body)
+        }
+        .Space => push_class(mut out, 7, []),
+        .List { first } => {
+            out.push_u32_le(3) // with both names
+            out.push(if first is .Some(_) { 1 } else { 0 })
+            let path: Vec<u8> = []
+            if first is .Some(pattern) { path = wide_path(pattern) }
+            out.push_u32_le(path.len().to_u32())
+            out.resize_u8(out.len() + 23, 0)
+            out.push_bytes(path)
+        }
+    }
+    out
+}
+
+priv fn push_class(mut out: Vec<u8>, class: u32, body: [u8]) {
+    out.push_u32_le(class)
+    out.push_u32_le(body.len().to_u32())
+    out.resize_u8(out.len() + 24, 0)
+    out.push_bytes(body)
+}
+
+priv fn wide_path(path: str) -> Vec<u8> {
+    let wide: Vec<u8> = []
+    push_utf16(mut wide, path)
+    wide.push_u16_le(0)
+    wide
+}
+
+priv fn push_path(mut out: Vec<u8>, path: str) { push_counted(mut out, wide_path(path)) }
+
+priv fn Disposition.number(how: Disposition) -> u32 {
+    match how { .Supersede => 0, .Open => 1, .Create => 2, .OpenOrCreate => 3, .Overwrite => 4, .OverwriteOrCreate => 5 }
+}
+
+/// The class of a change, and its body.
+priv fn FileChange.encode(change: FileChange) -> (u32, Vec<u8>) {
+    let out: Vec<u8> = []
+    match change {
+        .Basic { accessed, written, read_only } => {
+            out.push_u64_le(0)
+            out.push_u64_le(accessed ?? 0)
+            out.push_u64_le(written ?? 0)
+            out.push_u64_le(0)
+            out.push_u32_le(match read_only { .None => 0u32, .Some(true) => ATTRIBUTE_READ_ONLY, .Some(false) => ATTRIBUTE_NORMAL })
+            (4, out)
+        }
+        .Rename { path, replace } => {
+            // Without the NUL at the end, which Windows would take for a part of the name.
+            let wide: Vec<u8> = []
+            push_utf16(mut wide, path)
+            out.push(if replace { 1 } else { 0 })
+            out.push(0)
+            push_counted(mut out, wide)
+            (10, out)
+        }
+        .Delete { yes } => {
+            out.push(if yes { 1 } else { 0 })
+            (13, out)
+        }
+        .Allocation { bytes } => {
+            out.push_u64_le(bytes)
+            (19, out)
+        }
+        .Size { bytes } => {
+            out.push_u64_le(bytes)
+            (20, out)
+        }
+    }
+}
+
+const ATTRIBUTE_NORMAL: u32 = 0x80
+
+/// Reads the answer to `ask`. `.Facts` has only what the query was for: times and attributes, or the size.
+pub fn DriveReply.decode(ask: DriveAsk, status: u32, body: [u8]) -> DriveReply fails { Error } {
+    if status != 0 { return .Failed(failure_of(status)) }
+    let r = Reader.new(body)
+    match ask {
+        .Open { .. } => .Opened { file: r.u32_le()? },
+        .Close | .Change(_) => .Done,
+        .Read { length, .. } => {
+            let bytes = r.counted()?
+            if bytes.len() > length.to_u64() { fail Error.Malformed { part: .Channel } }
+            .Data { bytes: bytes.to_vec() }
+        }
+        .Write { .. } => .Written { length: r.u32_le()? },
+        .Query(what) => {
+            let inner = Reader.new(r.counted()?)
+            .Facts(FileFacts.decode(mut inner, what)?)
+        }
+        .Space => {
+            let inner = Reader.new(r.counted()?)
+            let total = inner.u64_le()?
+            let free = inner.u64_le()?
+            inner.skip(8)?
+            let unit = inner.u32_le()?.to_u64().saturating_mul(inner.u32_le()?.to_u64())
+            .Volume(VolumeFacts { label: "", total: total.saturating_mul(unit), free: free.saturating_mul(unit) })
+        }
+        .List { .. } => {
+            let inner = Reader.new(r.counted()?)
+            inner.skip(8)?
+            let facts = FileFacts.decode_times(mut inner)?
+            facts.size = inner.u64_le()?
+            facts.allocated = inner.u64_le()?
+            facts.set_attributes(inner.u32_le()?)
+            let length = inner.u32_le()?
+            inner.skip(4 + 25)? // extended attributes and the short name
+            .Entry { name: take_entry_name(mut inner, length)?, facts }
+        }
+    }
+}
+
+/// The short name is 24 bytes after its length, and some clients put a byte between the two.
+priv fn take_entry_name(mut r: Reader, length: u32) -> str fails { Error } {
+    if r.remaining() > length.to_u64() { r.skip(r.remaining() - length.to_u64())? }
+    take_path(mut r, length)?
+}
+
+priv fn FileFacts.decode_times(mut r: Reader) -> FileFacts fails { Error } {
+    FileFacts { created: r.u64_le()?, accessed: r.u64_le()?, written: r.u64_le()?, changed: r.u64_le()? }
+}
+
+priv fn FileFacts.set_attributes(mut f: FileFacts, bits: u32) {
+    f.directory = bits & ATTRIBUTE_DIRECTORY != 0
+    f.read_only = bits & ATTRIBUTE_READ_ONLY != 0
+    f.hidden = bits & ATTRIBUTE_HIDDEN != 0
+}
+
+priv fn FileFacts.decode(mut r: Reader, what: FileQuery) -> FileFacts fails { Error } {
+    match what {
+        .Basic => {
+            let facts = FileFacts.decode_times(mut r)?
+            facts.set_attributes(r.u32_le()?)
+            facts
+        }
+        .Standard => {
+            let allocated = r.u64_le()?
+            let size = r.u64_le()?
+            let links = r.u32_le()?
+            let doomed = r.u8()? != 0
+            FileFacts { allocated, size, links, doomed, directory: r.u8()? != 0 }
+        }
+        .AttributeTag => {
+            let facts = FileFacts {}
+            facts.set_attributes(r.u32_le()?)
+            facts
+        }
+    }
+}
+
+priv fn failure_of(status: u32) -> DriveFailure {
+    match status {
+        0x8000_0006 => .NoMoreFiles,
+        0xC000_0008 => .BadHandle,
+        0xC000_000D => .BadRequest,
+        0xC000_0011 => .EndOfFile,
+        0xC000_000F | 0xC000_0034 | 0xC000_0056 => .NoSuchFile,
+        0xC000_0022 | 0xC000_0043 | 0xC000_00A2 | 0xC000_0121 => .Denied,
+        0xC000_0033 => .BadName,
+        0xC000_0035 => .Exists,
+        0xC000_0039 | 0xC000_003A => .NoSuchPath,
+        0xC000_007F => .Full,
+        0xC000_00BA => .IsDirectory,
+        0xC000_00BB | 0xC000_0002 | 0xC000_0010 => .NotSupported,
+        0xC000_00D4 => .OtherVolume,
+        0xC000_0101 => .NotEmpty,
+        0xC000_0103 => .NotDirectory,
+        0xC000_011F => .TooManyFiles,
+        _ => .Other,
+    }
+}

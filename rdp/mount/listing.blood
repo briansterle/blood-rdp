@@ -1,0 +1,83 @@
+/// What is in a folder of the client, and how long ago that was so.
+namespace rdp.mount
+
+/// Most names in a folder. What a client sends beyond that is left out.
+const MOST_NAMES: u64 = 500_000
+
+/// A name in a folder, or one that is not there any more.
+@derive(Eq, Show)
+struct Entry {
+    name: str
+    facts: rdp.FileFacts
+    /// What programs tell files apart by.
+    number: u64
+    /// When this was so, in milliseconds.
+    at: u64
+    is_gone: bool = false
+}
+
+struct Listing {
+    /// In the client's order, and without removing any, so that a place stays what it is.
+    entries: Vec<Entry>
+    places: Map<str, u64>
+    /// How many names there are that differ only in case, which are one name for Windows.
+    folded: Map<str, u64>
+    /// When the client had listed them.
+    at: u64
+}
+
+fn Listing.new(at: u64) -> Listing { Listing { entries: [], places: Map.new(), folded: Map.new(), at } }
+
+/// Adds a name, or replaces what was known of it.
+fn Listing.put(mut l: Listing, move entry: Entry) {
+    let place = l.places.get_cloned(entry.name)
+    let was_there = place is .Some(i) && !l.entries[i].is_gone
+    if was_there != !entry.is_gone {
+        let folded = std.text.lower(entry.name)
+        let others = l.folded.get_cloned(folded) ?? 0
+        l.folded.insert(folded, if entry.is_gone { others - std.num.min(others, 1) } else { others + 1 })
+    }
+    if place is .Some(i) {
+        let number = l.entries[i].number
+        l.entries[i] = Entry { number, ..entry }
+    } else if l.entries.len() < MOST_NAMES {
+        l.places.insert(entry.name.clone(), l.entries.len())
+        l.entries.push(entry)
+    }
+}
+
+/// What is known of a name, which may be that it is gone.
+fn Listing.find(l: Listing, name: str) -> Option<Entry> {
+    let .Some(i) = l.places.get_cloned(name) else { return .None }
+    .Some(Entry { at: std.num.max(l.entries[i].at, l.at), ..l.entries[i].clone() })
+}
+
+/// Whether the client may take `name` for one that is there.
+fn Listing.has_alike(l: Listing, name: str) -> bool { (l.folded.get_cloned(std.text.lower(name)) ?? 0) > 0 }
+
+/// The names of files after `name`, in the client's order.
+fn Listing.files_after(l: Listing, name: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(from) = l.places.get_cloned(name) else { return out }
+    for i in from + 1..l.entries.len() {
+        if out.len() == most { break }
+        let entry = l.entries[i]
+        if !entry.is_gone && !entry.facts.directory { out.push(entry.name.clone()) }
+    }
+    out
+}
+
+/// Whether a name of the client can be shown here. A `\` would be taken for a folder when it is sent back.
+fn is_showable(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && name.len() <= LONGEST_NAME && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+/// Whether every system takes a file by this name.
+fn is_plain(name: str) -> bool {
+    if !is_showable(name) || name.ends_with(".") || name.ends_with(" ") { return false }
+    for byte in std.bytes.of_str(name) { if byte < 32 { return false } }
+    for c in ["<", ">", ":", "\"", "|", "?", "*"] { if name.contains(c) { return false } }
+    let stem = std.text.upper(name.split(".")[0])
+    let is_numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+    !is_numbered && stem != "CON" && stem != "PRN" && stem != "AUX" && stem != "NUL"
+}

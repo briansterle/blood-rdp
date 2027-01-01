@@ -1,0 +1,491 @@
+/// What the client does for the shared folders step by step: listing, and all changes but writing.
+namespace rdp.mount
+
+/// A folder that is being listed.
+struct Scan {
+    folder: u64
+    share: u32
+    path: str
+    file: Option<u32>
+    listing: Listing
+    underway: u64
+    is_over: bool
+    /// Whether nobody has asked for it yet.
+    is_early: bool
+    /// What has changed here since, which the client may have listed before.
+    changes: Vec<Entry>
+}
+
+@derive(Eq, Show)
+enum Reason {
+    /// The kernel waits.
+    Request { id: u64 },
+    /// To see what has become of a file.
+    Probe { folder: u64, name: str },
+    /// A file that programs already believe gone.
+    Removal { folder: u64, name: str },
+    /// The last of a file that was written.
+    Finish { handle: u64 },
+    Nobody,
+}
+
+/// Steps with one file, each of which needs the one before. The file is closed after them, or after the first
+/// one that fails.
+struct Errand {
+    serial: u64
+    share: u32
+    reason: Reason
+    file: Option<u32>
+    steps: std.VecDeque<rdp.DriveAsk>
+    /// Whether the file is another's, who will close it.
+    is_guest: bool
+    /// Whether it is through only when the file is closed.
+    waits_for_close: bool
+    error: Option<u32>
+    is_done: bool
+    facts: Option<rdp.FileFacts>
+    space: Option<(u64, u64)>
+}
+
+fn Errand.new(share: u32, move reason: Reason, steps: [rdp.DriveAsk]) -> Errand {
+    let queue: std.VecDeque<rdp.DriveAsk> = std.VecDeque.new()
+    for step in steps { queue.push_back(step.clone()) }
+    Errand { serial: 0, share, reason, file: .None, steps: queue, is_guest: false, waits_for_close: false, error: .None, is_done: false, facts: .None, space: .None }
+}
+
+enum Progress { New, Underway, Through(Errand) }
+
+/// How far the errand for a question is.
+fn Remote.progress(mut d: Remote, id: u64) -> Progress {
+    let .Some(i) = d.errands.find_index({ errand => errand.reason == .Request { id } }) else { return .New }
+    if !d.errands[i].is_done { return .Underway }
+    if d.errands.try_remove(i) is .Some(errand) { .Through(errand) } else { .New }
+}
+
+fn Remote.start(mut d: Remote, move errand: Errand) {
+    errand.serial = d.fresh_serial()
+    d.errands.push(errand)
+    d.step(d.errands.len() - 1)
+}
+
+/// Takes the next step.
+priv fn Remote.step(mut d: Remote, i: u64) {
+    let (share, serial) = (d.errands[i].share, d.errands[i].serial)
+    if d.errands[i].steps.pop_front() is .Some(ask) {
+        d.ask(share, d.errands[i].file ?? 0, ask, .Errand { serial })
+        return
+    }
+    if d.errands[i].file is .Some(file) && !d.errands[i].is_guest {
+        d.errands[i].file = .None
+        if d.errands[i].waits_for_close {
+            d.ask(share, file, .Close, .Errand { serial })
+            return
+        }
+        d.ask(share, file, .Close, .Nothing)
+    }
+    d.conclude(i)
+}
+
+/// Takes the answer to a step.
+priv fn Remote.take_step(mut d: Remote, serial: u64, move reply: rdp.DriveReply) {
+    let .Some(i) = d.errands.find_index({ errand => errand.serial == serial }) else { return }
+    if d.errands[i].is_done { return }
+    match reply {
+        .Opened { file } => d.errands[i].file = .Some(file),
+        .Facts(facts) => d.errands[i].facts = .Some(facts),
+        .Entry { facts, .. } => d.errands[i].facts = .Some(facts),
+        .Volume(room) => d.errands[i].space = .Some((room.total, room.free)),
+        .Failed(_) => {
+            if d.errands[i].error is .None { d.errands[i].error = .Some(code_of(reply)) }
+            d.errands[i].steps.clear()
+        }
+        _ => {}
+    }
+    d.step(i)
+}
+
+priv fn Remote.conclude(mut d: Remote, i: u64) {
+    d.errands[i].is_done = true
+    if d.errands[i].reason is .Request { .. } { return }
+    let .Some(errand) = d.errands.try_remove(i) else { return }
+    match errand.reason {
+        .Probe { folder, name } => match (errand.facts, errand.error) {
+            (.Some(facts), _) => {
+                let number = d.number_of(folder, name)
+                d.record(folder, Entry { name: name.clone(), facts, number, at: d.now })
+                d.update(folder, name, facts)
+            }
+            (.None, .Some(ENOENT)) => d.lose(folder, name),
+            (.None, error) => d.inodes[folder].refusal = .Some((error ?? EIO, d.now)),
+        },
+        .Removal { folder, .. } => if errand.error is .Some(code) {
+            d.late = .Some(code)
+            d.inodes[folder].sheds = false
+            // It is still there, so what is known is wrong.
+            d.inodes[folder].listing = .None
+        },
+        .Finish { handle } => {
+            let .Some(at) = d.handles.find_index({ one => one.serial == handle }) else { return }
+            let node = d.handles[at].node
+            if errand.facts is .Some(facts) {
+                let ours = d.inodes[node].facts
+                d.note(node, rdp.FileFacts { written: facts.written, read_only: facts.read_only, hidden: facts.hidden, ..ours })
+                if d.inodes[node].looked > 0 { d.answers.push(outdated(node)) }
+            } else if errand.error is .Some(code) && d.handles[at].error is .None && d.handles[at].is_trusted {
+                d.late = .Some(code)
+            }
+            d.drop_handle(at)
+        }
+        .Request { .. } | .Nobody => {}
+    }
+    if errand.reason is .Probe { folder, .. } | .Removal { folder, .. } { d.tidy_left(folder) }
+}
+
+/// The number of a file that may be known already.
+priv fn Remote.number_of(mut d: Remote, folder: u64, name: str) -> u64 {
+    if d.inodes[folder].children.get_cloned(name) is .Some(node) { return d.inodes[node].number }
+    if (d.inodes[folder].listing is .Some(listing)) && listing.find(name) is .Some(entry) && entry.number != 0 { return entry.number }
+    d.fresh_number()
+}
+
+/// Looks for one name, in a folder that has too many to list them all for that.
+fn Remote.probe(mut d: Remote, folder: u64, name: str) {
+    let reason: Reason = .Probe { folder, name: name.clone() }
+    if d.errands.any({ errand => errand.reason == reason }) { return }
+    let steps: Vec<rdp.DriveAsk> = [.Open { path: d.path_of(folder), access: .Look, how: .Open, kind: .Directory }, .List { first: .Some(d.path_in(folder, name)) }]
+    d.start(Errand.new(d.inodes[folder].share, reason, steps))
+}
+
+/// Lists a folder, unless that is going on.
+fn Remote.scan(mut d: Remote, folder: u64, is_early: bool) {
+    if d.scans.any({ scan => scan.folder == folder }) { return }
+    let (share, path) = (d.inodes[folder].share, d.path_of(folder))
+    d.scans.push(Scan { folder, share, path: path.clone(), file: .None, listing: Listing.new(d.now), underway: 0, is_over: false, is_early, changes: [] })
+    d.ask(share, 0, .Open { path, access: .Look, how: .Open, kind: .Directory }, .Scan { folder })
+}
+
+priv fn Remote.take_scan(mut d: Remote, folder: u64, share: u32, move reply: rdp.DriveReply) {
+    let .Some(i) = d.scans.find_index({ scan => scan.folder == folder }) else {
+        if reply is .Opened { file } { d.ask(share, file, .Close, .Nothing) }
+        return
+    }
+    match move reply {
+        .Opened { file } => {
+            d.scans[i].file = .Some(file)
+            d.scans[i].underway = 1
+            let path = d.scans[i].path.clone()
+            d.ask(share, file, .List { first: .Some(if path == "\\" { "\\*" } else { "$path\\*" }) }, .Scan { folder })
+            return
+        }
+        .Entry { name, facts } => {
+            d.scans[i].underway -= 1
+            if is_showable(name) {
+                let number = d.number_of(folder, name)
+                d.scans[i].listing.put(Entry { name, facts, number, at: 0 })
+            }
+        }
+        // That is how the list ends, also if there is nothing in it.
+        .Failed(.NoMoreFiles) => {
+            d.scans[i].underway -= 1
+            d.scans[i].is_over = true
+        }
+        .Failed(.NoSuchFile) if d.scans[i].file is .Some(_) => {
+            d.scans[i].underway -= 1
+            d.scans[i].is_over = true
+        }
+        other => {
+            let code = code_of(other)
+            d.inodes[folder].refusal = .Some((if code == EISDIR { ENOTDIR } else { code }, d.now))
+            if d.scans[i].file is .Some(file) { d.ask(share, file, .Close, .Nothing) }
+            let _ = d.scans.try_remove(i)
+            d.tidy_left(folder)
+            return
+        }
+    }
+    if (d.scans[i].file is .Some(file)) && d.scans[i].is_over && d.scans[i].underway == 0 {
+        d.ask(share, file, .Close, .Nothing)
+        d.install(i)
+    }
+}
+
+/// Asks for more names in the folders that are being listed: twice as many each time. To be called when all
+/// answers were taken, as the last one may say that there are no more.
+fn Remote.scan_on(mut d: Remote) {
+    for i in 0..d.scans.len() {
+        let (folder, share) = (d.scans[i].folder, d.scans[i].share)
+        let .Some(file) = d.scans[i].file else { continue }
+        let size = d.scans[i].listing.entries.len()
+        // The first answer comes alone, as it takes the pattern, which the others need.
+        if d.scans[i].is_over || size == 0 && d.scans[i].underway > 0 { continue }
+        let most = std.num.min(FIRST_LISTING + size, MOST_LISTING)
+        while d.scans[i].underway < most && (d.scans[i].underway == 0 || d.asked.len() < MOST_ASKED) {
+            d.scans[i].underway += 1
+            d.ask(share, file, .List { first: .None }, .Scan { folder })
+        }
+    }
+}
+
+/// Replaces what was known of a folder by what the client has listed.
+priv fn Remote.install(mut d: Remote, i: u64) {
+    let .Some(scan) = d.scans.try_remove(i) else { return }
+    let Scan { folder, listing, changes, is_early, .. } = move scan
+    for change in move changes { listing.put(change) }
+    let names = d.inodes[folder].children.keys()
+    for name in names {
+        let .Some(node) = d.inodes[folder].children.get_cloned(name) else { continue }
+        // What is being written here is newer than what the client has.
+        if d.handles.any({ handle => handle.node == node && handle.writes }) {
+            let one = d.inodes[node]
+            listing.put(Entry { name: name.clone(), facts: one.facts, number: one.number, at: d.now })
+            continue
+        }
+        match listing.find(name) {
+            .Some(entry) if !entry.is_gone => d.update(folder, name, entry.facts),
+            _ => d.lose(folder, name),
+        }
+    }
+    let size = listing.entries.len()
+    if d.inodes[folder].listing is .Some(old) { d.known -= std.num.min(d.known, old.entries.len()) }
+    if d.known + size > MOST_KNOWN {
+        for node in ROOT + 1..d.inodes.len() { d.inodes[node].listing = .None }
+        d.known = 0
+    }
+    d.known += size
+    listing.at = d.now
+    d.inodes[folder].listing = .Some(listing)
+    d.inodes[folder].refusal = .None
+    if is_early {
+        d.ahead.push(folder)
+        d.hurry()
+    }
+    d.tidy_left(folder)
+}
+
+/// Takes what the client said.
+fn Remote.answer(mut d: Remote, device: u32, question: u32, status: u32, body: [u8]) {
+    let .Some(asked) = d.asked.remove(question) else { return }
+    if asked.share != device {
+        d.asked.insert(question, asked)
+        return
+    }
+    let took = d.now - std.num.min(d.now, asked.at)
+    // Without its body, an answer says no more than that it failed.
+    let reply: rdp.DriveReply = rdp.DriveReply.decode(asked.ask, status, body) catch { _ => .Failed(.Other) }
+    match asked.purpose {
+        .Nothing => {}
+        .Scan { folder } => d.take_scan(folder, device, move reply),
+        .Open { handle } => d.take_open(handle, device, reply),
+        .Chunk { handle } => {
+            d.reading.answered(asked.bytes, took, d.now)
+            d.take_chunk(handle, question, reply)
+        }
+        .Written { handle } => {
+            d.writing -= std.num.min(d.writing, asked.bytes)
+            d.take_written(handle, asked.bytes, reply)
+        }
+        .Errand { serial } => d.take_step(serial, move reply),
+    }
+}
+
+/// Takes news of the client's folders.
+pub fn Remote.hear(mut d: Remote, news: rdp.HostNews) {
+    match news {
+        .Added { device, name } => d.add(device, name),
+        .Gone { device } => d.remove(device),
+        .Answered { device, question, status, body } => d.answer(device, question, status, body),
+    }
+}
+
+/// The error that programs see.
+fn code_of(reply: rdp.DriveReply) -> u32 {
+    let .Failed(why) = reply else { return EIO }
+    match why {
+        .NoSuchFile | .NoSuchPath | .NoMoreFiles => ENOENT,
+        .Exists => EEXIST,
+        .Denied => EACCES,
+        .NotEmpty => ENOTEMPTY,
+        .IsDirectory => EISDIR,
+        .NotDirectory => ENOTDIR,
+        .Full => ENOSPC,
+        .TooManyFiles => EMFILE,
+        .BadName | .BadRequest => EINVAL,
+        .OtherVolume => EXDEV,
+        .NotSupported => EOPNOTSUPP,
+        .BadHandle | .EndOfFile | .Other => EIO,
+    }
+}
+
+fn Remote.make_folder(mut d: Remote, request: Request, name: str) -> Option<Vec<u8>> fails { Refusal } {
+    let folder = request.node
+    if folder == ROOT { fail Refusal { code: EACCES } }
+    if !is_showable(name) { fail Refusal { code: EINVAL } }
+    let share = d.inodes[folder].share
+    let path = d.path_in(folder, name)
+    match d.progress(request.id) {
+        .New => {
+            if d.is_busy_name(folder, name) { return .None }
+            d.start(Errand.new(share, .Request { id: request.id }, [.Open { path, access: .Look, how: .Create, kind: .Directory }]))
+            .None
+        }
+        .Underway => .None,
+        .Through(errand) => {
+            if errand.error is .Some(code) { fail Refusal { code } }
+            let node = d.appear(folder, name, rdp.FileFacts { directory: true, written: d.wall })
+            // Nothing is in it, so nobody has to ask.
+            d.inodes[node].listing = .Some(Listing.new(d.now))
+            d.inodes[node].takes = true
+            d.inodes[node].sheds = true
+            .Some(found(request, d.look_of(node)))
+        }
+    }
+}
+
+/// Removes a file or an empty folder.
+fn Remote.discard(mut d: Remote, request: Request, name: str, is_folder: bool) -> Option<Vec<u8>> fails { Refusal } {
+    let folder = request.node
+    if folder == ROOT { fail Refusal { code: EACCES } }
+    match d.progress(request.id) {
+        .Underway => return .None,
+        .Through(errand) => {
+            if errand.error is .Some(code) { fail Refusal { code } }
+            d.lose(folder, name)
+            d.inodes[folder].sheds = true
+            return .Some(done(request.id))
+        }
+        .New => {}
+    }
+    d.confess()?
+    let .Some(entry) = d.seek(folder, name)? else { return .None }
+    if entry.is_gone { fail Refusal { code: ENOENT } }
+    if d.is_busy_name(folder, name) { return .None }
+    let is_trusted = d.inodes[folder].sheds && !is_folder && d.can_trust()
+    let reason: Reason = if is_trusted { .Removal { folder, name: name.clone() } } else { .Request { id: request.id } }
+    let path = d.path_in(folder, name)
+    let kind: rdp.FileKind = if is_folder { .Directory } else { .File }
+    // Windows does not remove files that are read-only. FreeRDP also keeps that in an attribute of the file, which
+    // it can only change once the file is writable, so it has to be told twice.
+    let unlock: rdp.DriveAsk = .Change(.Basic { accessed: .None, written: .None, read_only: .Some(false) })
+    let steps: Vec<rdp.DriveAsk> = if entry.facts.read_only && !is_folder {
+        [.Open { path, access: .Unlock, how: .Open, kind }, unlock.clone(), unlock, .Change(.Delete { yes: true })]
+    } else {
+        [.Open { path, access: .Remove, how: .Open, kind }, .Change(.Delete { yes: true })]
+    }
+    let errand = Errand.new(d.inodes[folder].share, reason, steps)
+    errand.waits_for_close = true
+    d.start(errand)
+    if !is_trusted { return .None }
+    d.lose(folder, name)
+    .Some(done(request.id))
+}
+
+/// Moves something, and replaces what has that name unless the flags forbid it.
+fn Remote.rename(mut d: Remote, request: Request, name: str, folder: u64, to: str, flags: u32) -> Option<Vec<u8>> fails { Refusal } {
+    let old = request.node
+    if folder >= d.inodes.len() { fail Refusal { code: ESTALE } }
+    if old == ROOT || folder == ROOT { fail Refusal { code: EACCES } }
+    if d.inodes[old].share != d.inodes[folder].share { fail Refusal { code: EXDEV } }
+    if flags > 1 || !is_showable(to) { fail Refusal { code: EINVAL } }
+    match d.progress(request.id) {
+        .Underway => return .None,
+        .Through(errand) => {
+            if errand.error is .Some(code) { fail Refusal { code } }
+            d.move_name(old, name, folder, to)
+            return .Some(done(request.id))
+        }
+        .New => {}
+    }
+    d.confess()?
+    let .Some(entry) = d.seek(old, name)? else { return .None }
+    if entry.is_gone { fail Refusal { code: ENOENT } }
+    if d.is_busy_name(old, name) || d.is_busy_name(folder, to) { return .None }
+    let steps: Vec<rdp.DriveAsk> = [
+        .Open { path: d.path_in(old, name), access: .Remove, how: .Open, kind: if entry.facts.directory { .Directory } else { .Any } },
+        .Change(.Rename { path: d.path_in(folder, to), replace: flags == 0 }),
+    ]
+    let errand = Errand.new(d.inodes[old].share, .Request { id: request.id }, steps)
+    errand.waits_for_close = true
+    d.start(errand)
+    .None
+}
+
+priv fn Remote.move_name(mut d: Remote, old: u64, name: str, folder: u64, to: str) {
+    let moved = d.inodes[old].children.get_cloned(name)
+    let entry: Option<Entry> = if d.inodes[old].listing is .Some(listing) { listing.find(name) } else { .None }
+    if old == folder && name == to { return }
+    d.lose(folder, to)
+    d.record(old, missing(name, d.now))
+    let _ = d.inodes[old].children.remove(name)
+    if moved is .Some(node) {
+        d.inodes[old].inside -= std.num.min(d.inodes[old].inside, 1)
+        d.inodes[folder].inside += 1
+        d.inodes[node].parent = folder
+        d.inodes[node].name = to.clone()
+        d.inodes[folder].children.insert(to.clone(), node)
+        d.note(node, d.inodes[node].facts)
+    } else if entry is .Some(known) {
+        d.record(folder, Entry { name: to.clone(), at: d.now, ..known })
+    }
+}
+
+/// Changes size, times or rights.
+fn Remote.adjust(mut d: Remote, request: Request, a: Adjustment) -> Option<Vec<u8>> fails { Refusal } {
+    let node = request.node
+    if (a.user is .Some(user)) && user != request.user || (a.group is .Some(group)) && group != request.group { fail Refusal { code: EPERM } }
+    let facts = d.inodes[node].facts
+    let accessed = d.ticks(a.accessed)
+    let written = d.ticks(a.written)
+    // Of the rights, the client knows only whether a file may be written to.
+    let read_only: Option<bool> = if (a.mode is .Some(mode)) && !facts.directory && (mode & 0o200 == 0) != facts.read_only { .Some(!facts.read_only) } else { .None }
+    let has_times = accessed is .Some(_) || written is .Some(_)
+    if a.size is .None && !has_times && read_only is .None { return .Some(seen(request, d.look_of(node))) }
+    if node == ROOT || d.inodes[node].parent == ROOT { fail Refusal { code: EPERM } }
+    let after = rdp.FileFacts { size: a.size ?? facts.size, written: written ?? (if a.size is .Some(_) { d.wall } else { facts.written }), read_only: read_only ?? facts.read_only, ..facts }
+
+    match d.progress(request.id) {
+        .Underway => return .None,
+        .Through(errand) => {
+            // Some clients cannot set the times of folders, which is no reason to stop a copy.
+            if errand.error is .Some(code) && !facts.directory { fail Refusal { code } }
+            d.chunks.retain({ chunk => chunk.node != node })
+            d.note(node, after)
+            return .Some(seen(request, d.look_of(node)))
+        }
+        .New => {}
+    }
+    let writer = d.handles.find_index({ handle => handle.node == node && handle.writes && !handle.is_finishing && !(handle.stage is .Failed { .. }) })
+    let steps: Vec<rdp.DriveAsk> = []
+    if a.size is .Some(bytes) { steps.push(.Change(.Size { bytes })) }
+    if writer is .Some(i) && a.size is .None {
+        // Writing would change the times again, so that they come last.
+        if accessed is .Some(_) { d.handles[i].accessed = accessed }
+        if written is .Some(_) { d.handles[i].written = written }
+        if read_only is .Some(_) { d.handles[i].read_only = read_only }
+        d.note(node, after)
+        return .Some(seen(request, d.look_of(node)))
+    }
+    // FreeRDP makes a file writable if nothing is said about that.
+    let stays: Option<bool> = if facts.read_only { .Some(true) } else { .None }
+    if has_times || read_only is .Some(_) { steps.push(.Change(.Basic { accessed, written, read_only: if read_only is .Some(_) { read_only } else { stays } })) }
+    let errand = Errand.new(d.inodes[node].share, .Request { id: request.id }, [])
+    if writer is .Some(i) {
+        let .Open { file } = d.handles[i].stage else { return .None }
+        if d.handles[i].is_unwritten() { return .None }
+        errand.file = .Some(file)
+        errand.is_guest = true
+    } else {
+        if d.is_busy(node) { return .None }
+        let kind: rdp.FileKind = if facts.directory { .Directory } else { .File }
+        errand.steps.push_back(.Open { path: d.path_of(node), access: if a.size is .Some(_) { .Write } else { .Adjust }, how: .Open, kind })
+    }
+    for step in move steps { errand.steps.push_back(step) }
+    d.start(errand)
+    .None
+}
+
+priv fn Remote.ticks(d: Remote, moment: Option<Moment>) -> Option<u64> {
+    match moment {
+        .Some(.Now) => .Some(d.wall),
+        .Some(.At { ticks }) => .Some(ticks),
+        .None => .None,
+    }
+}

@@ -1,0 +1,47 @@
+namespace rdp.server
+
+const SHARED: rdp.ChannelId = rdp.ChannelId { raw: 1006 }
+
+/// A part of a message as it comes over the channel.
+priv fn whole(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(message.len().to_u32())
+    out.push_u32_le(3)
+    out.push_bytes(message)
+    out
+}
+
+priv fn announced() -> Vec<u8> {
+    let list = b"rDAD\x01\x00\x00\x00".to_vec()
+    list.push_bytes(b"\x08\x00\x00\x00\x05\x00\x00\x00work\x00\x00\x00\x00\x00\x00\x00\x00")
+    list
+}
+
+test "a client without the channel has no folders" {
+    let f = Folders.new([rdp.Channel { name: "cliprdr", id: SHARED }])
+    f.ask([1, 2, 3])
+    assert !f.is_sending()
+}
+
+test "a client that breaks the protocol loses its folders once" {
+    let f = Folders.new([rdp.Channel { name: rdp.DRIVE_CHANNEL, id: SHARED }])
+    assert f.is_sending()
+    f.receive(whole(announced()))
+    assert f.news == [.Added { device: 5, name: "work" }]
+    f.news.clear()
+    for _ in 0..2 { f.receive(b"nonsense") }
+    assert f.news == [.Gone { device: 5 }]
+    f.ask(Vec.filled(100, 1))
+    assert !f.is_sending()
+}
+
+test "questions overtake what is written" {
+    let f = Folders.new([rdp.Channel { name: rdp.DRIVE_CHANNEL, id: SHARED }])
+    let from = rdp.Sender { side: .Server, user: rdp.UserId(1002) }
+    let wire: Vec<u8> = []
+    f.ask(Vec.filled(60_000, 7))
+    f.ask(Vec.filled(20, 9))
+    assert f.push_piece(from, false, mut wire) == 0 // the greeting and the question
+    assert f.questions.is_empty() && f.is_sending()
+    assert f.push_piece(from, true, mut wire) > 0
+}

@@ -1,0 +1,101 @@
+namespace rdp
+
+/// Whether the client's side reads `expected` from a question.
+priv fn means(ask: DriveAsk, expected: DriveAction) -> bool fails { Error } {
+    let message = ask.encode(3, 7, 99)
+    let request = DriveRequest.decode(message)?
+    (request.device, request.file) == (3, 7) && request.action == expected
+}
+
+/// What the server's side makes of the client's answer.
+priv fn answered(ask: DriveAsk, reply: DriveReply) -> DriveReply fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let message = ask.encode(3, 7, 99)
+    let news = hear_drives(DriveRequest.decode(message)?.answer(reply), mut out)?
+    assert out.is_empty()
+    let .Answered { device: 3, question: 99, status, body } = news[0] else { return .Done }
+    DriveReply.decode(ask, status, body)?
+}
+
+test "both sides of the handshake agree on the folders" {
+    let client = Drives.new(["work", "C:"], "pc")
+    let to_server: Vec<Vec<u8>> = []
+    let to_client: Vec<Vec<u8>> = [greet_drives(7)]
+    let news: Vec<HostNews> = []
+    for _ in 0..8 {
+        for message in std.mem.take(mut to_client) { let _ = client.receive(message, mut to_server)? }
+        for message in std.mem.take(mut to_server) { news.append_move(hear_drives(message, mut to_client)?) }
+    }
+    assert news == [.Added { device: 1, name: "work" }, .Added { device: 2, name: "C_" }]
+}
+
+test "names are wide or not, and devices that are no folders are turned down" {
+    let list: Vec<u8> = b"rDAD\x03\x00\x00\x00".to_vec()
+    list.push_bytes(b"\x08\x00\x00\x00\x01\x00\x00\x00C:\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    list.push_bytes(b"\x04\x00\x00\x00\x02\x00\x00\x00PRN1\x00\x00\x00\x00\x02\x00\x00\x00xy")
+    list.push_bytes(b"\x08\x00\x00\x00\x03\x00\x00\x00D_\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00D\x00\xE4\x00:\x00\x00\x00")
+    let out: Vec<Vec<u8>> = []
+    assert hear_drives(list, mut out)? == [.Added { device: 1, name: "C" }, .Added { device: 3, name: "Dä" }]
+    assert out.len() == 3
+    assert out[0] == b"rDrd\x01\x00\x00\x00\x00\x00\x00\x00"
+    assert out[1] == b"rDrd\x02\x00\x00\x00\xBB\x00\x00\xC0"
+    assert hear_drives(b"rDMD\x01\x00\x00\x00\x03\x00\x00\x00", mut out)? == [.Gone { device: 3 }]
+}
+
+test "the client understands every question" {
+    assert means(.Open { path: "\\a\\b.txt", access: .Both, how: .OpenOrCreate, kind: .File }, .Open(DriveOpen { path: "\\a\\b.txt", reads: true, writes: true, probes: false, how: .OpenOrCreate, kind: .File, delete_on_close: false }))?
+    assert means(.Open { path: "\\", access: .Look, how: .Open, kind: .Directory }, .Open(DriveOpen { path: "\\", reads: true, writes: false, probes: false, how: .Open, kind: .Directory, delete_on_close: false }))?
+    assert means(.Close, .Close)?
+    assert means(.Read { offset: 5_000_000_000, length: 70 }, .Read { offset: 5_000_000_000, length: 70 })?
+    assert means(.Write { offset: 9, data: b"hello".to_vec() }, .Write { offset: 9, data: b"hello" })?
+    assert means(.Query(.Standard), .Query(.Standard))?
+    assert means(.Space, .QueryVolume(.FullSize))?
+    assert means(.List { first: .Some("\\a\\*") }, .List { layout: .BothDirectory, pattern: .Some("\\a\\*") })?
+    assert means(.List { first: .None }, .List { layout: .BothDirectory, pattern: .None })?
+    let changes: Vec<FileChange> = [
+        .Basic { accessed: .None, written: .Some(77), read_only: .Some(true) },
+        .Basic { accessed: .Some(5), written: .None, read_only: .None },
+        .Rename { path: "\\a\\ü", replace: true },
+        .Delete { yes: true },
+        .Size { bytes: 12 },
+    ]
+    for change in changes { assert means(.Change(change.clone()), .Change(change.clone()))? }
+}
+
+test "the server understands every answer" {
+    let facts = FileFacts { size: 1234, allocated: 4096, created: 1, accessed: 2, written: 3, changed: 4, directory: false, read_only: true }
+    assert answered(.List { first: .None }, .Entry { name: "ein Bär.txt", facts })? == .Entry { name: "ein Bär.txt", facts }
+    assert answered(.Query(.Basic), .Facts(facts))? == .Facts(FileFacts { size: 0, allocated: 0, ..facts })
+    assert answered(.Query(.Standard), .Facts(facts))? == .Facts(FileFacts { size: 1234, allocated: 4096 })
+    assert answered(.Open { path: "\\", access: .Look, how: .Open, kind: .Any }, .Opened { file: 12 })? == .Opened { file: 12 }
+    assert answered(.Read { offset: 0, length: 4 }, .Data { bytes: b"abcd".to_vec() })? == .Data { bytes: b"abcd".to_vec() }
+    assert answered(.Write { offset: 0, data: b"ab".to_vec() }, .Written { length: 2 })? == .Written { length: 2 }
+    assert answered(.Change(.Delete { yes: true }), .Done)? == .Done
+    let .Volume(room) = answered(.Space, .Volume(VolumeFacts { label: "x", total: 8192, free: 4096 }))? else { return assert false }
+    assert (room.total, room.free) == (8192, 4096)
+    for why in [DriveFailure.NoMoreFiles, .NoSuchFile, .NoSuchPath, .Exists, .Denied, .NotEmpty, .Full] {
+        assert answered(.Close, .Failed(why))? == .Failed(why)
+    }
+}
+
+test "a name in a list is right with a byte of padding before the short one too" {
+    let body: Vec<u8> = []
+    body.resize_u8(4 + 8 + 48, 0)
+    body.push_bytes(b"\x10\x00\x00\x00\x04\x00\x00\x00")
+    body.resize_u8(body.len() + 4 + 26, 0)
+    body.push_bytes(b"a\x00b\x00")
+    let length = body.len().to_u8() - 4
+    body[0] = length
+    let .Entry { name, facts } = DriveReply.decode(.List { first: .None }, 0, body)? else { return assert false }
+    assert name == "ab" && facts.directory
+}
+
+test "nothing that a client says about its folders traps" (seed: u64, mut tape: std.Tape) {
+    let kinds: Vec<[u8]> = [b"rDCC", b"rDNC", b"rDPC", b"rDAD", b"rDMD", b"rDCI"]
+    let message = kinds[tape.pick(kinds.len())].to_vec()
+    for _ in 0..tape.pick(120) { message.push(if tape.pick(3) == 0 { tape.pick(256).to_u8() } else { tape.pick(4).to_u8() }) }
+    let out: Vec<Vec<u8>> = []
+    let _ = try hear_drives(message, mut out)
+    let asks: Vec<DriveAsk> = [.Close, .Space, .Query(.Basic), .Query(.Standard), .List { first: .None }, .Read { offset: 0, length: 9 }, .Write { offset: 0, data: [] }]
+    for ask in asks { let _ = try DriveReply.decode(ask, 0, message) }
+}

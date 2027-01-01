@@ -1,0 +1,36 @@
+namespace rdp.mount
+
+const LEAST_WINDOW: u64 = 128 * 1024
+const MOST_WINDOW: u64 = 8 * 1024 * 1024
+
+/// How long answers may wait behind each other in the network, in milliseconds.
+const QUEUE_MS: u64 = 40
+
+/// How many bytes to have under way: enough that the network is never idle, and not so many that they wait
+/// in it, as the client's input would wait behind them.
+@derive(Copy, Eq, Show)
+struct Window {
+    size: u64 = LEAST_WINDOW
+    underway: u64 = 0
+    /// The shortest time that an answer took.
+    least: u64 = 1_000_000
+    /// It does not shrink again before this.
+    settles_at: u64 = 0
+}
+
+fn Window.is_open(w: Window) -> bool { w.underway < w.size }
+
+fn Window.sent(mut w: Window, bytes: u64) { w.underway += bytes }
+
+/// Notes an answer about `bytes` that took so many milliseconds.
+fn Window.answered(mut w: Window, bytes: u64, took: u64, now: u64) {
+    let was_used = w.underway * 2 >= w.size
+    w.underway -= std.num.min(w.underway, bytes)
+    w.least = std.num.min(w.least, took)
+    if took <= w.least + QUEUE_MS {
+        if was_used { w.size = std.num.min(w.size + bytes, MOST_WINDOW) }
+    } else if now >= w.settles_at {
+        w.size = std.num.max(w.size / 4 * 3, LEAST_WINDOW)
+        w.settles_at = now + took
+    }
+}

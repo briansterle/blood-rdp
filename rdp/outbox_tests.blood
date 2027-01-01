@@ -34,6 +34,21 @@ test "large messages leave in pieces and in order" {
     assert joined(wire)? == messages
 }
 
+test "what is urgent goes between large messages, and not into one" {
+    let (urgent, load) = (Outbox.new(), Outbox.new())
+    for i in 1..4u8 { load.push(Vec.filled(40_000, i)) }
+    let wire: Vec<u8> = []
+    assert push_lanes(mut urgent, mut load, sender(), CHANNEL, false, mut wire) == 0
+    assert wire.is_empty()
+    assert push_lanes(mut urgent, mut load, sender(), CHANNEL, true, mut wire) >= PIECE_BYTES
+    urgent.push(Vec.filled(9, 8))
+    urgent.push(Vec.filled(9, 9))
+    // The message that is half sent has to end first, however busy the network is.
+    while !urgent.is_empty() { let _ = push_lanes(mut urgent, mut load, sender(), CHANNEL, false, mut wire) }
+    while !load.is_empty() { let _ = push_lanes(mut urgent, mut load, sender(), CHANNEL, true, mut wire) }
+    assert joined(wire)? == [Vec.filled(40_000, 1), Vec.filled(9, 8), Vec.filled(9, 9), Vec.filled(40_000, 2), Vec.filled(40_000, 3)]
+}
+
 test "only a message that is half sent survives a cut" {
     let box = Outbox.new()
     box.push(Vec.filled(50_000, 1))

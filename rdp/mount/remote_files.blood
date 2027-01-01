@@ -1,0 +1,526 @@
+/// Open files in the folders of the client.
+namespace rdp.mount
+
+/// How much of a file is asked for or sent at a time.
+const PIECE: u64 = 64 * 1024
+
+/// Most pieces to hold for programs that read here and there.
+const MOST_CHUNKS: u64 = 256
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    Opening,
+    Open { file: u32 },
+    /// The client was not asked, as all that is in it is here.
+    Shut,
+    Failed { code: u32 },
+}
+
+struct Piece { offset: u64, bytes: Vec<u8> }
+
+struct OpenFile {
+    serial: u64
+    node: u64
+    share: u32
+    stage: Stage
+    /// The question that is answered when it is open, if the kernel waits for that.
+    opener: u64
+    /// Where it is, for a file that gets its inode when it is there.
+    place: (u64, str)
+    /// Whether it makes a file that programs already believe in.
+    is_hopeful: bool = false
+    writes: bool
+    /// When the client was asked to open it.
+    begun: u64 = 0
+    /// Opened before a program wants it.
+    is_early: bool = false
+    is_released: bool = false
+    /// How far it was read, and since where without a leap.
+    next: u64 = 0
+    from: u64 = 0
+    /// What is written and not yet sent, and how many bytes were sent and not yet confirmed.
+    queue: std.VecDeque<Piece>
+    underway: u64 = 0
+    total: u64 = 0
+    /// Why not everything that was written arrived.
+    error: Option<u32> = .None
+    /// Whether a program was told that all is well before it was.
+    is_trusted: bool = false
+    /// What to set when everything is written.
+    accessed: Option<u64> = .None
+    written: Option<u64> = .None
+    read_only: Option<bool> = .None
+    is_finishing: bool = false
+}
+
+fn OpenFile.new(serial: u64, node: u64, share: u32, opener: u64, writes: bool) -> OpenFile {
+    OpenFile { serial, node, share, stage: .Opening, opener, place: (0, ""), writes, queue: std.VecDeque.new() }
+}
+
+/// Whether something that was written has not arrived yet.
+fn OpenFile.is_unwritten(h: OpenFile) -> bool { h.underway > 0 || !h.queue.is_empty() }
+
+/// Whether the client has yet to hear something that others depend on.
+fn OpenFile.is_busy(h: OpenFile) -> bool { h.writes && (h.is_released || h.stage == .Opening || h.is_unwritten()) }
+
+@derive(Copy, Eq, Show)
+enum Arrival { Coming { question: u32 }, Here, Failed { code: u32 } }
+
+/// A piece of a file that is here or on its way.
+struct Fetched {
+    share: u32
+    node: u64
+    offset: u64
+    length: u64
+    bytes: Vec<u8>
+    arrival: Arrival
+    /// When it was asked for, if that was before anybody wanted it.
+    early: Option<u64>
+}
+
+priv fn Remote.handle(d: Remote, serial: u64) -> u64 fails { Refusal } {
+    let .Some(i) = d.handles.find_index({ handle => handle.serial == serial }) else { fail Refusal { code: EBADF } }
+    i
+}
+
+/// What came of opening a file for this question, if that was begun: the handle once it is open.
+priv fn Remote.opened_for(mut d: Remote, request: Request) -> Option<Option<u64>> fails { Refusal } {
+    let .Some(i) = d.handles.find_index({ handle => handle.opener == request.id }) else { return .None }
+    match d.handles[i].stage {
+        .Opening => .Some(.None),
+        .Failed { code } => {
+            d.drop_handle(i)
+            fail Refusal { code }
+        }
+        .Open { .. } | .Shut => {
+            d.handles[i].opener = 0
+            .Some(.Some(i))
+        }
+    }
+}
+
+fn Remote.drop_handle(mut d: Remote, i: u64) {
+    let .Some(handle) = d.handles.try_remove(i) else { return }
+    d.forgive(handle)
+    if handle.node != 0 { d.tidy(handle.node) }
+}
+
+/// What a handle had yet to send is no longer held.
+priv fn Remote.forgive(mut d: Remote, handle: OpenFile) {
+    let bytes = handle.underway
+    for i in 0..handle.queue.len() { if handle.queue.get(i) is .Some(piece) { bytes += piece.bytes.len() } }
+    d.held -= std.num.min(d.held, bytes)
+}
+
+fn Remote.fail_handle(mut d: Remote, i: u64, code: u32) {
+    d.forgive(d.handles[i])
+    d.handles[i].queue.clear()
+    d.handles[i].underway = 0
+    d.handles[i].stage = .Failed { code }
+    d.handles[i].is_finishing = false
+}
+
+fn Remote.open(mut d: Remote, request: Request, flags: u32) -> Option<Vec<u8>> fails { Refusal } {
+    let node = request.node
+    if d.opened_for(request)? is .Some(progress) {
+        let .Some(i) = progress else { return .None }
+        // The size may have been old, and the kernel reads no further than that.
+        let since = d.handles[i].begun
+        if (try d.is_known(node, since - std.num.min(since, FRESH_MS))) is .Ok(false) {
+            d.handles[i].opener = request.id
+            return .None
+        }
+        return .Some(opened(request.id, d.handles[i].serial))
+    }
+    if d.inodes[node].facts.directory { fail Refusal { code: EISDIR } }
+    if d.is_busy(node) { return .None }
+    let empties = flags & EMPTIES != 0
+    let access: rdp.Access = match flags & ACCESS_MODE {
+        WRITE_ONLY => .Write,
+        READ_AND_WRITE => .Both,
+        _ => if empties { .Both } else { .Read },
+    }
+    if access == .Read {
+        d.look_ahead(node)
+        if d.handles.find_index({ handle => handle.node == node && handle.is_early }) is .Some(i) {
+            d.handles[i].is_early = false
+            d.handles[i].opener = request.id
+            return d.open(request, flags)?
+        }
+        if d.has_all(node) {
+            for i in 0..d.chunks.len() { if d.chunks[i].node == node { d.chunks[i].early = .None } }
+            let handle = OpenFile.new(d.fresh_serial(), node, d.inodes[node].share, 0, false)
+            handle.stage = .Shut
+            let serial = handle.serial
+            d.handles.push(handle)
+            return .Some(opened(request.id, serial))
+        }
+    }
+    // By the time it is open, it will be known whether it has changed.
+    let _ = try d.is_known(node, 0)
+    d.open_handle(OpenFile.new(d.fresh_serial(), node, d.inodes[node].share, request.id, access != .Read), d.path_of(node), access, if empties { .Overwrite } else { .Open })
+    if empties {
+        d.chunks.retain({ chunk => chunk.node != node })
+        d.note(node, rdp.FileFacts { size: 0, allocated: 0, written: d.wall, ..d.inodes[node].facts })
+    }
+    .None
+}
+
+priv fn Remote.open_handle(mut d: Remote, move handle: OpenFile, path: str, access: rdp.Access, how: rdp.Disposition) {
+    let (share, serial) = (handle.share, handle.serial)
+    handle.begun = d.now
+    d.handles.push(handle)
+    d.ask(share, 0, .Open { path: path.clone(), access, how, kind: .File }, .Open { handle: serial })
+}
+
+/// Fetches the small files that follow one that is opened, if programs have been opening one after the other.
+priv fn Remote.look_ahead(mut d: Remote, node: u64) {
+    let (folder, name) = (d.inodes[node].parent, d.inodes[node].name.clone())
+    let soon: Vec<str> = []
+    let in_row = false
+    if d.inodes[folder].listing is .Some(listing) {
+        in_row = d.last_opened.0 == folder && listing.files_after(d.last_opened.1, 1) == [name.clone()]
+        d.row = if in_row { std.num.min(d.row * 2 + 1, MAX_FILES_AHEAD) } else { 0 }
+        soon = listing.files_after(name, d.row)
+    }
+    d.last_opened = (folder, name)
+    let bytes: u64 = 0
+    for next in soon {
+        let .Some(listing) = d.inodes[folder].listing else { return }
+        let .Some(entry) = listing.find(next) else { continue }
+        if entry.facts.size == 0 || entry.facts.size > PIECE { continue }
+        bytes += entry.facts.size
+        if bytes > MAX_BYTES_AHEAD { return }
+        let child = d.child(folder, entry)
+        if d.handles.any({ handle => handle.node == child }) || d.chunks.any({ chunk => chunk.node == child }) { continue }
+        let handle = OpenFile.new(d.fresh_serial(), child, d.inodes[child].share, 0, false)
+        handle.is_early = true
+        d.open_handle(handle, d.path_of(child), .Read, .Open)
+    }
+}
+
+/// Whether everything that is in a file is here, and new.
+priv fn Remote.has_all(d: Remote, node: u64) -> bool {
+    let size = d.inodes[node].facts.size
+    size <= PIECE && d.chunks.any({ chunk => chunk.node == node && chunk.offset == 0 && chunk.arrival == .Here && chunk.length == size && d.now <= (chunk.early ?? 0) + FRESH_MS })
+}
+
+fn Remote.create(mut d: Remote, request: Request, name: str, flags: u32) -> Option<Vec<u8>> fails { Refusal } {
+    let folder = request.node
+    if d.opened_for(request)? is .Some(progress) {
+        let .Some(i) = progress else { return .None }
+        d.inodes[folder].takes = true
+        let node = d.appear(folder, name, rdp.FileFacts { written: d.wall })
+        d.handles[i].node = node
+        return .Some(created(request, d.look_of(node), d.handles[i].serial))
+    }
+    if folder == ROOT { fail Refusal { code: EACCES } }
+    if !is_showable(name) { fail Refusal { code: EINVAL } }
+    d.confess()?
+    let .Some(entry) = d.seek(folder, name)? else { return .None }
+    if d.is_busy_name(folder, name) { return .None }
+    let must_be_new = flags & MUST_BE_NEW != 0
+    if !entry.is_gone && must_be_new { fail Refusal { code: EEXIST } }
+    let access: rdp.Access = if flags & ACCESS_MODE == WRITE_ONLY { .Write } else { .Both }
+    // For Windows, a name that differs only in case is the same file.
+    let is_alike = (d.inodes[folder].listing is .Some(listing)) && listing.has_alike(name)
+    let handle = OpenFile.new(d.fresh_serial(), 0, d.inodes[folder].share, request.id, true)
+    handle.place = (folder, name.clone())
+    handle.is_hopeful = d.inodes[folder].takes && entry.is_gone && !is_alike && is_plain(name) && d.can_trust()
+    let (is_hopeful, serial) = (handle.is_hopeful, handle.serial)
+    if is_hopeful { handle.opener = 0 }
+    let how: rdp.Disposition = if must_be_new || is_hopeful { .Create } else if flags & EMPTIES != 0 { .OverwriteOrCreate } else { .OpenOrCreate }
+    d.open_handle(handle, d.path_in(folder, name), access, how)
+    if !is_hopeful { return .None }
+    let node = d.appear(folder, name, rdp.FileFacts { written: d.wall })
+    d.handles[d.handles.len() - 1].node = node
+    .Some(created(request, d.look_of(node), serial))
+}
+
+/// Notes a new file or folder that the kernel is about to hear of.
+fn Remote.appear(mut d: Remote, folder: u64, name: str, facts: rdp.FileFacts) -> u64 {
+    let old = d.inodes[folder].children.get_cloned(name)
+    let number = if old is .Some(node) { d.inodes[node].number } else { d.fresh_number() }
+    let entry = Entry { name: name.clone(), facts, number, at: d.now }
+    d.record(folder, entry)
+    let node = d.child(folder, entry)
+    d.inodes[node].facts = facts
+    d.inodes[node].looked += 1
+    d.inodes[node].is_left = false
+    d.inodes[folder].took_at = d.now
+    node
+}
+
+/// Whether programs may go on before the client has confirmed what they do.
+fn Remote.can_trust(d: Remote) -> bool {
+    let count: u64 = 0
+    for handle in d.handles { if handle.is_busy() { count += 1 } }
+    for errand in d.errands { if errand.reason is .Removal { .. } { count += 1 } }
+    count < MOST_BEHIND
+}
+
+/// Reports what went wrong after a program was told that all is well.
+fn Remote.confess(mut d: Remote) fails { Refusal } {
+    if d.late is .Some(code) {
+        d.late = .None
+        fail Refusal { code }
+    }
+}
+
+fn Remote.write(mut d: Remote, request: Request, serial: u64, offset: u64, bytes: [u8]) -> Option<Vec<u8>> fails { Refusal } {
+    let i = d.handle(serial)?
+    if d.handles[i].stage is .Failed { code } { fail Refusal { code } }
+    if d.handles[i].error is .Some(code) { fail Refusal { code } }
+    if !d.handles[i].writes { fail Refusal { code: EBADF } }
+    if d.held >= MOST_WRITING + BYTES_BEHIND { return .None }
+    d.held += bytes.len()
+    d.handles[i].total += bytes.len()
+    let rest = bytes
+    let at = offset
+    // Programs write in small steps, and the client gets large ones.
+    if d.handles[i].queue.pop_back() is .Some(last) {
+        if last.offset + last.bytes.len() == at && last.bytes.len() < PIECE {
+            let more = std.num.min(PIECE - last.bytes.len(), rest.len())
+            last.bytes.push_bytes(rest[..more])
+            rest = rest[more..]
+            at += more
+        }
+        d.handles[i].queue.push_back(last)
+    }
+    while rest.len() > 0 {
+        let size = std.num.min(PIECE, rest.len())
+        d.handles[i].queue.push_back(Piece { offset: at, bytes: rest[..size].to_vec() })
+        rest = rest[size..]
+        at += size
+    }
+    let node = d.handles[i].node
+    d.chunks.retain({ chunk => chunk.node != node })
+    let old = d.inodes[node].facts
+    d.note(node, rdp.FileFacts { size: std.num.max(old.size, offset + bytes.len()), written: d.wall, ..old })
+    d.pump()
+    .Some(written(request.id, bytes.len()))
+}
+
+/// Answers a program that closes a file, or wants it to be safe. For a small file it need not wait.
+fn Remote.flush(mut d: Remote, request: Request, serial: u64, is_strict: bool) -> Option<Vec<u8>> fails { Refusal } {
+    let i = d.handle(serial)?
+    if !d.handles[i].writes { return .Some(done(request.id)) }
+    if d.handles[i].stage is .Failed { code } {
+        // Nobody else needs to hear of it.
+        d.handles[i].is_trusted = false
+        fail Refusal { code }
+    }
+    if d.handles[i].error is .Some(code) { fail Refusal { code } }
+    d.confess()?
+    if !d.handles[i].is_unwritten() && d.handles[i].stage != .Opening { return .Some(done(request.id)) }
+    if is_strict || d.handles[i].total > BYTES_BEHIND / 4 || d.held > BYTES_BEHIND || !d.can_trust() { return .None }
+    d.handles[i].is_trusted = true
+    .Some(done(request.id))
+}
+
+fn Remote.release(mut d: Remote, request: Request, serial: u64) -> Option<Vec<u8>> {
+    if d.handles.find_index({ handle => handle.serial == serial }) is .Some(i) {
+        d.handles[i].is_released = true
+        d.finish_handle(i)
+    }
+    .Some(done(request.id))
+}
+
+fn Remote.read(mut d: Remote, request: Request, serial: u64, offset: u64, size: u64) -> Option<Vec<u8>> fails { Refusal } {
+    let i = d.handle(serial)?
+    let node = request.node
+    if d.handles[i].stage is .Failed { code } { fail Refusal { code } }
+    if d.handles[i].stage == .Opening || d.handles.any({ handle => handle.node == node && handle.is_unwritten() }) { return .None }
+    let total = d.inodes[node].facts.size
+    if offset >= total || size == 0 { return .Some(done(request.id)) }
+    let end = std.num.min(total, offset.saturating_add(size))
+    let h = d.handles[i]
+    let goes_on = offset <= h.next + DISORDER && offset + DISORDER >= h.next
+    let (from, next) = if goes_on { (std.num.min(h.from, h.next), std.num.max(h.next, end)) } else { (end, end) }
+    d.handles[i].from = from
+    d.handles[i].next = next
+    for number in offset / PIECE..(end - 1) / PIECE + 1 { d.fetch(i, number) }
+    let ahead = std.num.min(total, next + std.num.min(next - from, d.reading.size))
+    for number in (end - 1) / PIECE + 1..(ahead - 1) / PIECE + 1 { if d.reading.is_open() { d.fetch(i, number) } }
+    let .Some(answer) = d.gather(request, offset, end)? else { return .None }
+    .Some(answer)
+}
+
+/// Asks for a piece of a file unless it is here or on its way.
+priv fn Remote.fetch(mut d: Remote, i: u64, number: u64) {
+    let (node, share, offset) = (d.handles[i].node, d.handles[i].share, number * PIECE)
+    if d.chunks.any({ chunk => chunk.node == node && chunk.offset == offset }) { return }
+    let serial = d.handles[i].serial
+    match d.handles[i].stage {
+        .Open { file } => {
+            let length = std.num.min(PIECE, d.inodes[node].facts.size - offset)
+            d.ask(share, file, .Read { offset, length: length.to_u32() }, .Chunk { handle: serial })
+            d.reading.sent(length)
+            let early: Option<u64> = if d.handles[i].is_early { .Some(d.now) } else { .None }
+            d.chunks.push(Fetched { share, node, offset, length, bytes: [], arrival: .Coming { question: d.last_question }, early })
+        }
+        .Shut => {
+            d.handles[i].stage = .Opening
+            d.ask(share, 0, .Open { path: d.path_of(node), access: .Read, how: .Open, kind: .File }, .Open { handle: serial })
+        }
+        _ => {}
+    }
+}
+
+/// The answer to a read, if all of it is here.
+priv fn Remote.gather(d: Remote, request: Request, offset: u64, end: u64) -> Option<Vec<u8>> fails { Refusal } {
+    let out = begin(request.id)
+    let at = offset
+    while at < end {
+        let start = at / PIECE * PIECE
+        let .Some(i) = d.chunks.find_index({ chunk => chunk.node == request.node && chunk.offset == start }) else { return .None }
+        let chunk = d.chunks[i]
+        match chunk.arrival {
+            .Coming { .. } => return .None,
+            .Failed { code } => fail Refusal { code },
+            .Here => {}
+        }
+        let to = std.num.min(end - start, chunk.bytes.len())
+        if at - start < to { out.push_bytes(chunk.bytes[at - start..to]) }
+        // The file has become shorter.
+        if chunk.bytes.len() < chunk.length { break }
+        at = start + to
+    }
+    .Some(finish(out))
+}
+
+/// Takes the answer to `Open`.
+fn Remote.take_open(mut d: Remote, serial: u64, share: u32, reply: rdp.DriveReply) {
+    let .Some(i) = d.handles.find_index({ handle => handle.serial == serial }) else {
+        if reply is .Opened { file } { d.ask(share, file, .Close, .Nothing) }
+        return
+    }
+    match reply {
+        .Opened { file } => {
+            d.handles[i].stage = .Open { file }
+            if d.handles[i].is_early { d.fetch(i, 0) } else { d.finish_handle(i) }
+        }
+        _ => {
+            let code = code_of(reply)
+            let (folder, name) = (d.handles[i].place.0, d.handles[i].place.1.clone())
+            if d.handles[i].is_hopeful {
+                d.inodes[folder].takes = false
+                d.lose(folder, name)
+                d.late = .Some(code)
+            }
+            d.fail_handle(i, code)
+            if d.handles[i].is_early || d.handles[i].is_released { d.drop_handle(i) }
+        }
+    }
+}
+
+fn Remote.take_chunk(mut d: Remote, serial: u64, question: u32, reply: rdp.DriveReply) {
+    if d.chunks.find_index({ chunk => chunk.arrival == .Coming { question } }) is .Some(i) {
+        match reply {
+            .Data { bytes } => {
+                d.chunks[i].bytes = bytes.clone()
+                d.chunks[i].arrival = .Here
+            }
+            .Failed(.EndOfFile) => d.chunks[i].arrival = .Here,
+            _ => d.chunks[i].arrival = .Failed { code: code_of(reply) },
+        }
+    }
+    // A small file that nobody has opened yet is all here now.
+    let .Some(i) = d.handles.find_index({ handle => handle.serial == serial }) else { return }
+    if d.handles[i].is_early {
+        if d.handles[i].stage is .Open { file } { d.ask(d.handles[i].share, file, .Close, .Nothing) }
+        d.drop_handle(i)
+    }
+}
+
+fn Remote.take_written(mut d: Remote, serial: u64, bytes: u64, reply: rdp.DriveReply) {
+    let .Some(i) = d.handles.find_index({ handle => handle.serial == serial }) else { return }
+    if d.handles[i].stage is .Failed { .. } { return }
+    d.handles[i].underway -= std.num.min(d.handles[i].underway, bytes)
+    d.held -= std.num.min(d.held, bytes)
+    let error: Option<u32> = match reply {
+        .Written { length } if length.to_u64() == bytes => .None,
+        .Written { .. } => .Some(ENOSPC),
+        _ => .Some(code_of(reply)),
+    }
+    if error is .Some(code) && d.handles[i].error is .None {
+        d.handles[i].error = .Some(code)
+        if d.handles[i].is_trusted { d.late = .Some(code) }
+        let underway = d.handles[i].underway
+        d.handles[i].underway = 0
+        d.forgive(d.handles[i])
+        d.handles[i].underway = underway
+        d.handles[i].queue.clear()
+    }
+    d.finish_handle(i)
+}
+
+/// Sends what is written, as much as may be under way.
+fn Remote.pump(mut d: Remote) {
+    for i in 0..d.handles.len() {
+        let .Open { file } = d.handles[i].stage else { continue }
+        while d.writing < MOST_WRITING && d.handles[i].queue.pop_front() is .Some(piece) {
+            let size = piece.bytes.len()
+            d.handles[i].underway += size
+            d.writing += size
+            d.ask(d.handles[i].share, file, .Write { offset: piece.offset, data: piece.bytes }, .Written { handle: d.handles[i].serial })
+        }
+    }
+}
+
+/// Closes a file that no program has open any more, once everything has arrived.
+fn Remote.finish_handle(mut d: Remote, i: u64) {
+    let h = d.handles[i]
+    if !h.is_released || h.is_finishing || h.is_unwritten() { return }
+    let (share, serial) = (h.share, h.serial)
+    match h.stage {
+        .Opening => {}
+        .Shut | .Failed { .. } => d.drop_handle(i),
+        .Open { file } if !h.writes => {
+            d.ask(share, file, .Close, .Nothing)
+            d.drop_handle(i)
+        }
+        .Open { file } => {
+            let steps: Vec<rdp.DriveAsk> = []
+            if h.accessed is .Some(_) || h.written is .Some(_) || h.read_only is .Some(_) {
+                steps.push(.Change(.Basic { accessed: h.accessed, written: h.written, read_only: h.read_only }))
+            }
+            // Others compare the time later, so it has to be the client's.
+            steps.push(.Query(.Basic))
+            d.handles[i].is_finishing = true
+            let errand = Errand.new(share, .Finish { handle: serial }, steps)
+            errand.file = .Some(file)
+            errand.waits_for_close = true
+            d.start(errand)
+        }
+    }
+}
+
+/// Drops the pieces that nobody will read again.
+fn Remote.retire(mut d: Remote) {
+    if d.chunks.is_empty() { return }
+    let wanted: Vec<(u64, u64, u64)> = []
+    for request in d.blocked { if request.question is .Read { offset, size, .. } { wanted.push((request.node, offset, offset.saturating_add(size))) } }
+    let readers: Vec<(u64, u64)> = []
+    for handle in d.handles { if !handle.is_early { readers.push((handle.node, handle.next)) } }
+    let now = d.now
+    let early: Vec<u64> = []
+    for chunk in d.chunks { if chunk.early is .Some(_) { early.push(chunk.node) } }
+    let count = d.chunks.len()
+    d.chunks.retain({ chunk =>
+        let end = chunk.offset + chunk.length
+        let is_early = chunk.early is .Some(at) && now <= at + FRESH_MS
+        let is_ahead = is_early || readers.any({ one => one.0 == chunk.node && one.1 < end })
+        is_wanted_by(wanted, chunk) || is_ahead && !(chunk.arrival is .Failed { .. })
+    })
+    // Nobody has opened these files after all.
+    if d.chunks.len() < count { for node in early { d.tidy(node) } }
+    while d.chunks.len() > MOST_CHUNKS {
+        let .Some(i) = d.chunks.find_index({ chunk => chunk.arrival == .Here && !is_wanted_by(wanted, chunk) }) else { return }
+        let _ = d.chunks.try_remove(i)
+    }
+}
+
+priv fn is_wanted_by(wanted: [(u64, u64, u64)], chunk: Fetched) -> bool {
+    wanted.any({ one => one.0 == chunk.node && one.1 < chunk.offset + chunk.length && one.2 > chunk.offset })
+}

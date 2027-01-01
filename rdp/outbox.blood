@@ -39,6 +39,25 @@ pub fn Outbox.push_piece(mut o: Outbox, from: Sender, channel: ChannelId, mut tx
     while tx.len() < end && !o.is_empty() { o.push_some(from, channel, mut tx, end) }
 }
 
+/// Appends the next piece of two outboxes of one channel. All of `urgent` goes before the next message of `load`,
+/// which waits unless `with_load`. Returns how many bytes of `load` left.
+pub fn push_lanes(mut urgent: Outbox, mut load: Outbox, from: Sender, channel: ChannelId, with_load: bool, mut tx: Vec<u8>) -> u64 {
+    let end = tx.len() + PIECE_BYTES
+    let bytes: u64 = 0
+    while tx.len() < end {
+        if !urgent.is_empty() && !load.is_midway() {
+            urgent.push_some(from, channel, mut tx, end)
+        } else if !load.is_empty() && (with_load || !urgent.is_empty()) {
+            let before = tx.len()
+            load.push_some(from, channel, mut tx, end)
+            bytes += tx.len() - before
+        } else {
+            break
+        }
+    }
+    bytes
+}
+
 /// Whether a part of a message has left, so that its rest has to come before anything else on the channel.
 pub fn Outbox.is_midway(o: Outbox) -> bool { o.sent > 0 }
 

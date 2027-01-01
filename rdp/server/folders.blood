@@ -1,0 +1,65 @@
+/// The folders that the client shares, over the session. Others show them and ask about what is in them.
+namespace rdp.server
+
+/// Most messages of the handshake that wait for the network.
+const MAX_GREETINGS: u64 = 1024
+
+priv struct Folders {
+    /// Where it runs, unless the client shares nothing or broke the protocol.
+    channel: Option<rdp.ChannelId>
+    joiner: rdp.Joiner
+    questions: rdp.Outbox
+    /// What is written to files. Questions go first, as programs wait for the answers.
+    load: rdp.Outbox
+    news: Vec<rdp.HostNews>
+    devices: Vec<u32>
+}
+
+fn Folders.new(channels: [rdp.Channel]) -> Folders {
+    let f = Folders { channel: .None, joiner: rdp.Joiner.new(rdp.MAX_DRIVE_MESSAGE), questions: rdp.Outbox.new(), load: rdp.Outbox.new(), news: [], devices: [] }
+    for channel in channels {
+        if channel.name == rdp.DRIVE_CHANNEL {
+            f.channel = .Some(channel.id)
+            f.questions.push(rdp.greet_drives(1))
+        }
+    }
+    f
+}
+
+/// Takes a part of a message. A client that breaks the protocol loses its folders, not the session.
+fn Folders.receive(mut f: Folders, payload: [u8]) {
+    if (try f.take(payload)) is .Ok(_) { return }
+    f.channel = .None
+    f.questions = rdp.Outbox.new()
+    f.load = rdp.Outbox.new()
+    for device in std.mem.take(mut f.devices) { f.news.push(.Gone { device }) }
+}
+
+priv fn Folders.take(mut f: Folders, payload: [u8]) fails { rdp.Error } {
+    let .Some(message) = f.joiner.take(payload)? else { return }
+    let replies: Vec<Vec<u8>> = []
+    for one in rdp.hear_drives(message, mut replies)? {
+        match one {
+            .Added { device, .. } => if !f.devices.contains(device) { f.devices.push(device) },
+            .Gone { device } => f.devices.retain({ other => other != device }),
+            .Answered { .. } => {}
+        }
+        f.news.push(one.clone())
+    }
+    if f.questions.len() + replies.len() > MAX_GREETINGS && !replies.is_empty() { fail .Malformed { part: .Channel } }
+    for reply in move replies { f.questions.push(reply) }
+}
+
+/// Sends a question to the client. Large ones wait for a better moment.
+fn Folders.ask(mut f: Folders, move message: Vec<u8>) {
+    if f.channel is .None { return }
+    if message.len() > rdp.PIECE_BYTES / 4 { f.load.push(message) } else { f.questions.push(message) }
+}
+
+fn Folders.is_sending(f: Folders) -> bool { !f.questions.is_empty() || !f.load.is_empty() }
+
+/// Appends the next piece, and returns how many of its bytes were written to files.
+fn Folders.push_piece(mut f: Folders, from: rdp.Sender, with_load: bool, mut tx: Vec<u8>) -> u64 {
+    let .Some(channel) = f.channel else { return 0 }
+    rdp.push_lanes(mut f.questions, mut f.load, from, channel, with_load, mut tx)
+}

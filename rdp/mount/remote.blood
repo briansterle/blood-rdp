@@ -1,0 +1,659 @@
+/// The folders that a client shares, as programs here see them.
+///
+/// The client is a network away, so nothing is asked twice, and as much as possible at once. A folder is listed
+/// as a whole, and what is known of its files comes from that list. What will be read next is fetched before
+/// anybody wants it. Writing is done as on a disk: programs go on at once, and what they wrote follows.
+///
+/// Every question of the kernel is tried again whenever the client has answered something, until all that it
+/// needs is here. Trying asks the client for what is missing, unless that is on its way.
+namespace rdp.mount
+
+/// For how long what the client said is as good as new, and for how long it will do until there is something
+/// newer. In milliseconds.
+const FRESH_MS: u64 = 3_000
+const STALE_MS: u64 = 30_000
+
+/// The same for those who list a folder to see what is new.
+const LIST_MS: u64 = 1_000
+
+/// The same for folders that were listed before somebody wanted that, and how many of them there may be.
+const AHEAD_MS: u64 = 10_000
+const FIRST_AHEAD: u64 = 4
+const MOST_AHEAD: u64 = 64
+
+/// For how long the kernel may trust it, in seconds.
+const BRIEFLY: u64 = 1
+
+/// A folder with more names is not listed again just to see what became of one file.
+const FEW_NAMES: u64 = 64
+
+/// Most questions about one folder to have under way. The first ones show how many make sense.
+const MOST_LISTING: u64 = 512
+const FIRST_LISTING: u64 = 32
+
+/// Most questions of all kinds that wait for an answer before more folders are listed. Clients have limits too.
+const MOST_ASKED: u64 = 768
+
+/// How many names to remember before old folders have to be listed again.
+const MOST_KNOWN: u64 = 1_000_000
+
+/// How many files may still be on their way to the client while programs believe that they are there, and how
+/// many bytes.
+const MOST_BEHIND: u64 = 64
+const BYTES_BEHIND: u64 = 1024 * 1024
+
+/// Most bytes of writing to have under way. What is sent gives way to everything else, so this only bounds memory.
+const MOST_WRITING: u64 = 4 * 1024 * 1024
+
+/// Why a program does not get what it wants, as the kernel has it.
+@derive(Copy, Eq, Show)
+struct Refusal { code: u32 }
+
+/// A file or folder that the kernel may ask about.
+struct Inode {
+    /// The number of the shared folder that it is in.
+    share: u32
+    parent: u64
+    name: str
+    number: u64
+    facts: rdp.FileFacts
+    /// How often the kernel was told of it, without the times that it has forgotten.
+    looked: u64
+    /// Whether it has forgotten all of them. What it was never told of is here because it may soon ask.
+    is_left: bool
+    is_gone: bool
+    /// How many inodes have this one as their parent, also those that are gone from it.
+    inside: u64
+    /// What the kernel knows of in this folder.
+    children: Map<str, u64>
+    listing: Option<Listing>
+    /// Why it could not be listed, and when.
+    refusal: Option<(u32, u64)>
+    /// Whether the client has let us make files here, when that was last, and whether it let us remove them.
+    takes: bool
+    took_at: u64
+    sheds: bool
+}
+
+priv fn Inode.new(share: u32, parent: u64, entry: Entry) -> Inode {
+    Inode {
+        share
+        parent
+        name: entry.name.clone()
+        number: entry.number
+        facts: entry.facts
+        looked: 0
+        is_left: false
+        is_gone: entry.is_gone
+        inside: 0
+        children: Map.new()
+        listing: .None
+        refusal: .None
+        takes: false
+        took_at: 0
+        sheds: false
+    }
+}
+
+struct Share { device: u32, name: str, space: Option<(u64, u64, u64)> }
+
+/// A folder that a program reads, and what was in it when it began.
+struct Reader { serial: u64, names: Option<Vec<Entry>> }
+
+/// A question to the client that has no answer yet.
+struct Asked { share: u32, ask: rdp.DriveAsk, purpose: Purpose, bytes: u64, at: u64 }
+
+@derive(Copy, Eq, Show)
+enum Purpose { Nothing, Scan { folder: u64 }, Open { handle: u64 }, Chunk { handle: u64 }, Written { handle: u64 }, Errand { serial: u64 } }
+
+pub struct Remote {
+    /// Milliseconds, and the time that files have.
+    now: u64
+    wall: u64
+    /// By number. The first is not used, and the second is the folder that holds the shared ones.
+    inodes: Vec<Inode>
+    unused: Vec<u64>
+    last_number: u64
+    shares: Vec<Share>
+    readers: Vec<Reader>
+    handles: Vec<OpenFile>
+    chunks: Vec<Fetched>
+    scans: Vec<Scan>
+    errands: Vec<Errand>
+    /// For handles, readers and errands.
+    last_serial: u64
+    asked: Map<u32, Asked>
+    last_question: u32
+    reading: Window
+    writing: u64
+    /// How much is written but not yet with the client.
+    held: u64
+    /// What went wrong after a program was told that all is well. The next one hears of it.
+    late: Option<u32>
+    /// The file that was opened last, and how many were opened in the client's order until then.
+    last_opened: (u64, str)
+    row: u64
+    /// The same for folders, with the one that all of them are in. Those that are listed ahead wait for somebody to
+    /// read them.
+    last_listed: u64
+    walk: u64
+    top: u64
+    ahead: Vec<u64>
+    blocked: Vec<Request>
+    answers: Vec<Vec<u8>>
+    asks: Vec<Vec<u8>>
+    /// How many names are remembered.
+    known: u64
+}
+
+pub fn Remote.new() -> Remote {
+    let nowhere = Entry { name: "", facts: rdp.FileFacts { directory: true }, number: ROOT, at: 0 }
+    let root = Inode.new(0, ROOT, nowhere)
+    root.listing = .Some(Listing.new(0))
+    Remote {
+        now: 0
+        wall: 0
+        inodes: [Inode.new(0, ROOT, missing("", 0)), root]
+        unused: []
+        last_number: ROOT
+        shares: []
+        readers: []
+        handles: []
+        chunks: []
+        scans: []
+        errands: []
+        last_serial: 0
+        asked: Map.new()
+        last_question: 0
+        reading: Window {}
+        writing: 0
+        held: 0
+        late: .None
+        last_opened: (0, "")
+        row: 0
+        last_listed: 0
+        walk: 0
+        top: 0
+        ahead: []
+        blocked: []
+        answers: []
+        asks: []
+        known: 0
+    }
+}
+
+/// Tells the time: in milliseconds from some start, and as files have it.
+pub fn Remote.wake(mut d: Remote, now: u64, wall: u64) {
+    d.now = now
+    d.wall = wall
+}
+
+/// What the kernel gets to read.
+pub fn Remote.take_answers(mut d: Remote) -> Vec<Vec<u8>> { std.mem.take(mut d.answers) }
+
+/// What the client has to be asked.
+pub fn Remote.take_asks(mut d: Remote) -> Vec<Vec<u8>> { std.mem.take(mut d.asks) }
+
+pub fn Remote.is_empty(d: Remote) -> bool { d.shares.is_empty() }
+
+/// Shows another folder.
+fn Remote.add(mut d: Remote, device: u32, wanted: str) {
+    d.remove(device)
+    let plain = wanted.replace("/", "_").replace("\\", "_").replace("\0", "_")
+    let base = if is_showable(plain) { plain } else { "folder" }
+    let name = base.clone()
+    let count: u64 = 1
+    while d.shares.any({ share => share.name == name }) {
+        count += 1
+        name = "$base $count"
+    }
+    d.shares.push(Share { device, name: name.clone(), space: .None })
+    let number = d.fresh_number()
+    d.record(ROOT, Entry { name, facts: rdp.FileFacts { directory: true, written: d.wall }, number, at: d.now })
+}
+
+/// Takes a folder away. Programs that use it get errors.
+fn Remote.remove(mut d: Remote, device: u32) {
+    let .Some(i) = d.shares.find_index({ share => share.device == device }) else { return }
+    let .Some(share) = d.shares.try_remove(i) else { return }
+    d.lose(ROOT, share.name)
+    d.scans.retain({ scan => scan.share != device })
+    d.chunks.retain({ chunk => chunk.share != device })
+    for question in d.asked.keys() {
+        if d.asked.get_view(question) is .Some(asked) && asked.share == device {
+            let _ = d.asked.remove(question)
+        }
+    }
+    d.reading = Window {}
+    d.writing = 0
+    d.errands.retain({ errand => errand.share != device })
+    let i: u64 = 0
+    while i < d.handles.len() {
+        let handle = d.handles[i]
+        if handle.share != device {
+            i += 1
+        } else if handle.is_released || handle.is_early || handle.opener != 0 {
+            d.drop_handle(i)
+        } else {
+            d.fail_handle(i, EIO)
+            i += 1
+        }
+    }
+}
+
+fn Remote.fresh_number(mut d: Remote) -> u64 {
+    d.last_number += 1
+    d.last_number
+}
+
+fn Remote.fresh_serial(mut d: Remote) -> u64 {
+    d.last_serial += 1
+    d.last_serial
+}
+
+fn Remote.ask(mut d: Remote, share: u32, file: u32, move ask: rdp.DriveAsk, purpose: Purpose) {
+    d.last_question = d.last_question.wrapping_add(1)
+    d.asks.push(ask.encode(share, file, d.last_question))
+    let bytes: u64 = match ask {
+        .Read { length, .. } => length.to_u64(),
+        .Write { data, .. } => data.len(),
+        _ => 0,
+    }
+    let kept: rdp.DriveAsk = if ask is .Write { offset, .. } { .Write { offset, data: [] } } else { ask }
+    d.asked.insert(d.last_question, Asked { share, ask: kept, purpose, bytes, at: d.now })
+}
+
+/// Takes a question of the kernel.
+pub fn Remote.take(mut d: Remote, message: [u8]) {
+    let .Ok(request) = try Request.decode(message) else { return }
+    match request.question {
+        .Forget { nodes } => for (node, count) in nodes { d.forget(node, count) },
+        .Interrupt { id } => d.interrupt(id),
+        _ => d.attempt(request),
+    }
+}
+
+/// Tries everything again that could not be answered before, and sends what is written. To be called after
+/// all that arrived was taken.
+pub fn Remote.settle(mut d: Remote) {
+    let before = std.mem.take(mut d.blocked)
+    for request in before { d.attempt(request) }
+    d.scan_on()
+    d.pump()
+    d.retire()
+}
+
+priv fn Remote.attempt(mut d: Remote, request: Request) {
+    match try d.serve(request) {
+        .Ok(.Some(answer)) => d.answers.push(answer),
+        .Ok(.None) => d.blocked.push(request.clone()),
+        .Err(why) => d.answers.push(refuse(request.id, why.code)),
+    }
+}
+
+/// A program does not want to wait any longer.
+priv fn Remote.interrupt(mut d: Remote, id: u64) {
+    if !d.blocked.any({ request => request.id == id }) { return }
+    d.blocked.retain({ request => request.id != id })
+    d.answers.push(refuse(id, EINTR))
+    if d.handles.find_index({ handle => handle.opener == id }) is .Some(i) {
+        d.handles[i].opener = 0
+        d.handles[i].is_released = true
+        d.finish_handle(i)
+    }
+    for i in 0..d.errands.len() { if d.errands[i].reason == (.Request { id }) { d.errands[i].reason = .Nobody } }
+    d.errands.retain({ errand => !(errand.is_done && errand.reason == .Nobody) })
+}
+
+/// The answer to a question, or `.None` if it has to wait for the client.
+priv fn Remote.serve(mut d: Remote, request: Request) -> Option<Vec<u8>> fails { Refusal } {
+    if request.node >= d.inodes.len() { fail Refusal { code: ESTALE } }
+    let node = request.node
+    // The client has taken the folder away.
+    let is_last = request.question is .Close { .. } | .CloseFolder { .. }
+    if node > ROOT && !is_last && !d.shares.any({ share => share.device == d.inodes[node].share }) { fail Refusal { code: ESTALE } }
+    match request.question {
+        .Hello { flags } => .Some(hello(request.id, flags, true)),
+        .Find { name } => d.find(request, name)?,
+        .Look => {
+            if !d.is_known(node, d.now - std.num.min(d.now, STALE_MS))? { return .None }
+            .Some(seen(request, d.look_of(node)))
+        }
+        .OpenFolder => {
+            let serial = d.fresh_serial()
+            d.readers.push(Reader { serial, names: .None })
+            .Some(opened(request.id, serial))
+        }
+        .List { handle, offset, size } => d.list(request, handle, offset, size)?,
+        .CloseFolder { handle } => {
+            d.readers.retain({ reader => reader.serial != handle })
+            .Some(done(request.id))
+        }
+        .Space => d.measure(request)?,
+        .Open { flags } => d.open(request, flags)?,
+        .Create { name, flags } => d.create(request, name, flags)?,
+        .Read { handle, offset, size } => d.read(request, handle, offset, size)?,
+        .Write { handle, offset, bytes } => d.write(request, handle, offset, bytes)?,
+        .Flush { handle } => d.flush(request, handle, false)?,
+        .Sync { handle } => d.flush(request, handle, true)?,
+        .Close { handle } => d.release(request, handle),
+        .Adjust(adjustment) => d.adjust(request, adjustment)?,
+        .MakeFolder { name } => d.make_folder(request, name)?,
+        .Remove { name, is_folder } => d.discard(request, name, is_folder)?,
+        .Rename { name, folder, to, flags } => d.rename(request, name, folder, to, flags)?,
+        .MakeOther => fail Refusal { code: EPERM },
+        .Unknown | .Forget { .. } | .Interrupt { .. } => fail Refusal { code: ENOSYS },
+    }
+}
+
+fn Remote.look_of(d: Remote, node: u64) -> Look {
+    let one = d.inodes[node]
+    Look { node, number: one.number, is_folder: one.facts.directory, read_only: one.facts.read_only, size: one.facts.size, written: one.facts.written, valid: BRIEFLY }
+}
+
+priv fn Remote.find(mut d: Remote, request: Request, name: str) -> Option<Vec<u8>> fails { Refusal } {
+    let .Some(entry) = d.seek(request.node, name)? else { return .None }
+    if entry.is_gone { fail Refusal { code: ENOENT } }
+    let node = d.child(request.node, entry)
+    if d.is_closing(node) { return .None }
+    d.inodes[node].looked += 1
+    d.inodes[node].is_left = false
+    .Some(found(request, d.look_of(node)))
+}
+
+/// Whether what is known of a file was still so at some time. Sees to it that it soon is.
+fn Remote.is_known(mut d: Remote, node: u64, since: u64) -> bool fails { Refusal } {
+    if node == ROOT || d.inodes[node].is_gone { return true }
+    // The client has the last word on when a file was written.
+    if d.is_closing(node) { return false }
+    if d.handles.any({ handle => handle.node == node && handle.writes }) { return true }
+    let (parent, name) = (d.inodes[node].parent, d.inodes[node].name.clone())
+    let .Some(entry) = d.seek(parent, name)? else { return false }
+    if entry.is_gone { fail Refusal { code: ENOENT } }
+    entry.at >= since
+}
+
+/// What is known of a name in a folder, if that will do. Otherwise it is asked for.
+fn Remote.seek(mut d: Remote, folder: u64, name: str) -> Option<Entry> fails { Refusal } {
+    let known: Option<Entry> = .None
+    let size: u64 = 0
+    if d.inodes[folder].listing is .Some(listing) {
+        known = .Some(listing.find(name) ?? missing(name, listing.at))
+        size = listing.entries.len()
+    }
+    if folder == ROOT { return known }
+    if known is .Some(entry) && d.now <= entry.at + FRESH_MS { return known }
+    if d.inodes[folder].refusal is .Some((code, at)) && d.now <= at + FRESH_MS { fail Refusal { code } }
+    // While we fill the folder, what is not there has most likely not come from somebody else.
+    let will_do = known is .Some(entry) && d.now <= entry.at + STALE_MS && (!entry.is_gone || d.now <= d.inodes[folder].took_at + LIST_MS)
+    if known is .Some(entry) && size > FEW_NAMES && is_plain(name) && !(will_do && entry.is_gone) { d.probe(folder, name) } else { d.scan(folder, false) }
+    if will_do { return known }
+    // It may be among the first that the client lists.
+    let .Some(i) = d.scans.find_index({ scan => scan.folder == folder }) else { return .None }
+    d.scans[i].listing.find(name)
+}
+
+priv fn missing(name: str, at: u64) -> Entry { Entry { name: name.clone(), facts: rdp.FileFacts {}, number: 0, at, is_gone: true } }
+
+/// The inode for something in a folder.
+fn Remote.child(mut d: Remote, folder: u64, entry: Entry) -> u64 {
+    if d.inodes[folder].children.get_cloned(entry.name) is .Some(node) { return node }
+    let share = d.inodes[folder].share
+    if folder == ROOT { for one in d.shares { if one.name == entry.name { share = one.device } } }
+    let inode = Inode.new(share, folder, entry)
+    let node = d.inodes.len()
+    if (try d.unused.pop()) is .Ok(old) {
+        node = old
+        d.inodes[node] = inode
+    } else {
+        d.inodes.push(inode)
+    }
+    d.inodes[folder].children.insert(entry.name.clone(), node)
+    d.inodes[folder].inside += 1
+    node
+}
+
+/// Notes what has become of a name in a folder, also for a list that is on its way and may not know it.
+fn Remote.record(mut d: Remote, folder: u64, entry: Entry) {
+    let known = std.mem.take(mut d.inodes[folder].listing)
+    if move known is .Some(listing) {
+        let newer = listing
+        newer.put(entry.clone())
+        d.inodes[folder].listing = .Some(newer)
+    }
+    for i in 0..d.scans.len() { if d.scans[i].folder == folder { d.scans[i].changes.push(entry.clone()) } }
+}
+
+/// Notes what we have made of a file.
+fn Remote.note(mut d: Remote, node: u64, facts: rdp.FileFacts) {
+    d.inodes[node].facts = facts
+    let one = d.inodes[node]
+    if one.is_gone { return }
+    let (parent, entry) = (one.parent, Entry { name: one.name.clone(), facts, number: one.number, at: d.now })
+    d.record(parent, entry)
+}
+
+/// Notes that a name is gone from a folder.
+fn Remote.lose(mut d: Remote, folder: u64, name: str) {
+    d.record(folder, missing(name, d.now))
+    d.orphan(folder, name)
+}
+
+/// Keeps the inode of a name for those who have it open, as the name is no longer its own.
+priv fn Remote.orphan(mut d: Remote, folder: u64, name: str) {
+    if d.inodes[folder].children.remove(name) is .Some(node) {
+        d.inodes[node].is_gone = true
+        d.tidy(node)
+    }
+}
+
+/// Takes what the client says about a file that the kernel knows.
+fn Remote.update(mut d: Remote, folder: u64, name: str, facts: rdp.FileFacts) {
+    let .Some(node) = d.inodes[folder].children.get_cloned(name) else { return }
+    let old = d.inodes[node].facts
+    if old.directory != facts.directory {
+        d.orphan(folder, name)
+        return
+    }
+    d.inodes[node].facts = facts
+    if (old.size, old.written, old.read_only) == (facts.size, facts.written, facts.read_only) { return }
+    d.chunks.retain({ chunk => chunk.node != node })
+    if d.inodes[node].looked > 0 { d.answers.push(outdated(node)) }
+}
+
+priv fn Remote.forget(mut d: Remote, node: u64, count: u64) {
+    if node >= d.inodes.len() || node <= ROOT { return }
+    d.inodes[node].looked -= std.num.min(d.inodes[node].looked, count)
+    d.inodes[node].is_left = d.inodes[node].looked == 0
+    d.tidy(node)
+}
+
+/// Frees an inode if nobody needs it any more, and the folders that only waited for that.
+fn Remote.tidy(mut d: Remote, node: u64) {
+    let at = node
+    while at > ROOT {
+        let parent = d.inodes[at].parent
+        if !d.free(at) || !d.inodes[parent].is_left { return }
+        at = parent
+    }
+}
+
+/// The same for a folder that may be here because the kernel will soon ask for it.
+fn Remote.tidy_left(mut d: Remote, folder: u64) { if d.inodes[folder].is_left { d.tidy(folder) } }
+
+/// Frees an inode with all in it, as far as nobody needs them. Returns whether it is gone. Only those that are free
+/// have no number.
+priv fn Remote.free(mut d: Remote, node: u64) -> bool {
+    if d.inodes[node].looked > 0 || d.inodes[node].number == 0 || d.is_needed(node) { return false }
+    for child in d.inodes[node].children.values() { let _ = d.free(child) }
+    if d.inodes[node].inside > 0 { return false }
+    let (parent, name) = (d.inodes[node].parent, d.inodes[node].name.clone())
+    if d.inodes[parent].children.get_cloned(name) == .Some(node) { let _ = d.inodes[parent].children.remove(name) }
+    d.inodes[parent].inside -= std.num.min(d.inodes[parent].inside, 1)
+    if d.inodes[node].listing is .Some(listing) { d.known -= std.num.min(d.known, listing.entries.len()) }
+    d.chunks.retain({ chunk => chunk.node != node })
+    d.ahead.retain({ other => other != node })
+    if d.last_listed == node || d.top == node {
+        d.last_listed = 0
+        d.walk = 0
+        d.top = 0
+    }
+    d.inodes[node] = Inode.new(0, ROOT, missing("", 0))
+    d.unused.push(node)
+    true
+}
+
+/// Whether the client is still doing something with it, or has sent what somebody will soon read.
+priv fn Remote.is_needed(d: Remote, node: u64) -> bool {
+    d.handles.any({ handle => handle.node == node })
+        || d.scans.any({ scan => scan.folder == node })
+        || d.errands.any({ errand => errand.reason is .Probe { folder, .. } | .Removal { folder, .. } && folder == node })
+        || d.chunks.any({ chunk => chunk.node == node && chunk.early is .Some(at) && d.now <= at + FRESH_MS })
+}
+
+/// The path that the client knows something by.
+fn Remote.path_of(d: Remote, node: u64) -> str {
+    let names: Vec<str> = []
+    let at = node
+    while at > ROOT && d.inodes[at].parent != ROOT {
+        names.push(d.inodes[at].name.clone())
+        at = d.inodes[at].parent
+    }
+    if names.is_empty() { return "\\" }
+    let path = ""
+    for i in 0..names.len() { path = "$path\\${names[names.len() - 1 - i]}" }
+    path
+}
+
+fn Remote.path_in(d: Remote, folder: u64, name: str) -> str {
+    let path = d.path_of(folder)
+    if path == "\\" { "\\$name" } else { "$path\\$name" }
+}
+
+/// Whether `node` is `folder` or somewhere in it.
+fn Remote.is_in(d: Remote, node: u64, folder: u64) -> bool {
+    let at = node
+    while at != folder && at > ROOT { at = d.inodes[at].parent }
+    at == folder
+}
+
+/// Whether something about a file, or about one in that folder, is still on its way to the client.
+fn Remote.is_busy(d: Remote, node: u64) -> bool {
+    d.handles.any({ handle => handle.is_busy() && d.is_in(handle.node, node) }) || d.errands.any({ errand => (errand.reason is .Removal { folder, .. }) && d.is_in(folder, node) })
+}
+
+/// Whether the client is about to hear the last of a file that was written.
+fn Remote.is_closing(d: Remote, node: u64) -> bool { d.handles.any({ handle => handle.node == node && handle.writes && handle.is_released }) }
+
+/// The same as `is_busy` for a name that may have no inode.
+fn Remote.is_busy_name(d: Remote, folder: u64, name: str) -> bool {
+    if d.errands.any({ errand => errand.reason == .Removal { folder, name: name.clone() } }) { return true }
+    if d.inodes[folder].children.get_cloned(name) is .Some(node) { d.is_busy(node) } else { false }
+}
+
+priv fn Remote.list(mut d: Remote, request: Request, handle: u64, offset: u64, size: u64) -> Option<Vec<u8>> fails { Refusal } {
+    let .Some(i) = d.readers.find_index({ reader => reader.serial == handle }) else { fail Refusal { code: EBADF } }
+    let folder = request.node
+    if offset == 0 || d.readers[i].names is .None {
+        // Whoever lists a folder wants to see what is there now.
+        let .Some(names) = d.names_in(folder)? else { return .None }
+        d.readers[i].names = .Some(names)
+        d.follow(folder)
+    }
+    let out = begin(request.id)
+    let .Some(names) = d.readers[i].names else { return .None }
+    let next = offset
+    while next < names.len() {
+        let one = names[next]
+        if !push_name(mut out, HEADER_OUT + size, one.number, next + 1, one.facts.directory, one.name) { break }
+        next += 1
+    }
+    .Some(finish(out))
+}
+
+/// What is in a folder now, with the two names that every folder has.
+priv fn Remote.names_in(mut d: Remote, folder: u64) -> Option<Vec<Entry>> fails { Refusal } {
+    let is_fresh = folder == ROOT || (d.inodes[folder].listing is .Some(listing)) && d.now <= listing.at + (if d.ahead.contains(folder) { AHEAD_MS } else { LIST_MS })
+    if !is_fresh {
+        if d.inodes[folder].refusal is .Some((code, at)) && d.now <= at + FRESH_MS { fail Refusal { code } }
+        d.scan(folder, false)
+        return .None
+    }
+    let is_folder = rdp.FileFacts { directory: true }
+    let names: Vec<Entry> = [
+        Entry { name: ".", facts: is_folder, number: d.inodes[folder].number, at: 0 },
+        Entry { name: "..", facts: is_folder, number: d.inodes[d.inodes[folder].parent].number, at: 0 },
+    ]
+    let .Some(listing) = d.inodes[folder].listing else { return .None }
+    for entry in listing.entries { if !entry.is_gone { names.push(entry.clone()) } }
+    .Some(names)
+}
+
+/// Notes that a program has listed a folder. Those who go through a whole tree get the next folders ahead.
+priv fn Remote.follow(mut d: Remote, folder: u64) {
+    d.ahead.retain({ other => other != folder })
+    if folder == d.last_listed || folder == ROOT { return }
+    let parent = d.inodes[folder].parent
+    let goes_on = d.last_listed != 0 && parent != ROOT && d.is_in(d.last_listed, parent)
+    if d.walk == 0 || !d.is_in(folder, d.top) { d.top = parent }
+    d.walk = if goes_on { std.num.min(d.walk * 2 + FIRST_AHEAD, MOST_AHEAD) } else { 0 }
+    d.last_listed = folder
+    d.hurry()
+}
+
+/// Lists the folders ahead that come next if a program goes on as it does.
+fn Remote.hurry(mut d: Remote) {
+    if d.walk == 0 { return }
+    let (now, known) = (d.now, std.mem.take(mut d.ahead))
+    for node in known { if d.inodes[node].listing is .Some(listing) && now <= listing.at + AHEAD_MS { d.ahead.push(node) } }
+    let next: Vec<u64> = []
+    let (at, after) = (d.last_listed, "")
+    while next.len() < d.walk {
+        d.add_folders(at, after, mut next)
+        if at == d.top || at <= ROOT { break }
+        after = d.inodes[at].name.clone()
+        at = d.inodes[at].parent
+    }
+    for node in next {
+        let is_listed = (d.inodes[node].listing is .Some(listing)) && now <= listing.at + LIST_MS
+        if !is_listed && !d.ahead.contains(node) && d.asked.len() < MOST_ASKED { d.scan(node, true) }
+    }
+}
+
+/// Appends the folders in a folder, or those of them after one, each followed by those in it as far as they are
+/// known.
+priv fn Remote.add_folders(mut d: Remote, folder: u64, after: str, mut next: Vec<u64>) {
+    let inside: Vec<Entry> = []
+    if d.inodes[folder].listing is .Some(listing) {
+        let from: u64 = if listing.places.get_cloned(after) is .Some(place) { place + 1 } else { 0 }
+        for i in from..listing.entries.len() {
+            if next.len() + inside.len() == d.walk { break }
+            let entry = listing.entries[i]
+            if entry.facts.directory && !entry.is_gone { inside.push(entry.clone()) }
+        }
+    }
+    for entry in inside {
+        if next.len() >= d.walk { return }
+        let node = d.child(folder, entry)
+        next.push(node)
+        d.add_folders(node, "", mut next)
+    }
+}
+
+/// How much room there is.
+priv fn Remote.measure(mut d: Remote, request: Request) -> Option<Vec<u8>> fails { Refusal } {
+    let share = d.inodes[request.node].share
+    let .Some(i) = d.shares.find_index({ one => one.device == share }) else { return .Some(space(request.id, 0, 0)) }
+    if d.shares[i].space is .Some((total, free, at)) && d.now <= at + FRESH_MS { return .Some(space(request.id, total, free)) }
+    match d.progress(request.id) {
+        .New => d.start(Errand.new(share, .Request { id: request.id }, [.Open { path: "\\", access: .Look, how: .Open, kind: .Directory }, .Space])),
+        .Underway => {}
+        .Through(errand) => {
+            if errand.error is .Some(code) { fail Refusal { code } }
+            let (total, free) = errand.space ?? (0, 0)
+            d.shares[i].space = .Some((total, free, d.now))
+            return .Some(space(request.id, total, free))
+        }
+    }
+    .None
+}

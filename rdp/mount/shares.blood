@@ -1,0 +1,73 @@
+namespace rdp.mount
+
+/// Room for the longest question, which is a write.
+const WRITE_QUESTION: u64 = WRITE_BYTES + 4096
+
+/// Shows the folders that a client shares in `~/tsclient`, while it shares any. Windows calls the client that too.
+pub linear struct Shares {
+    priv handle: Option<Raw>
+    priv folder: str
+    priv remote: Remote
+    priv question: Vec<u8>
+    priv clock: std.time.Timer
+    /// Whether there is no FUSE, so that there is no use in trying again.
+    priv is_hopeless: bool
+}
+
+pub fn Shares.new() -> Shares needs { std.sys.Clock } {
+    Shares { handle: .None, folder: "", remote: Remote.new(), question: [], clock: std.time.Timer.start(), is_hopeless: false }
+}
+
+/// Unmounts the folder. Programs that still use it get errors.
+pub fn Shares.close(move s: Shares) needs { Sys } {
+    let Shares { handle, .. } = move s
+    if handle is .Some(raw) { Sys.close(raw) }
+}
+
+/// Becomes readable when a program wants something. -1 if the folder is not mounted.
+pub fn Shares.fd(s: Shares) -> i32 needs { Sys } { if s.handle is .Some(raw) { Sys.fd(raw) } else { -1 } }
+
+/// Takes what the client said. Fails where there is no FUSE, once.
+pub fn Shares.hear(mut s: Shares, news: [rdp.HostNews]) needs { Sys, std.sys.Clock } fails { NoFuse } {
+    s.wake()
+    for one in news { s.remote.hear(one) }
+    if s.handle is .Some(_) || s.is_hopeless || s.remote.is_empty() { return }
+    let .Some(raw) = Sys.open_shares() else {
+        s.is_hopeless = true
+        fail NoFuse {}
+    }
+    s.folder = folder_of(raw)
+    s.question = Vec.filled(WRITE_QUESTION, 0)
+    s.handle = .Some(raw)
+}
+
+/// There is no FUSE, or `fusermount3` is missing.
+@derive(Copy, Eq, Show)
+pub struct NoFuse {}
+
+/// Where the folders are.
+pub fn Shares.folder(s: Shares) -> str { s.folder.clone() }
+
+/// Answers what programs want, as far as it is known.
+pub fn Shares.serve(mut s: Shares) needs { Sys, std.sys.Clock } {
+    let .Some(raw) = s.handle else { return }
+    s.wake()
+    for _ in 0..TURN {
+        let length = Sys.read(raw, mut s.question)
+        if length == 0 { break }
+        s.remote.take(s.question[..length])
+        s.answer(raw)
+    }
+    s.remote.settle()
+    s.answer(raw)
+}
+
+priv fn Shares.wake(mut s: Shares) needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    s.remote.wake(s.clock.elapsed_ms(), rdp.windows_time(now / 1_000_000_000, now % 1_000_000_000))
+}
+
+/// What the client has to be asked, after any of the above.
+pub fn Shares.take_asks(mut s: Shares) -> Vec<Vec<u8>> { s.remote.take_asks() }
+
+priv fn Shares.answer(mut s: Shares, raw: Raw) needs { Sys } { for answer in s.remote.take_answers() { Sys.write(raw, answer) } }

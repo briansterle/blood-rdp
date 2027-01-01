@@ -81,8 +81,8 @@ servers.
     blood-rdp HOST -u NAME --drive NAME=FOLDER [--drive NAME=FOLDER]... [--drive-read-only]
 
 shares folders with the server, so that files can be copied both ways. Windows
-shows them in the Explorer, and xrdp in ~/thinclient_drives, where names have at
-most 8 characters. The server can read, change and delete everything in these
+shows them in the Explorer, blood-rdp-server in ~/tsclient, and xrdp in
+~/thinclient_drives, where names have at most 8 characters. The server can read, change and delete everything in these
 folders, or only read with --drive-read-only. It cannot get out of them: links
 are not followed and not shown.
 
@@ -120,6 +120,12 @@ To run it whenever you are logged in, put its options into
 and start it with `systemctl --user enable --now blood-rdp-server`. After
 `loginctl enable-linger` it also runs while you are not logged in.
 
+The folders that a client shares are in ~/tsclient while it is connected, or in
+~/tsclient-2 and so on if there are more clients. Everybody who uses the screen can
+get at them. This needs fusermount3, from the package fuse3. Copies go on while the
+last small files are still on their way, so that they are fast on slow networks.
+Programs that call fsync wait until the client has everything.
+
 Its certificate and key are made on the first start and kept in
 ~/.config/blood-rdp/server.pem. Remove the file to get new ones.
 
@@ -134,9 +140,9 @@ client fetches a picture when you leave its window, as only then you can paste i
 What is in files moves while you paste them. The side where you do that needs
 Linux and fusermount3, from the package fuse3. xrdp leaves out folders. The client
 hears what the server's default output plays, if PulseAudio or PipeWire runs there.
-The client shares folders, but blood-rdp-server does not show the folders of its
-clients. Shared folders have been tried with xrdp, not yet with Windows. The
-client's microphone is shared only with --microphone, and is on only while a
+Shared folders have been tried with xrdp and xfreerdp, not yet with Windows. In
+~/tsclient there are no links, and of the rights of a file only whether it is
+read-only. The client's microphone is shared only with --microphone, and is on only while a
 program on the server records, which needs PipeWire there. There is no printer
 sharing.
 

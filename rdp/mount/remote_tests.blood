@@ -1,0 +1,358 @@
+namespace rdp.mount
+
+const WRITES: u32 = 1
+
+/// A client in memory that answers in order, and the kernel's side of its folders. Time passes by one round trip
+/// whenever the client answers.
+struct Play { remote: Remote, files: Vec<Kept>, open: Map<u32, Hand>, last_file: u32, time: u64, rounds: u64, refuses: Option<rdp.DriveFailure> }
+
+/// What the client has on its disk. Paths are as it knows them.
+struct Kept { path: str, is_folder: bool, read_only: bool, bytes: Vec<u8> }
+
+struct Hand { path: str, names: Vec<str>, is_doomed: bool }
+
+priv fn Play.new(files: [(str, str)]) -> Play {
+    let p = Play { remote: Remote.new(), files: [], open: Map.new(), last_file: 0, time: 1000, rounds: 0, refuses: .None }
+    for (path, text) in files { p.files.push(Kept { path: path.clone(), is_folder: text == "/", read_only: false, bytes: std.bytes.of_str(text) }) }
+    p.remote.wake(p.time, 0)
+    p.remote.hear(.Added { device: 1, name: "work" })
+    p
+}
+
+priv fn Play.place(p: Play, path: str) -> Option<u64> { p.files.find_index({ file => file.path == path }) }
+
+priv fn facts(file: Kept) -> rdp.FileFacts { rdp.FileFacts { size: if file.is_folder { 0 } else { file.bytes.len() }, directory: file.is_folder, read_only: file.read_only, written: 1_000_000 } }
+
+/// The names in a folder. `pattern` ends with `*` or one name.
+priv fn Play.names(p: Play, pattern: str) -> Vec<str> {
+    let parts = pattern.split("\\")
+    let last = parts[parts.len() - 1].clone()
+    let folder = pattern[..pattern.len() - last.len()].clone()
+    let out: Vec<str> = if last == "*" { [".", ".."] } else { [] }
+    for file in p.files {
+        if file.path.starts_with(folder) && !file.path[folder.len()..].contains("\\") && (last == "*" || file.path[folder.len()..] == last) { out.push(file.path[folder.len()..].clone()) }
+    }
+    out
+}
+
+priv fn Play.reply(mut p: Play, file: u32, action: rdp.DriveAction) -> rdp.DriveReply {
+    if action is .Open(want) {
+        let place = p.place(want.path)
+        if p.refuses is .Some(why) && (want.writes || want.how != .Open) { return .Failed(why) }
+        if place is .None && want.path != "\\" {
+            if want.how == .Open { return .Failed(.NoSuchFile) }
+            p.files.push(Kept { path: want.path.clone(), is_folder: want.kind == .Directory, read_only: false, bytes: [] })
+        } else if want.how == .Create {
+            return .Failed(.Exists)
+        }
+        if place is .Some(i) && want.how is .Overwrite | .OverwriteOrCreate { p.files[i].bytes.clear() }
+        p.last_file += 1
+        p.open.insert(p.last_file, Hand { path: want.path.clone(), names: [], is_doomed: false })
+        return .Opened { file: p.last_file }
+    }
+    let .Some(hand) = p.open.remove(file) else { return .Failed(.BadHandle) }
+    let reply: rdp.DriveReply = .Done
+    let place = p.place(hand.path)
+    match action {
+        .Close => {
+            if hand.is_doomed && place is .Some(i) { let _ = p.files.try_remove(i) }
+            return .Done
+        }
+        .List { pattern, .. } => {
+            if pattern is .Some(some) { hand.names = p.names(some) }
+            if hand.names.is_empty() {
+                reply = .Failed(.NoMoreFiles)
+            } else if hand.names.try_remove(0) is .Some(name) {
+                let path = if hand.path == "\\" { "\\$name" } else { "${hand.path}\\$name" }
+                let known: rdp.FileFacts = if p.place(path) is .Some(i) { facts(p.files[i]) } else { rdp.FileFacts { directory: true } }
+                reply = .Entry { name, facts: known }
+            }
+        }
+        .Read { offset, length } => if place is .Some(i) {
+            let size = p.files[i].bytes.len()
+            let from = std.num.min(offset, size)
+            reply = .Data { bytes: p.files[i].bytes[from..std.num.min(from + length.to_u64(), size)].to_vec() }
+        },
+        .Write { offset, data } => if place is .Some(i) {
+            let bytes = p.files[i].bytes.clone()
+            if bytes.len() < offset + data.len() { bytes.resize_u8(offset + data.len(), 0) }
+            for k in 0..data.len() { bytes[offset + k] = data[k] }
+            p.files[i].bytes = bytes
+            reply = .Written { length: data.len().to_u32() }
+        },
+        .Query(_) => if place is .Some(i) { reply = .Facts(facts(p.files[i])) },
+        .Change(.Delete { yes }) => hand.is_doomed = yes,
+        .Change(.Basic { read_only, .. }) => if place is .Some(i) && read_only is .Some(yes) { p.files[i].read_only = yes },
+        .Change(.Size { bytes }) => if place is .Some(i) { p.files[i].bytes.resize_u8(bytes, 0) },
+        .Change(.Rename { path, .. }) => if place is .Some(i) { p.files[i].path = path.clone() },
+        .QueryVolume(_) => reply = .Volume(rdp.VolumeFacts { label: "", total: 8192, free: 4096 }),
+        _ => reply = .Failed(.NotSupported),
+    }
+    p.open.insert(file, hand)
+    reply
+}
+
+/// One round trip: the client answers all that it was asked. Returns whether there was anything.
+priv fn Play.turn(mut p: Play) -> bool {
+    let asks = p.remote.take_asks()
+    if asks.is_empty() { return false }
+    p.time += 20
+    p.rounds += 1
+    p.remote.wake(p.time, p.time * 10_000)
+    for message in asks {
+        let .Ok(request) = try rdp.DriveRequest.decode(message) else { continue }
+        let reply = p.reply(request.file, request.action)
+        let ignored: Vec<Vec<u8>> = []
+        let .Ok(news) = try rdp.hear_drives(request.answer(reply), mut ignored) else { continue }
+        for one in news { p.remote.hear(one) }
+    }
+    p.remote.settle()
+    true
+}
+
+/// What the kernel gets for a question: the body, or the error.
+priv fn Play.call(mut p: Play, code: u32, node: u64, body: [u8]) -> Result<Vec<u8>, u32> {
+    p.remote.take(question(77, code, node, body))
+    for _ in 0..40 {
+        for answer in p.remote.take_answers() {
+            let r = std.bytes.Reader.new(answer)
+            let _ = r.u32_le()
+            let error = r.u32_le() ?? 0
+            if r.u64_le() != .Some(77) { continue }
+            return if error == 0 { .Ok(answer[HEADER_OUT..].to_vec()) } else { .Err(0u32.wrapping_sub(error)) }
+        }
+        if !p.turn() { break }
+    }
+    .Err(0)
+}
+
+priv fn Play.rest(mut p: Play) { while p.turn() {} }
+
+priv fn number(bytes: [u8], at: u64) -> u64 {
+    let r = std.bytes.Reader.new(bytes[at..])
+    r.u64_le() ?? 0
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values { out.push_u64_le(value) }
+    out
+}
+
+/// The node of a path.
+priv fn Play.walk(mut p: Play, path: str) -> Result<u64, u32> {
+    let node = ROOT
+    for name in path.split("/") {
+        match p.call(1, node, std.bytes.of_str("$name\0")) {
+            .Ok(entry) => node = number(entry, 0),
+            .Err(code) => return .Err(code),
+        }
+    }
+    .Ok(node)
+}
+
+priv fn Play.read_all(mut p: Play, path: str) -> Result<Vec<u8>, u32> {
+    let .Ok(node) = p.walk(path) else { return .Err(ENOENT) }
+    match p.call(14, node, words([0])) {
+        .Ok(body) => {
+            let out = p.call(15, node, words([number(body, 0), 0, 4096, 0, 0]))
+            let _ = p.call(18, node, words([number(body, 0), 0, 0]))
+            out
+        }
+        .Err(code) => .Err(code),
+    }
+}
+
+/// The names in a folder.
+priv fn Play.list(mut p: Play, node: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(body) = p.call(27, node, words([0])) else { return out }
+    let handle = number(body, 0)
+    let .Ok(names) = p.call(28, node, words([handle, 0, 4096, 0, 0])) else { return out }
+    let at: u64 = 0
+    while at + 24 <= names.len() {
+        let length = number(names, at + 16) & 0xFFFF_FFFF
+        out.push(std.text.from_utf8_lossy(names[at + 24..at + 24 + length]))
+        at += (24 + length + 7) / 8 * 8
+    }
+    let _ = p.call(29, node, words([handle, 0, 0]))
+    out
+}
+
+/// Makes a file with something in it, up to where a program would go on.
+priv fn Play.save(mut p: Play, folder: u64, name: str, text: str) -> Result<u64, u32> {
+    let body = words([WRITES.to_u64() | 0o644 << 32, 0])
+    body.push_bytes(std.bytes.of_str("$name\0"))
+    let made = match p.call(35, folder, body) {
+        .Ok(made) => made,
+        .Err(code) => return .Err(code),
+    }
+    let (node, handle) = (number(made, 0), number(made, 128))
+    let load = words([handle, 0, text.len(), 0, 0])
+    load.push_bytes(std.bytes.of_str(text))
+    if p.call(16, node, load) is .Err(code) { return .Err(code) }
+    let end = p.call(25, node, words([handle, 0, 0]))
+    let _ = p.call(18, node, words([handle, 0, 0]))
+    if end is .Err(code) { .Err(code) } else { .Ok(node) }
+}
+
+priv fn Play.remove(mut p: Play, folder: u64, name: str) -> Result<Vec<u8>, u32> { p.call(10, folder, std.bytes.of_str("$name\0")) }
+
+test "a folder is listed once, whatever is asked about what is in it" {
+    let p = Play.new([("\\a", "/"), ("\\a\\one", "1"), ("\\a\\two", "22"), ("\\b", "bb")])
+    let .Ok(work) = p.walk("work") else { return assert false }
+    assert p.rounds == 0
+    assert p.list(ROOT) == [".", "..", "work"]
+    assert p.list(work) == [".", "..", "a", "b"]
+    assert p.rounds == 3 // open, the first name, the others
+    let .Ok(a) = p.walk("work/a") else { return assert false }
+    assert p.rounds == 3
+    assert p.list(a) == [".", "..", "one", "two"]
+    let .Ok(two) = p.walk("work/a/two") else { return assert false }
+    let .Ok(seen) = p.call(3, two, words([0, 0])) else { return assert false }
+    assert number(seen, 24) == 2
+    assert p.walk("work/a/three") == .Err(ENOENT)
+    assert p.rounds == 6
+}
+
+test "small files that are read one after the other take less than one round trip each" {
+    let files: Vec<(str, str)> = [("\\d", "/")]
+    for i in 0..60u64 { files.push(("\\d\\f$i", "number $i")) }
+    let p = Play.new(files)
+    for i in 0..60u64 { assert p.read_all("work/d/f$i") == .Ok(std.bytes.of_str("number $i")) }
+    assert p.rounds < 24
+    p.rest()
+    assert p.open.is_empty() // nothing stays open
+}
+
+test "small files are written without waiting once a folder takes them" {
+    let p = Play.new([("\\d", "/")])
+    let .Ok(folder) = p.walk("work/d") else { return assert false }
+    for i in 0..40u64 { assert p.save(folder, "f$i", "text $i") is .Ok(_) }
+    assert p.rounds < 12
+    p.rest()
+    for i in 0..40u64 {
+        let .Some(place) = p.place("\\d\\f$i") else { return assert false }
+        assert p.files[place].bytes == std.bytes.of_str("text $i")
+    }
+    assert p.open.is_empty() && p.remote.held == 0 && p.remote.handles.is_empty()
+    assert p.read_all("work/d/f7") == .Ok(b"text 7".to_vec())
+}
+
+test "what fails after a program went on is reported to the next one" {
+    let p = Play.new([("\\d", "/")])
+    let .Ok(folder) = p.walk("work/d") else { return assert false }
+    assert p.save(folder, "a", "1") is .Ok(_)
+    p.rest()
+    p.refuses = .Some(.Full)
+    assert p.save(folder, "b", "2") is .Ok(_)
+    p.rest()
+    assert p.walk("work/d/b") == .Err(ENOENT)
+    assert p.save(folder, "c", "3") == .Err(ENOSPC)
+    p.refuses = .None
+    assert p.save(folder, "d", "4") is .Ok(_)
+}
+
+test "files are removed and moved, also those that are read-only" {
+    let p = Play.new([("\\d", "/"), ("\\d\\a", "1"), ("\\d\\b", "2"), ("\\d\\c", "3")])
+    p.files[1].read_only = true
+    let .Ok(folder) = p.walk("work/d") else { return assert false }
+    for name in ["a", "b"] { assert p.remove(folder, name) is .Ok(_) }
+    assert p.remove(folder, "a") == .Err(ENOENT)
+    let body = words([folder])
+    body.push_bytes(b"c\0e\0")
+    assert p.call(12, folder, body) is .Ok(_)
+    p.rest()
+    assert p.list(folder) == [".", "..", "e"]
+    assert p.files.len() == 2 && p.files[1].path == "\\d\\e"
+    assert p.read_all("work/d/e") == .Ok(b"3".to_vec())
+}
+
+test "a client's change is seen, and soon" {
+    let p = Play.new([("\\a", "old")])
+    assert p.read_all("work/a") == .Ok(b"old".to_vec())
+    p.files[0].bytes = b"newer".to_vec()
+    p.time += FRESH_MS + 1
+    p.remote.wake(p.time, 0)
+    assert p.read_all("work/a") == .Ok(b"newer".to_vec())
+}
+
+test "programs get errors when the client takes its folder away" {
+    let p = Play.new([("\\a", "/"), ("\\a\\b", "1")])
+    p.remote.take(question(5, 1, ROOT, b"work\0"))
+    let _ = p.remote.take_answers()
+    p.remote.take(question(6, 1, 2, b"a\0"))
+    assert p.remote.take_answers().is_empty()
+    p.remote.hear(.Gone { device: 1 })
+    p.remote.settle()
+    assert p.remote.take_answers().len() == 1
+    assert p.walk("work") == .Err(ENOENT)
+    assert p.remote.is_empty()
+}
+
+test "what the kernel forgets is forgotten, with the folders above it" {
+    let p = Play.new([("\\a", "/"), ("\\a\\b", "/"), ("\\a\\b\\c", "1"), ("\\a\\b\\d", "2"), ("\\a\\b\\e", "3")])
+    for name in ["c", "d"] { assert p.read_all("work/a/b/$name") is .Ok(_) }
+    let .Ok(b) = p.walk("work/a/b") else { return assert false }
+    let .Ok(handle) = p.call(14, b + 1, words([0])) else { return assert false }
+    assert handle.len() > 0
+    p.rest()
+    // Folders go first here, which the kernel does not do, but files that are still written look like that.
+    for node in ROOT + 1..p.remote.inodes.len() { p.remote.take(question(1, 2, node, words([100]))) }
+    p.time += FRESH_MS + 1
+    p.remote.wake(p.time, 0)
+    p.remote.settle()
+    let _ = p.call(18, b + 1, words([number(handle, 0), 0, 0]))
+    p.rest()
+    p.remote.settle()
+    assert p.remote.handles.is_empty() && p.remote.chunks.is_empty() && p.open.is_empty()
+    assert p.remote.unused.len() == p.remote.inodes.len() - 2
+    assert p.read_all("work/a/b/c") == .Ok(b"1".to_vec())
+}
+
+test "two folders of one name can be told apart, and names cannot lead out" {
+    let p = Play.new([])
+    p.remote.hear(.Added { device: 2, name: "work" })
+    p.remote.hear(.Added { device: 3, name: "../x" })
+    assert p.list(ROOT) == [".", "..", "work", "work 2", ".._x"]
+}
+
+test "only names that every system takes are trusted" {
+    for name in ["a.txt", "ein Bär", ".hidden", "console"] { assert is_plain(name) }
+    for name in ["a:b", "what?", "end.", "end ", "con", "NUL.txt", "com1", "a\\b", "..", ""] { assert !is_plain(name) }
+}
+
+test "the window grows while answers come quickly, and shrinks when they wait" {
+    let w = Window {}
+    for i in 0..100u64 {
+        while w.is_open() { w.sent(65536) }
+        w.answered(65536, 20, i)
+    }
+    assert w.size > 2_000_000
+    for i in 0..100u64 { w.answered(65536, 400, 1000 + i * 400) }
+    assert w.size == LEAST_WINDOW
+}
+
+test "nothing that the kernel or a client says traps" (seed: u64, mut tape: std.Tape) {
+    let p = Play.new([("\\a", "/"), ("\\a\\b", "1"), ("\\c", "text")])
+    let codes: Vec<u32> = [1, 1, 1, 2, 3, 4, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 25, 27, 28, 29, 35, 36, 42, 45]
+    for i in 0..60u64 {
+        let body: Vec<u8> = []
+        let code = codes[tape.pick(codes.len())]
+        if code == 1 || code == 10 || code == 11 {
+            let names: Vec<[u8]> = [b"work\0", b"a\0", b"b\0", b"c\0", b"new\0"]
+            body = names[tape.pick(names.len())].to_vec()
+        } else {
+            for _ in 0..tape.pick(12) { body.push_u64_le(tape.pick(6)) }
+            if tape.pick(3) == 0 { body.push_bytes(b"x\0y\0") }
+        }
+        p.remote.take(question(i + 1, code, tape.pick(6), body))
+        if tape.pick(3) == 0 { let _ = p.turn() }
+        if tape.pick(8) == 0 { p.remote.hear(.Answered { device: 1, question: p.remote.last_question, status: if tape.pick(2) == 0 { 0 } else { 0xC000_0022 }, body }) }
+        if tape.pick(80) == 0 { p.remote.hear(.Gone { device: 1 }) }
+    }
+    // Everything gets an answer in the end.
+    for _ in 0..200 { if !p.turn() { break } }
+    p.remote.settle()
+    assert p.remote.blocked.is_empty() && p.remote.asked.is_empty()
+}

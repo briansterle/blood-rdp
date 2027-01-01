@@ -2,16 +2,18 @@ namespace rdp.mount
 
 @derive(Copy)
 @repr(transparent)
-priv struct Raw { priv raw: u64 }
+struct Raw { priv raw: u64 }
 
 /// Each task owns its own `Raw`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open() -> Option<Raw> = "rm_open"
-    priv fn close(m: Raw) = "rm_close"
-    priv fn fd(m: Raw) -> i32 = "rm_fd"
-    priv fn folder(m: Raw, mut out: [u8]) -> u64 = "rm_folder"
-    priv fn read(m: Raw, mut out: [u8]) -> u64 = "rm_read"
-    priv fn write(m: Raw, data: [u8]) = "rm_write"
+    fn open() -> Option<Raw> = "rm_open"
+    /// Mounts a folder that can be written to, in a place where people find it.
+    fn open_shares() -> Option<Raw> = "rm_open_shares"
+    fn close(m: Raw) = "rm_close"
+    fn fd(m: Raw) -> i32 = "rm_fd"
+    fn folder(m: Raw, mut out: [u8]) -> u64 = "rm_folder"
+    fn read(m: Raw, mut out: [u8]) -> u64 = "rm_read"
+    fn write(m: Raw, data: [u8]) = "rm_write"
 }
 
 /// Questions are short, but the kernel wants room for the longest there could be.
@@ -59,11 +61,15 @@ pub fn Mount.add(mut m: Mount, list: u32, files: [rdp.CopiedFile]) -> Option<Vec
 /// Mounts an empty folder in the user's runtime directory.
 priv fn Mount.mount(mut m: Mount) needs { Sys } {
     let .Some(raw) = Sys.open() else { return }
-    let name: Vec<u8> = Vec.filled(256, 0)
-    name.truncate(Sys.folder(raw, mut name))
-    m.folder = std.text.from_utf8_lossy(name)
+    m.folder = folder_of(raw)
     m.question = Vec.filled(QUESTION_BYTES, 0)
     m.handle = .Some(raw)
+}
+
+fn folder_of(raw: Raw) -> str needs { Sys } {
+    let name: Vec<u8> = Vec.filled(256, 0)
+    name.truncate(Sys.folder(raw, mut name))
+    std.text.from_utf8_lossy(name)
 }
 
 /// Answers what programs want, as far as it is here.

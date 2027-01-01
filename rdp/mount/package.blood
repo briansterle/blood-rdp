@@ -1,5 +1,5 @@
-/// `rdp.mount`: a folder that shows the files on the peer's clipboard, and gets what is in them when a
-/// program reads them.
+/// `rdp.mount`: folders here that show files of the peer: those on its clipboard, which can only be read, and the
+/// folders that a client shares.
 ///
 /// It speaks FUSE with the kernel. `mount_shim.c` runs as trusted native code: it starts `fusermount3`, which
 /// lets any user mount such a folder.
