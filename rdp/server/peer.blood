@@ -15,6 +15,9 @@ pub linear struct Peer {
     /// How many tiles to look at in one go: all of them on a fast link, a few on a slow one, where
     /// the rest would be old by the time it could be sent.
     priv reach: u64
+    /// Tiles in the picture being sent, and how many of them are still to be looked at.
+    priv taken: u64
+    priv left: u64
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
     priv body: Vec<u8>
@@ -47,6 +50,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         link
         tracker: rdp.codec.Tracker.new(session.desktop.width.to_u64(), session.desktop.height.to_u64())
         reach: EVERYTHING
+        taken: 0
+        left: 0
         planar: rdp.codec.Planar.new()
         coded: []
         body: []
@@ -111,27 +116,36 @@ pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys } {
     link.close()
 }
 
-/// Notes that `area` of the desktop may have changed.
+/// Notes that `area` of the desktop may have changed. Not while `is_drawing`: the picture being sent
+/// does not show the change, so the mark would be lost.
 pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
 
-/// Whether there is something to draw and room to send it. If there is no room, wait until the
-/// socket is writable.
-pub fn Peer.is_ready(p: Peer) -> bool { p.visible && !p.tracker.is_clean() && !p.link.is_full() }
+/// Whether there is something new to draw.
+pub fn Peer.is_behind(p: Peer) -> bool { p.visible && !p.tracker.is_clean() }
 
-/// Whether output waits for the network.
+/// Whether a picture has been sent only in part. Go on with `draw` once `is_full` is false, or give
+/// it up with `begin`.
+pub fn Peer.is_drawing(p: Peer) -> bool { p.visible && p.left > 0 && !p.tracker.is_clean() }
+
+/// Whether output waits for the network. If so, wait until the socket is writable.
 pub fn Peer.is_full(p: Peer) -> bool { p.link.is_full() }
 
-/// Replaces `areas` with the areas `draw` needs in their newest state.
-pub fn Peer.wanted(p: Peer, mut areas: Vec<rdp.codec.Rect>) { p.tracker.wanted(p.reach, mut areas) }
+/// Starts a new picture, and replaces `areas` with what `draw` needs of it in its newest state.
+/// What an unfinished picture left out is part of the new one.
+pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
+    p.reach = if p.left > 0 { std.num.max(MIN_REACH, (p.taken - p.left) * 2) } else { std.num.min(p.reach * 2, EVERYTHING) }
+    p.taken = std.num.min(p.reach, p.tracker.open_tiles())
+    p.left = p.taken
+    p.tracker.wanted(p.taken, mut areas)
+}
 
-/// Sends what changed in `image` until the network has enough for now, and returns how many bytes
-/// that took. Whatever is left stays marked.
+/// Sends what changed in `image`, until all of it is sent or the network has enough for now.
+/// Returns how many bytes that took.
 pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
-    let limit = p.reach
     p.body.clear()
     rdp.begin_bitmaps(mut p.body)
-    while !p.link.is_full() && p.tracker.next(image, mut limit) is .Some(tile) {
+    while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(tile) {
         p.push_tile(image, tile)
         if p.link.tx.len() >= PIECE {
             sent += p.link.tx.len()
@@ -141,7 +155,6 @@ pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net
     if p.body.len() > rdp.BITMAPS_HEAD { rdp.push_update(mut p.link.tx, .Bitmap, p.body) }
     sent += p.link.tx.len()
     p.link.flush()?
-    p.reach = if p.link.is_full() { std.num.max(MIN_REACH, (p.reach - limit) * 2) } else { EVERYTHING }
     sent
 }
 

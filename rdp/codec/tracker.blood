@@ -59,6 +59,9 @@ pub fn Tracker.mark(mut t: Tracker, area: Rect) {
 /// Whether every change has been dealt with.
 pub fn Tracker.is_clean(t: Tracker) -> bool { t.open == 0 }
 
+/// How many tiles have yet to be looked at.
+pub fn Tracker.open_tiles(t: Tracker) -> u64 { t.open }
+
 priv fn Tracker.bounds(t: Tracker, i: u64) -> Rect {
     t.shown.clip(Rect { x: i % t.columns * TILE, y: i / t.columns * TILE, width: TILE, height: TILE })
 }

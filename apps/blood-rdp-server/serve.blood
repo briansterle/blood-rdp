@@ -8,11 +8,23 @@ priv struct Totals { frames: u64 = 0, bytes: u64 = 0 }
 const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
 const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
 
+/// How long one picture may take to send before a newer one replaces the rest of it. Finishing it
+/// keeps moving content in one piece; giving up keeps a slow link from showing the past.
+const MAX_PICTURE_MS: u64 = 16
+
+/// Most areas to remember one by one.
+const MAX_LATER: u64 = 256
+
+/// Notes `area` for the next picture.
+priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
+    if later.len() < MAX_LATER { later.push(area) } else { later[MAX_LATER - 1] = later[MAX_LATER - 1].union(area) }
+}
+
 /// Shows the real screen until the client leaves.
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -23,18 +35,29 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut total
     std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     let wakeups: Vec<std.sys.PollEvent> = []
     let waited_for_room = false
+    let later: Vec<rdp.codec.Rect> = []
+    let begun = std.time.Timer.start()
     while true {
         events.clear()
         peer.listen(mut events)?
         screen.play(events)
         screen.changes(mut areas)?
-        for area in areas { peer.mark(area) }
-        if peer.is_ready() {
-            peer.wanted(mut areas)
-            screen.grab(areas, mut image)?
-            totals.bytes += peer.draw(image)?
-            totals.frames += 1
-            continue // the grab may have read news from the display already
+        for area in areas { remember(mut later, area) }
+        if !peer.is_full() {
+            if peer.is_drawing() && begun.elapsed_ms() < MAX_PICTURE_MS {
+                totals.bytes += peer.draw(image)?
+                continue
+            }
+            for area in later { peer.mark(area) }
+            later.clear()
+            if peer.is_behind() {
+                peer.begin(mut areas)
+                screen.grab(areas, mut image)?
+                begun = std.time.Timer.start()
+                totals.bytes += peer.draw(image)?
+                totals.frames += 1
+                continue // the grab may have read news from the display already
+            }
         }
         if peer.is_full() != waited_for_room {
             waited_for_room = peer.is_full()
@@ -50,12 +73,14 @@ pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.sys.
     let size = peer.session.desktop
     let demo = Demo.new(size)
     let events: Vec<rdp.Input> = []
+    let areas: Vec<rdp.codec.Rect> = []
     while true {
         events.clear()
         peer.listen(mut events)?
         demo.step(events)
-        peer.mark(rdp.codec.Rect { x: 0, y: 0, width: demo.image.width, height: demo.image.height })
-        if peer.is_ready() {
+        if !peer.is_full() {
+            peer.mark(rdp.codec.Rect { x: 0, y: 0, width: demo.image.width, height: demo.image.height })
+            peer.begin(mut areas)
             totals.bytes += peer.draw(demo.image)?
             totals.frames += 1
         }
