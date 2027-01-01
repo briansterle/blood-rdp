@@ -13,6 +13,8 @@ priv struct Surface {
     place: Option<(u64, u64)>
     /// What changed since the last frame ended.
     damage: rdp.codec.Rect
+    /// What later steps of its tiles build on, once a tile came in steps.
+    steps: Option<rdp.codec.Progressive>
 }
 
 linear struct Canvas {
@@ -20,6 +22,8 @@ linear struct Canvas {
     priv kept: Vec<Option<rdp.codec.Image>>
     priv kept_pixels: u64
     priv planar: rdp.codec.Planar
+    priv clear: rdp.codec.Clear
+    priv remotefx: rdp.codec.RemoteFx
     priv tile: rdp.codec.Image
     priv planes: rdp.h264.Planes
     priv video: Option<rdp.h264.Decoder>
@@ -36,6 +40,8 @@ fn Canvas.open() -> Canvas needs { rdp.h264.Sys } {
         kept: []
         kept_pixels: 0
         planar: rdp.codec.Planar.new()
+        clear: rdp.codec.Clear.new()
+        remotefx: rdp.codec.RemoteFx.new()
         tile: rdp.codec.Image.new(0, 0)
         planes: rdp.h264.Planes.new(0, 0)
         video
@@ -80,7 +86,7 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
         .CreateSurface { surface, width, height } => {
             if c.surfaces.len() >= MAX_SURFACES { fail rdp.codec.Error.Malformed }
             c.drop_surface(surface)
-            c.surfaces.push(Surface { id: surface, image: rdp.codec.Image.new(width.to_u64(), height.to_u64()), place: .None, damage: NOTHING })
+            c.surfaces.push(Surface { id: surface, image: rdp.codec.Image.new(width.to_u64(), height.to_u64()), place: .None, damage: NOTHING, steps: .None })
         }
         .DeleteSurface { surface } => c.drop_surface(surface),
         .ShowSurface { surface, x, y } => {
@@ -120,8 +126,17 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
             c.kept[slot.to_u64()] = .Some(source)
         }
         .Drop { slot } => c.drop_kept(slot),
-        .Refine { .. } => fail rdp.codec.Error.Unsupported,
-        .Confirm(_) | .Start { .. } | .EndRefine { .. } | .DeclineCache | .Other => {}
+        .Refine { surface, data } => {
+            let i = c.find(surface)?
+            let old = std.mem.take(mut c.surfaces[i].steps)
+            let steps = if move old is .Some(p) { p } else { rdp.codec.Progressive.new(c.surfaces[i].image.width, c.surfaces[i].image.height) }
+            let painted = steps.draw(data, mut c.surfaces[i].image)?
+            c.surfaces[i].steps = .Some(steps)
+            c.changed(i, painted)
+        }
+        // The steps stay until the surface goes, as a server may end one set while it uses another.
+        .EndRefine { .. } => {}
+        .Confirm(_) | .Start { .. } | .DeclineCache | .Other => {}
     }
 }
 
@@ -150,8 +165,18 @@ priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.
             c.tile.reset(area.width, area.height)
             for p in 0..c.tile.pixels.len() { c.tile.pixels[p] = rdp.codec.OPAQUE | std.bytes.load_u32_le(data, p * 4) }
         }
+        .Clear => {
+            // What the data leaves out stays as it is.
+            if c.surfaces[i].image.clip(area) != area { fail rdp.codec.Error.Malformed }
+            c.tile = c.surfaces[i].image.cut(area)
+            c.clear.decode(data, mut c.tile)?
+        }
+        .RemoteFx => {
+            let painted = c.remotefx.draw(data, mut c.surfaces[i].image, area.x, area.y)?
+            c.changed(i, painted)
+            return
+        }
         .Alpha => return, // the output is opaque
-        .Clear | .RemoteFx => fail rdp.codec.Error.Unsupported,
     }
     let painted = c.surfaces[i].image.blit(area, c.tile)
     c.changed(i, painted)

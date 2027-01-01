@@ -1,0 +1,251 @@
+/// ClearCodec: text and flat areas without loss, built from caches of pixel columns and glyphs
+/// ([MS-RDPEGFX] 2.2.4.1, 3.3.8.1).
+namespace rdp.codec
+
+const GLYPHS: u64 = 4000
+const MAX_GLYPH: u64 = 1024 * 1024
+const BARS: u64 = 32_768
+const SHORT_BARS: u64 = 16_384
+const MAX_BAR: u64 = 52
+
+/// The caches of one connection.
+pub struct Clear {
+    priv glyphs: Vec<Vec<u32>>
+    /// Whole columns of a band, and the parts of columns that differ from the background. Each is
+    /// filled in turn, the oldest first.
+    priv bars: Vec<Vec<u32>>
+    priv next_bar: u64
+    priv short_bars: Vec<Vec<u32>>
+    priv next_short: u64
+    priv part: Image
+    priv planes: Vec<u8>
+}
+
+pub fn Clear.new() -> Clear {
+    Clear { glyphs: [], bars: [], next_bar: 0, short_bars: [], next_short: 0, part: Image.new(0, 0), planes: [] }
+}
+
+/// Stores `value` at `slot`, and makes the cache long enough first.
+priv fn store(mut cache: Vec<Vec<u32>>, slot: u64, move value: Vec<u32>) {
+    make_room(mut cache, slot + 1)
+    cache[slot] = value
+}
+
+priv fn make_room(mut cache: Vec<Vec<u32>>, slots: u64) {
+    if slots <= cache.len() { return }
+    cache.reserve(slots - cache.len())
+    while cache.len() < slots { cache.push([]) }
+}
+
+/// Decodes `data` into `image`, which has the size of the area to draw and holds what is there now.
+pub fn Clear.decode(mut c: Clear, data: [u8], mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    let flags = s.u8()?
+    let _ = s.u8()? // a sequence number, which the transport makes needless
+    if flags & 4 != 0 { c.next_bar = 0; c.next_short = 0 }
+    let area = image.width * image.height
+    let glyph: Option<u64> = .None
+    if flags & 1 != 0 {
+        let slot = s.u16()?
+        if slot >= GLYPHS || area > MAX_GLYPH { fail .Malformed }
+        if flags & 2 != 0 {
+            if slot >= c.glyphs.len() || c.glyphs[slot].len() < area { fail .Malformed }
+            let all = image.pixels.slice_mut(0, area)
+            all.copy_from(c.glyphs[slot].view_of()[0..area])
+        } else {
+            glyph = .Some(slot)
+        }
+    } else if flags & 2 != 0 { fail .Malformed }
+    if s.left() == 0 && flags & 2 != 0 { return }
+
+    let residual = s.u32()?
+    let bands = s.u32()?
+    let parts = s.u32()?
+    let at = s.skip(residual)?
+    if residual > 0 { draw_residual(data[at..at + residual], mut image)? }
+    at = s.skip(bands)?
+    c.draw_bands(data[at..at + bands], mut image)?
+    at = s.skip(parts)?
+    c.draw_parts(data[at..at + parts], mut image)?
+    if glyph is .Some(slot) { store(mut c.glyphs, slot, image.pixels.clone()) }
+}
+
+/// Runs of one color, over the whole image.
+priv fn draw_residual(data: [u8], mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    let at: u64 = 0
+    while s.left() > 0 {
+        let color = s.color()?
+        let run = s.count()?
+        if run > image.pixels.len() - at { fail .Malformed }
+        for i in at..at + run { image.pixels[i] = color }
+        at += run
+    }
+    if at != image.pixels.len() { fail .Malformed }
+}
+
+/// Bands: a background, and on each column a stretch of other pixels.
+priv fn Clear.draw_bands(mut c: Clear, data: [u8], mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    while s.left() > 0 {
+        let left = s.u16()?
+        let right = s.u16()?
+        let top = s.u16()?
+        let bottom = s.u16()?
+        let background = s.color()?
+        if right < left || bottom < top || right >= image.width || bottom >= image.height { fail .Malformed }
+        let height = bottom - top + 1
+        if height > MAX_BAR { fail .Malformed }
+        for x in left..right + 1 {
+            let slot = c.read_bar(mut s, height, background)?
+            for y in 0..height { image.pixels[(top + y) * image.width + x] = c.bars[slot][y] }
+        }
+    }
+}
+
+/// Reads the code of one column and returns the slot that holds it.
+priv fn Clear.read_bar(mut c: Clear, mut s: Source, height: u64, background: u32) -> u64 fails { Error } {
+    let code = s.u16()?
+    if code & 0x8000 != 0 {
+        let slot = code & 0x7FFF
+        // A column of another height, or none: what it shows is not defined, but it is no error.
+        make_room(mut c.bars, slot + 1)
+        if c.bars[slot].len() < height { c.bars[slot] = Vec.filled(height, OPAQUE) }
+        return slot
+    }
+    let from: u64 = 0
+    let short: u64 = 0
+    if code & 0x4000 != 0 {
+        short = code & 0x3FFF
+        from = s.u8()?.to_u64()
+        if short >= c.short_bars.len() { fail .Malformed }
+    } else {
+        from = code & 0xFF
+        let to = code >> 8 & 0x3F
+        if to < from || to - from > MAX_BAR { fail .Malformed }
+        let pixels: Vec<u32> = Vec.with_capacity(to - from)
+        for _ in from..to { pixels.push(s.color()?) }
+        short = c.next_short
+        store(mut c.short_bars, short, pixels)
+        c.next_short = (c.next_short + 1) % SHORT_BARS
+    }
+    let bar: Vec<u32> = Vec.filled(height, background)
+    for i in 0..c.short_bars[short].len() { if from + i < height { bar[from + i] = c.short_bars[short][i] } }
+    let slot = c.next_bar
+    store(mut c.bars, slot, bar)
+    c.next_bar = (c.next_bar + 1) % BARS
+    slot
+}
+
+/// Rectangles, each in a coding of its own.
+priv fn Clear.draw_parts(mut c: Clear, data: [u8], mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    while s.left() > 0 {
+        let x = s.u16()?
+        let y = s.u16()?
+        let width = s.u16()?
+        let height = s.u16()?
+        let size = s.u32()?
+        let codec = s.u8()?
+        let at = s.skip(size)?
+        if x + width > image.width || y + height > image.height { fail .Malformed }
+        c.part.reset(width, height)
+        let coded = data[at..at + size]
+        match codec {
+            0 => {
+                if size != width * height * 3 { fail .Malformed }
+                let raw = Source.new(coded)
+                for i in 0..width * height { c.part.pixels[i] = raw.color()? }
+            }
+            1 => decode_chroma(coded, mut c.planes, mut c.part)?,
+            2 => decode_palette(coded, mut c.part)?,
+            _ => fail .Unsupported,
+        }
+        let _ = image.blit(Rect { x, y, width, height }, c.part)
+    }
+}
+
+/// A palette, then runs. Each may end in a stretch of colors that follow each other in the palette.
+priv fn decode_palette(data: [u8], mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    let count = s.u8()?.to_u64()
+    if count == 0 || count > 127 { fail .Malformed }
+    let palette: [u32; 128] = [OPAQUE; 128]
+    for i in 0..count { palette[i] = s.color()? }
+    let bits: u32 = if count == 1 { 1 } else { 64 - (count - 1).leading_zeros().to_u32() }
+    let at: u64 = 0
+    let total = image.pixels.len()
+    while at < total {
+        let code = s.u8()?.to_u64()
+        let stop = code & ((1u64 << bits) - 1)
+        let depth = code >> bits
+        let run = s.count()?
+        if stop >= count || depth > stop || run + depth + 1 > total - at { fail .Malformed }
+        for i in at..at + run { image.pixels[i] = palette[stop - depth] }
+        at += run
+        for i in stop - depth..stop + 1 { image.pixels[at] = palette[i]; at += 1 }
+    }
+}
+
+/// NSCodec: brightness and two color differences, each run-length coded ([MS-RDPNSC] 2.2.2).
+priv fn decode_chroma(data: [u8], mut planes: Vec<u8>, mut image: Image) fails { Error } {
+    let s = Source.new(data)
+    let sizes: [u64; 4] = [0; 4]
+    for i in 0..4u64 { sizes[i] = s.u32()? }
+    let loss = s.u8()?
+    let halved = s.u8()? != 0
+    let _ = s.u16()?
+    if loss < 1 || loss > 7 { fail .Malformed }
+    let shift = (loss - 1).to_u32()
+    let (width, height) = (image.width, image.height)
+    let wide = if halved { (width + 7) / 8 * 8 } else { width }
+    let half = if halved { wide / 2 } else { wide }
+    let luma = wide * height
+    let chroma = half * (if halved { (height + 1) / 2 } else { height })
+    let needed = luma + 2 * chroma
+    if planes.len() < needed { planes.resize_u8(needed, 0) }
+    let to: u64 = 0
+    for i in 0..3u64 {
+        let full = if i == 0 { luma } else { chroma }
+        let from = s.skip(sizes[i])?
+        decode_runs(data[from..from + sizes[i]], mut planes.slice_mut(to, to + full))?
+        to += full
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let c = luma + (if halved { y / 2 * half + x / 2 } else { y * half + x })
+            let l = planes[y * wide + x].to_i32()
+            let orange = (planes[c].to_u32() << shift).to_u8().to_i8().to_i32()
+            let green = (planes[c + chroma].to_u32() << shift).to_u8().to_i8().to_i32()
+            image.pixels[y * width + x] = OPAQUE | (clamp_byte(l + orange - green) << 16) | (clamp_byte(l + green) << 8) | clamp_byte(l - orange - green)
+        }
+    }
+}
+
+/// One plane of NSCodec: left out, as it is, or in runs with the last four bytes as they are.
+priv fn decode_runs(data: [u8], mut plane: [u8]) fails { Error } {
+    if data.len() == 0 {
+        for i in 0..plane.len() { plane[i] = 0xFF }
+        return
+    }
+    if data.len() >= plane.len() {
+        for i in 0..plane.len() { plane[i] = data[i] }
+        return
+    }
+    let s = Source.new(data)
+    let at: u64 = 0
+    while plane.len() - at > 4 {
+        let value = s.u8()?
+        let run: u64 = 1
+        if plane.len() - at > 5 && s.left() > 0 && data[s.at] == value {
+            s.at += 1
+            let short = s.u8()?.to_u64()
+            run = if short < 0xFF { short + 2 } else { s.u32()? }
+        }
+        if run > plane.len() - at { fail .Malformed }
+        for i in at..at + run { plane[i] = value }
+        at += run
+    }
+    if plane.len() - at != 4 { fail .Malformed }
+    for i in at..at + 4 { plane[i] = s.u8()? }
+}

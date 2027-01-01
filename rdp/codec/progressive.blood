@@ -1,0 +1,214 @@
+/// Progressive RemoteFX: tiles that first come coarse and get finer step by step
+/// ([MS-RDPEGFX] 2.2.4.2, 3.2.8.1).
+namespace rdp.codec
+
+const STEP_ORDER: [u64; 10] = [9, 6, 7, 8, 3, 4, 5, 0, 1, 2]
+
+/// What the next step of a tile builds on, for each of its three planes.
+priv struct Kept {
+    values: Vec<i16>
+    /// The sign of each value as first coded, or zero while it is still zero.
+    signs: Vec<i8>
+    /// How many low bits of each band are still missing.
+    missing: [[u32; 10]; 3]
+}
+
+/// The tiles of one surface.
+pub struct Progressive {
+    priv columns: u64
+    priv tiles: Vec<Option<Kept>>
+    priv bench: Workbench
+}
+
+pub fn Progressive.new(width: u64, height: u64) -> Progressive {
+    let columns = (width + 63) / 64
+    let tiles: Vec<Option<Kept>> = []
+    for _ in 0..columns * ((height + 63) / 64) { tiles.push(.None) }
+    Progressive { columns, tiles, bench: Workbench.new() }
+}
+
+/// Draws a message on the surface. Returns what changed.
+pub fn Progressive.draw(mut p: Progressive, data: [u8], mut image: Image) -> Rect fails { Error } {
+    let s = Source.new(data)
+    let changed = Rect { x: 0, y: 0, width: 0, height: 0 }
+    while s.left() > 0 {
+        let (kind, from, to) = next_block(mut s)?
+        if kind == 0xCCC4 { changed = changed.union(p.draw_region(data[from..to], mut image)?) }
+    }
+    changed
+}
+
+/// The quantizers that a region offers its tiles.
+priv struct Choice {
+    base: Vec<[u32; 10]>
+    /// Bits left out at each quality, for each plane.
+    steps: Vec<[[u32; 10]; 3]>
+}
+
+/// The bits that plane `i` of a tile misses at `quality`.
+priv fn Choice.missing(c: Choice, i: u64, base: u64, quality: u64) -> [u32; 10] fails { Error } {
+    if base >= c.base.len() || (quality != 0xFF && quality >= c.steps.len()) { fail .Malformed }
+    let bits = c.base[base]
+    if quality != 0xFF { for band in 0..10u64 { bits[band] += c.steps[quality][i][band] } }
+    bits
+}
+
+priv fn Progressive.draw_region(mut p: Progressive, data: [u8], mut image: Image) -> Rect fails { Error } {
+    let s = Source.new(data)
+    if s.u8()? != 64 { fail .Malformed }
+    let places = s.u16()?
+    let bases = s.u8()?
+    let steps = s.u8()?
+    let layout = if s.u8()? & 1 != 0 { EXTENDED } else { PLAIN }
+    let tiles = s.u16()?
+    let _ = s.u32()?
+    let rects = read_places(mut s, places, 0, 0)?
+    let choice = Choice { base: [], steps: [] }
+    for _ in 0..bases {
+        let at = s.skip(5)?
+        let bits = read_quantizers(data[at..at + 5], STEP_ORDER)
+        for band in 0..10u64 { if bits[band] < 6 { fail .Malformed } }
+        choice.base.push(bits)
+    }
+    for _ in 0..steps {
+        let at = s.skip(16)? + 1
+        choice.steps.push([
+            read_quantizers(data[at..at + 5], STEP_ORDER),
+            read_quantizers(data[at + 5..at + 10], STEP_ORDER),
+            read_quantizers(data[at + 10..at + 15], STEP_ORDER),
+        ])
+    }
+    let changed = Rect { x: 0, y: 0, width: 0, height: 0 }
+    for _ in 0..tiles {
+        let (kind, from, to) = next_block(mut s)?
+        let tile = Source.new(data[from..to])
+        let chosen: [u64; 3] = [tile.u8()?.to_u64(), tile.u8()?.to_u64(), tile.u8()?.to_u64()]
+        let column = tile.u16()?
+        let row = tile.u16()?
+        let index = row * p.columns + column
+        if column >= p.columns || index >= p.tiles.len() { fail .Malformed }
+        match kind {
+            0xCCC5 | 0xCCC6 => {
+                let adds = tile.u8()? & 1 != 0
+                let quality: u64 = if kind == 0xCCC5 { 0xFF } else { tile.u8()?.to_u64() }
+                let missing: [[u32; 10]; 3] = [choice.missing(0, chosen[0], quality)?, choice.missing(1, chosen[1], quality)?, choice.missing(2, chosen[2], quality)?]
+                let sizes: [u64; 3] = [tile.u16()?, tile.u16()?, tile.u16()?]
+                let _ = tile.u16()? // the size of a part without meaning
+                let at = from + tile.at
+                let _ = tile.skip(sizes[0] + sizes[1] + sizes[2])?
+                p.start_tile(index, data[at..to], sizes, missing, adds, layout)?
+            }
+            0xCCC7 => {
+                let quality = tile.u8()?.to_u64()
+                let missing: [[u32; 10]; 3] = [choice.missing(0, chosen[0], quality)?, choice.missing(1, chosen[1], quality)?, choice.missing(2, chosen[2], quality)?]
+                let sizes: [u64; 6] = [tile.u16()?, tile.u16()?, tile.u16()?, tile.u16()?, tile.u16()?, tile.u16()?]
+                let at = from + tile.at
+                let _ = tile.skip(sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5])?
+                p.refine_tile(index, data[at..to], sizes, missing, layout)?
+            }
+            _ => fail .Malformed,
+        }
+        p.bench.color()
+        changed = changed.union(draw_tile(mut image, p.bench.pixels, column * 64, row * 64, rects))
+    }
+    changed
+}
+
+/// Decodes the first step of a tile, which replaces it, or is added to it if `adds` is set.
+priv fn Progressive.start_tile(mut p: Progressive, index: u64, data: [u8], sizes: [u64; 3], missing: [[u32; 10]; 3], adds: bool, layout: Layout) fails { Error } {
+    let old = std.mem.take(mut p.tiles[index])
+    let kept = if move old is .Some(k) { k } else { Kept { values: Vec.filled(3 * AREA, 0), signs: Vec.filled(3 * AREA, 0), missing } }
+    kept.missing = missing
+    let at: u64 = 0
+    for i in 0..3u64 {
+        decode_entropy(data[at..at + sizes[i]], .Rlgr1, mut p.bench.planes[i].slice_mut(0, AREA))?
+        at += sizes[i]
+        let plane = p.bench.planes[i].slice_mut(0, AREA)
+        for n in 0..AREA { kept.signs[i * AREA + n] = std.num.clamp(plane[n], -1, 1).to_i8() }
+        add_up(mut plane[AREA - layout.sizes[9]..AREA])?
+        let shifts = missing[i]
+        for band in 0..10u64 { shifts[band] -= 1 }
+        scale_up(mut plane, shifts, layout)
+        for n in 0..AREA {
+            if adds { plane[n] = to_i16_range(plane[n] + kept.values[i * AREA + n].to_i32()) }
+            kept.values[i * AREA + n] = plane[n].to_i16()
+        }
+        p.bench.finish(i, layout)
+    }
+    p.tiles[index] = .Some(kept)
+}
+
+/// Adds the bits of one more step to a tile.
+priv fn Progressive.refine_tile(mut p: Progressive, index: u64, data: [u8], sizes: [u64; 6], missing: [[u32; 10]; 3], layout: Layout) fails { Error } {
+    let .Some(kept) = std.mem.take(mut p.tiles[index]) else { fail .Malformed }
+    let at: u64 = 0
+    for i in 0..3u64 {
+        let sparse = Sparse { bits: Bits.new(data[at..at + sizes[2 * i]]), slope: 8, zeros: 0, number_next: false }
+        at += sizes[2 * i]
+        let raw = Bits.new(data[at..at + sizes[2 * i + 1]])
+        at += sizes[2 * i + 1]
+        let n = i * AREA
+        for band in 0..10u64 {
+            let end = n + layout.sizes[band]
+            if missing[i][band] > kept.missing[i][band] { fail .Malformed }
+            let count = kept.missing[i][band] - missing[i][band]
+            if count > 15 { fail .Malformed }
+            if count > 0 {
+                let shift = missing[i][band] - 1
+                while n < end {
+                    let sign = if band == 9 { 1 } else { kept.signs[n].to_i32() }
+                    let more: i32 = 0
+                    if sign == 0 {
+                        more = sparse.read(count)
+                        kept.signs[n] = std.num.clamp(more, -1, 1).to_i8()
+                    } else {
+                        more = sign * raw.take(count).to_i32()
+                    }
+                    let value = kept.values[n].to_i64() + (more.to_i64() << shift.to_i64())
+                    if value < -32768 || value > 32767 { fail .Malformed }
+                    kept.values[n] = value.to_i16()
+                    n += 1
+                }
+            }
+            n = end
+        }
+        let plane = p.bench.planes[i].slice_mut(0, AREA)
+        for k in 0..AREA { plane[k] = kept.values[i * AREA + k].to_i32() }
+        p.bench.finish(i, layout)
+    }
+    kept.missing = missing
+    p.tiles[index] = .Some(kept)
+}
+
+/// Values that were zero so far and mostly stay so: runs of zeros, each followed by a number.
+@derive(Copy)
+priv struct Sparse { bits: Bits, slope: u32, zeros: u64, number_next: bool }
+
+/// Reads the next value, of at most `size` bits.
+priv fn Sparse.read(mut s: Sparse, size: u32) -> i32 {
+    if s.zeros == 0 && !s.number_next {
+        let low = s.slope / 8
+        if s.bits.take(1) == 0 {
+            s.zeros = 1u64 << low
+            s.slope = std.num.min(s.slope + 4, MAX_SLOPE)
+        } else {
+            s.zeros = s.bits.take(low).to_u64()
+            s.number_next = true
+        }
+    }
+    if s.zeros > 0 {
+        s.zeros -= 1
+        return 0
+    }
+    s.number_next = false
+    let negative = s.bits.take(1) == 1
+    s.slope -= std.num.min(s.slope, 6)
+    let most = (1i32 << size.to_i32()) - 1
+    let value: i32 = 1
+    while value < most {
+        if s.bits.left() == 0 { value = most; break }
+        if s.bits.take(1) == 1 { break }
+        value += 1
+    }
+    if negative { -value } else { value }
+}

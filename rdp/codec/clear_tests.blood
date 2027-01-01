@@ -1,0 +1,44 @@
+namespace rdp.codec
+
+const RED: u32 = 0xFFFF_0000
+const GREEN: u32 = 0xFF00_FF00
+const BLUE: u32 = 0xFF00_00FF
+
+test "ClearCodec draws runs, and bands over them" {
+    let clear = Clear.new()
+    // Twelve red pixels, then a band: a column with a green pixel in the middle, and the same again.
+    let whole = Image.new(4, 3)
+    clear.decode(b"\x00\x01\x04\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFF\x0C\x01\x00\x02\x00\x00\x00\x02\x00\xFF\x00\x00\x01\x02\x00\xFF\x00\x00\x80", mut whole)?
+    assert whole.pixels == [RED, BLUE, BLUE, RED, RED, GREEN, GREEN, RED, RED, BLUE, BLUE, RED]
+}
+
+test "ClearCodec draws a stored glyph again" {
+    let clear = Clear.new()
+    let first = Image.new(2, 1)
+    clear.decode(b"\x01\x00\x07\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFF\x01\x00\xFF\x00\x01", mut first)?
+    assert first.pixels == [RED, GREEN]
+    let again = Image.new(2, 1)
+    clear.decode(b"\x03\x01\x07\x00", mut again)?
+    assert again.pixels == first.pixels
+    assert (try clear.decode(b"\x03\x01\x08\x00", mut again)) == .Err(.Malformed)
+}
+
+test "a palette part can count up through its colors" {
+    let image = Image.new(5, 1)
+    // Red twice, then red, green and blue in one code.
+    decode_palette(b"\x03\x00\x00\xFF\x00\xFF\x00\xFF\x00\x00\x0A\x02", mut image)?
+    assert image.pixels == [RED, RED, RED, GREEN, BLUE]
+}
+
+test "broken codec data fails and never traps" (seed: u64, mut tape: std.Tape) {
+    let data: Vec<u8> = []
+    for _ in 0..tape.pick(200) { data.push(tape.pick(256).to_u8()) }
+    let image = Image.new(64, 64)
+    let clear = Clear.new()
+    let _ = try clear.decode(data, mut image)
+    let _ = try decode_palette(data, mut image)
+    let planes: Vec<u8> = []
+    let _ = try decode_chroma(data, mut planes, mut image)
+    let out: Vec<i32> = Vec.filled(AREA, 0)
+    for entropy in [Entropy.Rlgr1, .Rlgr3] { let _ = try decode_entropy(data, entropy, mut out.slice_mut(0, AREA)) }
+}

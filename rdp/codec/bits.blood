@@ -1,0 +1,57 @@
+namespace rdp.codec
+
+/// Bits of a byte string, the highest of each byte first. Past the end they read as zero.
+@derive(Copy)
+pub struct Bits { priv bytes: [u8], priv end: u64, priv done: u64 }
+
+pub fn Bits.new(bytes: [u8]) -> Bits { Bits { bytes, end: bytes.len() * 8, done: 0 } }
+
+/// Only the first `count` bits of `bytes`.
+pub fn Bits.first(bytes: [u8], count: u64) -> Bits requires count <= bytes.len() * 8 { Bits { bytes, end: count, done: 0 } }
+
+/// How many bits are left.
+pub fn Bits.left(b: Bits) -> u64 { b.end - std.num.min(b.done, b.end) }
+
+/// How many bits were skipped so far.
+pub fn Bits.pos(b: Bits) -> u64 { b.done }
+
+/// The next `count` bits, as the low bits of the result.
+pub fn Bits.peek(b: Bits, count: u32) -> u32 requires count <= 32 {
+    if count == 0 { return 0 }
+    let at = b.done / 8
+    let held: u64 = 0
+    if at + 8 <= b.bytes.len() {
+        held = std.bytes.load_u64_le(b.bytes, at).swap_bytes() >> 24
+    } else {
+        for i in at..at + 5 { held = (held << 8) | (if i < b.bytes.len() { b.bytes[i].to_u64() } else { 0 }) }
+    }
+    ((held >> (40 - (b.done % 8).to_u32() - count)) & ((1u64 << count) - 1)).to_u32()
+}
+
+pub fn Bits.skip(mut b: Bits, count: u64) { b.done += count }
+
+/// Like `peek`, and skips them.
+pub fn Bits.take(mut b: Bits, count: u32) -> u32 requires count <= 32 {
+    let v = b.peek(count)
+    b.done += count.to_u64()
+    v
+}
+
+/// Skips to the next whole byte and returns its index.
+pub fn Bits.align(mut b: Bits) -> u64 {
+    b.done = (b.done + 7) / 8 * 8
+    b.done / 8
+}
+
+/// Skips the zeros that come next, or the ones if `bit` is set, and returns their number.
+pub fn Bits.run(mut b: Bits, bit: bool) -> u64 {
+    let from = b.done
+    while b.left() > 0 {
+        let next = b.peek(32)
+        let same = (if bit { ~next } else { next }).leading_zeros().to_u64()
+        let count = std.num.min(same, b.left())
+        b.done += count
+        if count < 32 { break }
+    }
+    b.done - from
+}

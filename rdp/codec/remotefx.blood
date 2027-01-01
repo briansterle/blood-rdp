@@ -1,0 +1,77 @@
+/// RemoteFX: whole tiles at one quality ([MS-RDPRFX] 2.2.2).
+namespace rdp.codec
+
+/// Where each quantizer on the wire belongs among the bands.
+const PLAIN_ORDER: [u64; 10] = [9, 7, 6, 8, 4, 3, 5, 1, 0, 2]
+
+pub struct RemoteFx { priv entropy: Entropy, priv bench: Workbench }
+
+pub fn RemoteFx.new() -> RemoteFx { RemoteFx { entropy: .Rlgr3, bench: Workbench.new() } }
+
+/// Draws a message whose top left corner lies at `x`, `y`. Returns what changed.
+pub fn RemoteFx.draw(mut r: RemoteFx, data: [u8], mut image: Image, x: u64, y: u64) -> Rect fails { Error } {
+    let s = Source.new(data)
+    let rects: Vec<Rect> = []
+    let changed = Rect { x: 0, y: 0, width: 0, height: 0 }
+    while s.left() > 0 {
+        let (kind, from, to) = next_block(mut s)?
+        let body = Source.new(data[from..to])
+        match kind {
+            0xCCC3 => {
+                let _ = body.skip(5)? // the codec, the channel, the context and the size of tiles
+                r.entropy = match body.u16()? >> 9 & 15 {
+                    1 => .Rlgr1,
+                    4 => .Rlgr3,
+                    _ => fail .Unsupported,
+                }
+            }
+            0xCCC6 => {
+                let _ = body.skip(3)?
+                let count = body.u16()?
+                rects = if count == 0 { [Rect { x, y, width: image.width, height: image.height }] } else { read_places(mut body, count, x, y)? }
+            }
+            0xCCC7 => changed = changed.union(r.draw_tiles(data[from..to], mut image, x, y, rects)?),
+            _ => {}
+        }
+    }
+    changed
+}
+
+priv fn RemoteFx.draw_tiles(mut r: RemoteFx, data: [u8], mut image: Image, x: u64, y: u64, rects: [Rect]) -> Rect fails { Error } {
+    let changed = Rect { x: 0, y: 0, width: 0, height: 0 }
+    let s = Source.new(data)
+    let _ = s.skip(8)?
+    let count = s.u8()?.to_u64()
+    let _ = s.u8()?
+    let tiles = s.u16()?
+    if tiles == 0 { return changed }
+    let _ = s.u32()?
+    let quantizers: Vec<[u32; 10]> = []
+    for _ in 0..count {
+        let at = s.skip(5)?
+        let shifts = read_quantizers(data[at..at + 5], PLAIN_ORDER)
+        for band in 0..10u64 {
+            if shifts[band] == 0 { fail .Malformed }
+            shifts[band] -= 1
+        }
+        quantizers.push(shifts)
+    }
+    for _ in 0..tiles {
+        let (kind, from, to) = next_block(mut s)?
+        if kind != 0xCAC3 { fail .Malformed }
+        let tile = Source.new(data[from..to])
+        let chosen: [u64; 3] = [tile.u8()?.to_u64(), tile.u8()?.to_u64(), tile.u8()?.to_u64()]
+        let column = tile.u16()?
+        let row = tile.u16()?
+        let sizes: [u64; 3] = [tile.u16()?, tile.u16()?, tile.u16()?]
+        for i in 0..3u64 {
+            if chosen[i] >= count { fail .Malformed }
+            let at = from + tile.skip(sizes[i])?
+            r.bench.fill(i, data[at..at + sizes[i]], r.entropy, quantizers[chosen[i]], PLAIN)?
+            r.bench.finish(i, PLAIN)
+        }
+        r.bench.color()
+        changed = changed.union(draw_tile(mut image, r.bench.pixels, x + column * 64, y + row * 64, rects))
+    }
+    changed
+}

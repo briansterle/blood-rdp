@@ -1,0 +1,48 @@
+namespace rdp.codec
+
+/// A cursor over coded bytes. Reading past the end fails.
+@derive(Copy)
+priv struct Source { bytes: [u8], at: u64 }
+
+fn Source.new(bytes: [u8]) -> Source { Source { bytes, at: 0 } }
+
+fn Source.left(s: Source) -> u64 { s.bytes.len() - s.at }
+
+fn Source.u8(mut s: Source) -> u8 fails { Error } {
+    if s.left() < 1 { fail .Malformed }
+    s.at += 1
+    s.bytes[s.at - 1]
+}
+
+fn Source.u16(mut s: Source) -> u64 fails { Error } {
+    if s.left() < 2 { fail .Malformed }
+    s.at += 2
+    s.bytes[s.at - 2].to_u64() | (s.bytes[s.at - 1].to_u64() << 8)
+}
+
+fn Source.u32(mut s: Source) -> u64 fails { Error } {
+    let low = s.u16()?
+    low | (s.u16()? << 16)
+}
+
+/// Three bytes, blue first, as a pixel.
+fn Source.color(mut s: Source) -> u32 fails { Error } {
+    if s.left() < 3 { fail .Malformed }
+    s.at += 3
+    OPAQUE | (s.bytes[s.at - 1].to_u32() << 16) | (s.bytes[s.at - 2].to_u32() << 8) | s.bytes[s.at - 3].to_u32()
+}
+
+/// A count that takes one byte, or three or seven if it does not fit.
+fn Source.count(mut s: Source) -> u64 fails { Error } {
+    let short = s.u8()?.to_u64()
+    if short < 0xFF { return short }
+    let long = s.u16()?
+    if long < 0xFFFF { long } else { s.u32()? }
+}
+
+/// Where the next `count` bytes start, which it skips.
+fn Source.skip(mut s: Source, count: u64) -> u64 fails { Error } {
+    if s.left() < count { fail .Malformed }
+    s.at += count
+    s.at - count
+}
