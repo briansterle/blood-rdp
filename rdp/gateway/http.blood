@@ -149,7 +149,7 @@ priv fn decode_response(bytes: [u8], stream_ok: bool) -> Option<Response> fails 
 priv fn parse_cookie(raw: str) -> Option<str> {
     let .Ok(std.text.Pair { before: name, after: rest }) = try raw.split_once("=") else { return .None }
     let key = name.trim()
-    if key.is_empty() { return .None }
+    if key.is_empty() || !is_cookie_name(key) { return .None }
     let bytes = std.bytes.of_str(rest)
     let end: u64 = 0
     if bytes.len() > 0 && bytes[0] == '"' {
@@ -168,7 +168,16 @@ priv fn parse_cookie(raw: str) -> Option<str> {
     } else {
         while end < bytes.len() && bytes[end] != ';' && bytes[end] != ' ' && bytes[end] != '\t' { end += 1 }
     }
-    .Some("$key=${std.text.from_utf8_lossy(bytes[0..end])}")
+    let value = bytes[0..end]
+    for b in value { if b < 0x20 || b == 0x7F { return .None } }
+    .Some("$key=${std.text.from_utf8_lossy(value)}")
+}
+
+priv fn is_cookie_name(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        if b <= 0x20 || b >= 0x7F || b == ';' || b == ',' || b == '"' { return false }
+    }
+    true
 }
 
 /// Bytes of a body that comes in chunks, if it has arrived whole.

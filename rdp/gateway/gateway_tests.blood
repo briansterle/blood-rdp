@@ -71,6 +71,12 @@ test "an answer keeps cookies and stops at headers for streaming 200" {
     assert answer.len == text.len() - 15
 }
 
+test "cookies with control characters or bad names are dropped" {
+    let text = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\nX-Injected: 1\r\nSet-Cookie: b=\"x\ry\"\r\nSet-Cookie: c;d=2\r\nSet-Cookie: e f=3\r\nSet-Cookie: ok=good\r\n\r\n"
+    let .Some(answer) = Response.decode_open(text)? else { fail malformed() }
+    assert answer.cookies == ["ok=good"]
+}
+
 test "a plain 200 response stops at headers without waiting for EOF" {
     let text = b"HTTP/1.1 200 OK\r\nDate: Fri, 01 Jan 2027 00:00:00 GMT\r\n\r\n0123456789\x02\0\0\0"
     let .Some(answer) = Response.decode_open(text)? else { fail malformed() }
