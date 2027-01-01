@@ -189,7 +189,7 @@ client fetches a picture when you leave its window, as only then you can paste i
 What is in files moves while you paste them. The side where you do that needs
 Linux and fusermount3, from the package fuse3. xrdp leaves out folders. The client
 hears what the server's default output plays, if PulseAudio or PipeWire runs there.
-Shared folders have been tried with xrdp and xfreerdp, not yet with Windows. In
+Shared folders have been tried with xrdp, xfreerdp and Windows Server 2025. In
 ~/tsclient there are no links, and of the rights of a file only whether it is
 read-only. The client's microphone is shared only with --microphone, and is on only while a
 program on the server records, which needs PipeWire there.
