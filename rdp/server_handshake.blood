@@ -4,7 +4,7 @@ namespace rdp
 /// What a server offers.
 @derive(Copy, Eq, Show)
 pub struct ServerOptions {
-    /// Refuse clients that cannot do network level authentication.
+    /// Authenticate clients with CredSSP before the handshake goes on, and refuse those that cannot.
     pub require_nla: bool = true
     /// The desktop size to impose; `.None` takes the client's.
     pub desktop: Option<Desktop> = .None
@@ -44,8 +44,7 @@ pub fn ServerHandshake.secured(move h: ServerHandshake) -> ServerHandshake {
 }
 
 priv fn choose(options: ServerOptions, offer: Offer) -> ConnectConfirm {
-    if offer.nla { .Selected(.Nla) }
-    else if options.require_nla { .Refused(.NlaRequired) }
+    if options.require_nla { if offer.nla { .Selected(.Nla) } else { .Refused(.NlaRequired) } }
     else if offer.tls { .Selected(.Tls) }
     else { .Refused(.TlsRequired) }
 }
