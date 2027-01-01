@@ -1,0 +1,66 @@
+/// The desktop on Wayland of the user who runs the server.
+namespace blood_rdp_server
+
+/// What a session leaves for the next one.
+priv struct Known {
+    /// What the desktop portal gave so that the user is not asked again.
+    token: str
+    size: Option<rdp.Desktop>
+}
+
+/// Where that desktop is, for all tasks. It has to be closed, as a `Shared` has to, but tasks could not borrow it if
+/// it were called linear.
+struct Desk {
+    priv address: str
+    priv user: u32
+    /// Where to keep the token, if the user has a home folder.
+    priv path: Option<str>
+    priv known: Shared<Mutex<Known>>
+}
+
+/// Finds the desktop, if this session is on Wayland.
+fn Desk.find() -> Option<Desk> needs { std.sys.Env, std.sys.Fs } {
+    let user = std.os.current_euid()?
+    let is_wayland = !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() || std.sys.Env.var("XDG_SESSION_TYPE") == .Some("wayland")
+    if !is_wayland { return .None }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=$runtime/bus"
+    let path: Option<str> = if identity_folder() is .Some(folder) { .Some("$folder/desktop-portal.token") } else { .None }
+    let token = ""
+    if path is .Some(file) && (try std.sys.Fs.read(file)) is .Ok(text) { token = std.text.from_utf8_lossy(text.view_of()) }
+    .Some(Desk { address, user, path, known: Shared.new_mutex(Known { token, size: .None }) })
+}
+
+fn Desk.close(move d: Desk) {
+    let Desk { known, .. } = move d
+    known.release_mutex()
+}
+
+/// The size that the desktop had for the last client.
+fn Desk.last_size(d: Desk) -> Option<rdp.Desktop> { d.known.with_mutex { mut known => known.size } }
+
+/// Begins a session. One client at a time does, as a token is good for one session, and a user should not be asked
+/// twice at once.
+fn Desk.enter(d: Desk) -> rdp.seat.Seat needs { rdp.seat.Sys, std.sys.Fs } fails { rdp.seat.Error } {
+    d.known.with_mutex { mut known =>
+        let seat = rdp.seat.Seat.open(.Wayland { address: d.address.clone(), user: d.user, token: known.token.clone() })?
+        d.learn(mut known, mut seat)
+        seat
+    }
+}
+
+/// Ends the session.
+fn Desk.leave(d: Desk, move seat: rdp.seat.Seat) needs { rdp.seat.Sys, std.sys.Fs } {
+    d.known.with_mutex { mut known => d.learn(mut known, mut seat) }
+    seat.close()
+}
+
+priv fn Desk.learn(d: Desk, mut known: Known, mut seat: rdp.seat.Seat) needs { rdp.seat.Sys, std.sys.Fs } {
+    known.size = .Some(seat.size())
+    let .Some(token) = seat.take_token() else { return }
+    known.token = token
+    let .Some(path) = d.path else { return }
+    // It opens the desktop to whoever has it. If it cannot be kept, the user is asked again after a restart.
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try write_secret(path, std.bytes.of_str(known.token), [])
+}

@@ -1,0 +1,14 @@
+/// `rdp.seat`: what a user sits at, be it a display of X11 or a desktop on Wayland. Both look the same from outside.
+Package {
+    name: "rdp.seat"
+    caps: [.Env]
+    deps: [
+        Dep { name: "rdp" },
+        Dep { name: "rdp.codec" },
+        Dep { name: "rdp.bus", allow_ffi: true },
+        Dep { name: "rdp.cast", allow_ffi: true },
+        Dep { name: "rdp.wayland", allow_ffi: true },
+        Dep { name: "rdp.screen", allow_ffi: true, caps: [.Env] },
+        Dep { name: "rdp.selection", allow_ffi: true, caps: [.Env] },
+    ]
+}
