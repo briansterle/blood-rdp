@@ -26,6 +26,8 @@ typedef struct cast {
     uint32_t width, height, format;
     int has_failed, is_resized;
     int is_new; /* all of the next picture is news */
+    int has_missed; /* what the next picture says about changes leaves some out */
+    uint64_t number; /* of the last buffer */
     rect changed[MOST_RECTS];
     uint32_t changes;
     int has_pointer; /* 1 if the pointer changed since the last call */
@@ -126,11 +128,25 @@ static void note_differences(cast *c, const struct pw_buffer *b) {
     }
 }
 
+/* While all buffers are in use, a desktop leaves out pictures, and GNOME forgets what changed in them. The numbers show
+ * that. A desktop that does not count is never trusted. */
+static void count(cast *c, const struct spa_buffer *b) {
+    const struct spa_meta_header *head = spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *head);
+    if (!head || head->seq != c->number + 1) c->has_missed = 1;
+    if (head) c->number = head->seq;
+}
+
 static void note_damage(cast *c, const struct pw_buffer *b) {
     struct spa_meta *damage = spa_buffer_find_meta(b->buffer, SPA_META_VideoDamage);
-    if (c->is_new || !damage) {
+    int has_missed = c->has_missed;
+    c->has_missed = 0;
+    if (c->is_new || !c->newest) {
         note_all(c);
         c->is_new = 0;
+        return;
+    }
+    if (has_missed || !damage) {
+        note_differences(c, b);
         return;
     }
     struct spa_meta_region *r;
@@ -139,7 +155,7 @@ static void note_damage(cast *c, const struct pw_buffer *b) {
         int64_t x = r->region.position.x, y = r->region.position.y, w = r->region.size.width, h = r->region.size.height;
         /* A desktop that always draws everything also says that everything changed, as GNOME does without a real
          * monitor. Looking for what did is cheaper than to copy all of it. */
-        if (x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height && c->newest) {
+        if (x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height) {
             note_differences(c, b);
             return;
         }
@@ -153,6 +169,7 @@ static void on_process(void *user) {
     struct pw_buffer *b;
     while ((b = pw_stream_dequeue_buffer(c->stream))) {
         read_pointer(c, b->buffer);
+        count(c, b->buffer);
         if (c->width == 0 || c->height == 0 || !has_picture(c, b->buffer)) {
             pw_stream_queue_buffer(c->stream, b);
             continue;
