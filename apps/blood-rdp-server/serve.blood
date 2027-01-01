@@ -1,0 +1,64 @@
+/// The loops that serve one client. Both sleep until there is something to do.
+namespace blood_rdp_server
+
+/// What a client cost.
+@derive(Copy)
+priv struct Totals { frames: u64 = 0, bytes: u64 = 0 }
+
+const SCREEN: std.sys.Token = std.sys.Token { raw: 0 }
+const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Shows the real screen until the client leaves.
+///
+/// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
+/// as soon as the network can take it.
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error } {
+    let size = screen.size()
+    let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
+    let events: Vec<rdp.Input> = []
+    let areas: Vec<rdp.codec.Rect> = []
+    let poller = std.sys.Poll.open() catch { e => fail rdp.link.Error.Network(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    let wakeups: Vec<std.sys.PollEvent> = []
+    let waited_for_room = false
+    while true {
+        events.clear()
+        peer.listen(mut events)?
+        screen.play(events)
+        screen.changes(mut areas)?
+        for area in areas { peer.mark(area) }
+        if peer.is_ready() {
+            peer.wanted(mut areas)
+            screen.grab(areas, mut image)?
+            totals.bytes += peer.draw(image)?
+            totals.frames += 1
+            continue // the grab may have read news from the display already
+        }
+        if peer.is_full() != waited_for_room {
+            waited_for_room = peer.is_full()
+            let interest = std.sys.Interest.of(.Readable)
+            std.sys.Poll.modify_fd(mut poller, peer.fd(), CLIENT, if waited_for_room { interest.with(.Writable) } else { interest }) catch { e => fail rdp.link.Error.Network(e) }
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut wakeups, .None) catch { e => fail rdp.link.Error.Network(e) }
+    }
+}
+
+/// Shows a moving test picture until the client leaves.
+pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    let size = peer.session.desktop
+    let demo = Demo.new(size)
+    let events: Vec<rdp.Input> = []
+    while true {
+        events.clear()
+        peer.listen(mut events)?
+        demo.step(events)
+        peer.mark(rdp.codec.Rect { x: 0, y: 0, width: demo.image.width, height: demo.image.height })
+        if peer.is_ready() {
+            totals.bytes += peer.draw(demo.image)?
+            totals.frames += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+}

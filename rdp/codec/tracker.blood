@@ -1,32 +1,105 @@
 /// Finds what changed between frames, so a still screen costs nothing to send.
+///
+/// Changes wait here as a set of tiles, not as frames in a queue. However slow the link is, what is
+/// sent next is always the newest picture.
 namespace rdp.codec
 
 /// Tiles are this many pixels on a side, except at the right and bottom edges.
 pub const TILE: u64 = 64
 
-/// Remembers the last frame a peer was sent.
-pub struct Tracker { priv shown: Image, priv valid: bool }
+/// What a peer knows about one tile.
+@derive(Copy, Eq)
+priv enum TileState {
+    /// It has the newest content.
+    Shown,
+    /// The content may have changed.
+    Suspect,
+    /// It has nothing, or nothing to rely on.
+    Missing,
+}
 
-pub fn Tracker.new() -> Tracker { Tracker { shown: Image.new(0, 0), valid: false } }
+/// Remembers what a peer has been sent.
+pub struct Tracker {
+    priv shown: Image
+    priv states: Vec<TileState>
+    priv columns: u64
+    /// Where `next` goes on, so that a busy area cannot starve the rest.
+    priv at: u64
+    priv open: u64
+}
 
-/// Forgets what the peer has, so the next frame is sent whole.
-pub fn Tracker.reset(mut t: Tracker) { t.valid = false }
+/// Tracks a picture of this size, of which the peer has nothing yet.
+pub fn Tracker.new(width: u64, height: u64) -> Tracker {
+    let columns = (width + TILE - 1) / TILE
+    let count = columns * ((height + TILE - 1) / TILE)
+    Tracker { shown: Image.new(width, height), states: Vec.filled(count, .Missing), columns, at: 0, open: count }
+}
 
-/// Replaces `tiles` with the tiles of `image` that differ from the last frame, and remembers them.
-pub fn Tracker.update(mut t: Tracker, image: Image, mut tiles: Vec<Rect>) {
-    tiles.clear()
-    let fresh = !t.valid || t.shown.width != image.width || t.shown.height != image.height
-    if fresh { t.shown.reset(image.width, image.height) }
-    t.valid = true
-    for row in 0..(image.height + TILE - 1) / TILE {
-        for column in 0..(image.width + TILE - 1) / TILE {
-            let tile = image.clip(Rect { x: column * TILE, y: row * TILE, width: TILE, height: TILE })
-            if fresh || differs(t.shown, image, tile) {
-                copy_tile(mut t.shown, image, tile)
-                tiles.push(tile)
+/// Forgets what the peer has, so everything is sent again.
+pub fn Tracker.reset(mut t: Tracker) {
+    for i in 0..t.states.len() { t.states[i] = .Missing }
+    t.open = t.states.len()
+}
+
+/// Notes that `area` may have changed.
+pub fn Tracker.mark(mut t: Tracker, area: Rect) {
+    let r = t.shown.clip(area)
+    if r.is_empty() { return }
+    for row in r.y / TILE..(r.y + r.height - 1) / TILE + 1 {
+        for column in r.x / TILE..(r.x + r.width - 1) / TILE + 1 {
+            let i = row * t.columns + column
+            if t.states[i] == .Shown {
+                t.states[i] = .Suspect
+                t.open += 1
             }
         }
     }
+}
+
+/// Whether every change has been dealt with.
+pub fn Tracker.is_clean(t: Tracker) -> bool { t.open == 0 }
+
+priv fn Tracker.bounds(t: Tracker, i: u64) -> Rect {
+    t.shown.clip(Rect { x: i % t.columns * TILE, y: i / t.columns * TILE, width: TILE, height: TILE })
+}
+
+/// Replaces `areas` with the areas `next` will look at first, covering up to `limit` tiles.
+pub fn Tracker.wanted(t: Tracker, limit: u64, mut areas: Vec<Rect>) {
+    areas.clear()
+    let taken: u64 = 0
+    for step in 0..t.states.len() {
+        let i = (t.at + step) % t.states.len()
+        if t.states[i] == .Shown { continue }
+        if taken == limit { return }
+        taken += 1
+        let tile = t.bounds(i)
+        let last = areas.len()
+        if last > 0 && areas[last - 1].y == tile.y && areas[last - 1].x + areas[last - 1].width == tile.x {
+            areas[last - 1].width += tile.width
+        } else {
+            areas.push(tile)
+        }
+    }
+}
+
+/// Looks at up to `limit` open tiles of `image` and returns the first that really changed. Lowers
+/// `limit` by the number of tiles it looked at.
+pub fn Tracker.next(mut t: Tracker, image: Image, mut limit: u64) -> Option<Rect> requires image.width == t.shown.width && image.height == t.shown.height {
+    while limit > 0 && t.open > 0 {
+        let i = t.at
+        t.at = (t.at + 1) % t.states.len()
+        let state = t.states[i]
+        if state == .Shown { continue }
+        t.states[i] = .Shown
+        t.open -= 1
+        limit -= 1
+        let tile = t.bounds(i)
+        if state == .Missing || differs(t.shown, image, tile) {
+            copy_tile(mut t.shown, image, tile)
+            return .Some(tile)
+        }
+    }
+    .None
 }
 
 /// Both images have the same size.

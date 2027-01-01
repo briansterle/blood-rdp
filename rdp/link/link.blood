@@ -4,11 +4,18 @@ namespace rdp.link
 /// Most plaintext taken from TLS in one read.
 const READ_SIZE: u64 = 256 * 1024
 
+/// How much unsent data the kernel may hold once the link no longer waits. Whatever lies there is
+/// already old when it leaves, so this trades a little CPU for always sending the newest picture.
+const MAX_UNSENT: i32 = 16 * 1024
+
 pub linear struct Link {
     priv fd: std.os.Fd
     priv tls: rdp.tls.Tls
     priv sealed: std.bytes.Bytes
     priv outgoing: Vec<u8>
+    /// Ciphertext the kernel has not taken yet, from `sent` on.
+    priv waiting: std.bytes.Bytes
+    priv sent: u64
     /// Received plaintext, from the first PDU not yet consumed.
     pub rx: Vec<u8>
     /// Plaintext to send with `flush`.
@@ -42,14 +49,16 @@ pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std
 
 /// Runs the TLS handshake over `fd`, as either end.
 pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls) -> Link needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
-    let link = Link { fd, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], rx: [], tx: [] }
+    let link = Link { fd, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], waiting: std.bytes.Bytes.new(), sent: 0, rx: [], tx: [] }
     errdefer link.close()
     while true {
         let result = try link.tls.handshake()
         link.send_sealed()?
         match result {
             .Ok(true) => break,
-            .Ok(false) => link.receive()?,
+            .Ok(false) => {
+                let _ = link.receive()?
+            }
             .Err(e) => fail Error.Tls(e),
         }
     }
@@ -71,31 +80,55 @@ pub fn Link.server_key(link: Link) -> Vec<u8> needs { rdp.tls.Sys } fails { Erro
     link.tls.server_key() catch { e => fail Error.Tls(e) }
 }
 
+/// Makes `receive` and `flush` return at once from now on, instead of waiting for the network.
+pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc } fails { Error } {
+    std.sys.Net.set_nonblocking(link.fd, true) catch { e => fail Error.Network(e) }
+    // Without this option everything still works, only later.
+    std.os.set_option(link.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
+}
+
+/// Whether the network has yet to take data. Wait until the socket is writable, then `flush`.
+pub fn Link.is_full(link: Link) -> bool { link.waiting.len() > 0 }
+
 priv fn Link.send_sealed(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.outgoing.clear()
     link.tls.drain(mut link.outgoing)
-    if link.outgoing.len() > 0 { std.sys.Net.send(link.fd, link.outgoing) catch { e => fail Error.Network(e) } }
+    link.waiting.push_bytes(link.outgoing)
+    while link.sent < link.waiting.len() {
+        link.sent += std.sys.Net.send_from(link.fd, link.waiting, link.sent) catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return,
+            e => fail Error.Network(e),
+        }
+    }
+    link.waiting.clear()
+    link.sent = 0
 }
 
-/// Reads the socket once. Does not block if `wait` or a poll said it is readable.
-pub fn Link.receive(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+/// Reads the socket once, and returns whether there was anything. Waits for data unless a poll said
+/// there is some or `stop_waiting` was called.
+pub fn Link.receive(mut link: Link) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.sealed.clear()
-    let count = std.sys.Net.recv_upto(link.fd, mut link.sealed, READ_SIZE) catch { e => fail Error.Network(e) }
+    let count = std.sys.Net.recv_upto(link.fd, mut link.sealed, READ_SIZE) catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return false,
+        e => fail Error.Network(e),
+    }
     if count == 0 { fail Error.Closed }
     link.tls.feed(link.sealed.view_of()) catch { e => fail Error.Tls(e) }
+    true
 }
 
-/// Seals and sends everything in `tx`.
+/// Seals and sends everything in `tx`, and whatever still waits from before.
 pub fn Link.flush(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
-    if link.tx.len() == 0 { return }
-    link.tls.seal(link.tx) catch { e => fail Error.Tls(e) }
-    link.tx.clear()
+    if link.tx.len() > 0 {
+        link.tls.seal(link.tx) catch { e => fail Error.Tls(e) }
+        link.tx.clear()
+    }
     link.send_sealed()?
 }
 
 /// Blocks until more plaintext arrives, and appends it to `rx`.
 pub fn Link.fill(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
-    while !link.take_buffered()? { link.receive()? }
+    while !link.take_buffered()? { let _ = link.receive()? }
 }
 
 /// Appends plaintext that needs no further reads. Returns whether there was any.

@@ -1,0 +1,16 @@
+namespace rdp.screen
+
+test "scan codes become the keycodes X uses on Linux" {
+    assert keycode(0x1E, false) == .Some(38) // A
+    assert keycode(0x1C, false) == .Some(36) // Enter
+    assert keycode(0x1C, true) == .Some(104) // keypad Enter
+    assert keycode(0x48, false) == .Some(80) // keypad 8
+    assert keycode(0x48, true) == .Some(111) // Up
+    assert keycode(0x58, false) == .Some(96) // F12
+    assert keycode(0x5B, true) == .Some(133) // left Windows
+}
+
+test "scan codes no key has are ignored" {
+    assert keycode(0, false) == .None
+    assert keycode(0xFF, true) == .None
+}

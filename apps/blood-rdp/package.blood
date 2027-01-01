@@ -7,8 +7,8 @@ Package {
         Dep { name: "rdp.codec" },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
         Dep { name: "rdp.nla" },
-        Dep { name: "rdp.link", caps: [.Net, .Random] },
-        Dep { name: "rdp.client", caps: [.Net, .Random] },
+        Dep { name: "rdp.link", allow_ffi: true, caps: [.Net, .Random] },
+        Dep { name: "rdp.client", allow_ffi: true, caps: [.Net, .Random] },
         Dep { name: "rdp.window", allow_ffi: true, caps: [.Tty] },
         Dep { name: "image", source: .Blood, caps: [] },
     ]

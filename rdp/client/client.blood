@@ -176,7 +176,7 @@ pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { 
 
 /// Handles what has arrived on a socket known to be readable, without waiting for more.
 pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
-    c.link.receive()?
+    let _ = c.link.receive()?
     c.drain()?
 }
 

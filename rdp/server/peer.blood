@@ -1,10 +1,20 @@
 /// One connected client.
 namespace rdp.server
 
+/// Output is handed to the network in pieces of about this size, the largest a TLS record can be.
+const PIECE: u64 = 16 * 1024
+
+const EVERYTHING: u64 = 1 << 32
+
+/// Fewest tiles looked at in one go.
+const MIN_REACH: u64 = 32
+
 pub linear struct Peer {
     priv link: rdp.link.Link
     priv tracker: rdp.codec.Tracker
-    priv tiles: Vec<rdp.codec.Rect>
+    /// How many tiles to look at in one go: all of them on a fast link, a few on a slow one, where
+    /// the rest would be old by the time it could be sent.
+    priv reach: u64
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
     priv body: Vec<u8>
@@ -16,7 +26,7 @@ pub linear struct Peer {
 
 /// Takes a fresh TCP connection through security and the handshake. If `options` ask for a login,
 /// `lookup` gives a password hash by user and domain.
-pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.os.Libc, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let (handshake, tls, security) = greet(fd, identity, options) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
@@ -32,10 +42,11 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         .Some(who) => rdp.ClientInfo { user: who.user, domain: who.domain, password: who.password, ..claimed },
         .None => claimed,
     }
+    link.stop_waiting()?
     Peer {
         link
-        tracker: rdp.codec.Tracker.new()
-        tiles: []
+        tracker: rdp.codec.Tracker.new(session.desktop.width.to_u64(), session.desktop.height.to_u64())
+        reach: EVERYTHING
         planar: rdp.codec.Planar.new()
         coded: []
         body: []
@@ -100,47 +111,71 @@ pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys } {
     link.close()
 }
 
-/// Sends what changed in `image` since the last call, and returns how many bytes that took.
-pub fn Peer.show(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    if !p.visible { return 0 }
-    p.tracker.update(image, mut p.tiles)
-    if p.tiles.len() == 0 { return 0 }
+/// Notes that `area` of the desktop may have changed.
+pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
+
+/// Whether there is something to draw and room to send it. If there is no room, wait until the
+/// socket is writable.
+pub fn Peer.is_ready(p: Peer) -> bool { p.visible && !p.tracker.is_clean() && !p.link.is_full() }
+
+/// Whether output waits for the network.
+pub fn Peer.is_full(p: Peer) -> bool { p.link.is_full() }
+
+/// Replaces `areas` with the areas `draw` needs in their newest state.
+pub fn Peer.wanted(p: Peer, mut areas: Vec<rdp.codec.Rect>) { p.tracker.wanted(p.reach, mut areas) }
+
+/// Sends what changed in `image` until the network has enough for now, and returns how many bytes
+/// that took. Whatever is left stays marked.
+pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    let sent: u64 = 0
+    let limit = p.reach
     p.body.clear()
     rdp.begin_bitmaps(mut p.body)
-    for tile in p.tiles {
-        p.coded.clear()
-        p.planar.encode(image, tile, .BottomUp, mut p.coded)
-        if p.body.len() + p.coded.len() + 32 > rdp.MAX_FAST_PAYLOAD && p.body.len() > rdp.BITMAPS_HEAD {
-            rdp.push_update(mut p.link.tx, .Bitmap, p.body)
-            p.body.clear()
-            rdp.begin_bitmaps(mut p.body)
+    while !p.link.is_full() && p.tracker.next(image, mut limit) is .Some(tile) {
+        p.push_tile(image, tile)
+        if p.link.tx.len() >= PIECE {
+            sent += p.link.tx.len()
+            p.link.flush()?
         }
-        rdp.push_bitmap(mut p.body, rdp.BitmapPart {
-            bounds: rdp.Bounds {
-                left: tile.x.to_u16()
-                top: tile.y.to_u16()
-                right: (tile.x + tile.width - 1).to_u16()
-                bottom: (tile.y + tile.height - 1).to_u16()
-            }
-            width: tile.width.to_u16()
-            height: tile.height.to_u16()
-            bits_per_pixel: 32
-            compressed: true
-            data: p.coded
-        })
     }
-    rdp.push_update(mut p.link.tx, .Bitmap, p.body)
-    let sent = p.link.tx.len()
+    if p.body.len() > rdp.BITMAPS_HEAD { rdp.push_update(mut p.link.tx, .Bitmap, p.body) }
+    sent += p.link.tx.len()
     p.link.flush()?
+    p.reach = if p.link.is_full() { std.num.max(MIN_REACH, (p.reach - limit) * 2) } else { EVERYTHING }
     sent
 }
 
-/// Waits up to `limit` for the client, and appends the input it sent to `events`.
-pub fn Peer.listen(mut p: Peer, limit: std.time.Duration, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
-    if !p.link.take_buffered()? {
-        if !p.link.wait(limit)? { return }
-        p.link.fill()?
+priv fn Peer.push_tile(mut p: Peer, image: rdp.codec.Image, tile: rdp.codec.Rect) {
+    p.coded.clear()
+    p.planar.encode(image, tile, .BottomUp, mut p.coded)
+    if p.body.len() + p.coded.len() + 32 > rdp.MAX_FAST_PAYLOAD && p.body.len() > rdp.BITMAPS_HEAD {
+        rdp.push_update(mut p.link.tx, .Bitmap, p.body)
+        p.body.clear()
+        rdp.begin_bitmaps(mut p.body)
     }
+    rdp.push_bitmap(mut p.body, rdp.BitmapPart {
+        bounds: rdp.Bounds {
+            left: tile.x.to_u16()
+            top: tile.y.to_u16()
+            right: (tile.x + tile.width - 1).to_u16()
+            bottom: (tile.y + tile.height - 1).to_u16()
+        }
+        width: tile.width.to_u16()
+        height: tile.height.to_u16()
+        bits_per_pixel: 32
+        compressed: true
+        data: p.coded
+    })
+}
+
+/// The socket, to wait on for input, and for room if `is_full`.
+pub fn Peer.fd(p: Peer) -> std.os.BorrowedFd { p.link.fd() }
+
+/// Sends what waits for room, and appends the input that has arrived to `events`. Never waits.
+pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    p.link.flush()?
+    let _ = p.link.receive()?
+    while p.link.take_buffered()? {}
     let rx = std.mem.take(mut p.link.rx)
     let at: u64 = 0
     while true {
@@ -159,7 +194,6 @@ pub fn Peer.listen(mut p: Peer, limit: std.time.Duration, mut events: Vec<rdp.In
     }
     rx.consume(at)
     p.link.rx = rx
-    p.link.flush()?
 }
 
 priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) fails { rdp.link.Error, rdp.Error } {

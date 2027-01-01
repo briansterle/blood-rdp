@@ -1,0 +1,156 @@
+namespace rdp.screen
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+pub extern service Sys {
+    priv fn open(name: [u8]) -> Option<Handle> = "rs_open"
+    priv fn close(s: Handle) = "rs_close"
+    priv fn fd(s: Handle) -> i32 = "rs_fd"
+    priv fn width(s: Handle) -> u32 = "rs_width"
+    priv fn height(s: Handle) -> u32 = "rs_height"
+    priv fn collect(s: Handle, mut rects: [u32]) -> i64 = "rs_collect"
+    priv fn grab(s: Handle, rects: [u32], mut pixels: [u32]) -> i32 = "rs_grab"
+    priv fn key(s: Handle, code: u32, down: i32) = "rs_key"
+    priv fn button(s: Handle, button: u32, down: i32) = "rs_button"
+    priv fn move_to(s: Handle, x: i32, y: i32) = "rs_move"
+    priv fn locks(s: Handle, num: i32, caps: i32) = "rs_locks"
+    priv fn flush(s: Handle) = "rs_flush"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// There is no X11 display, or it lacks DAMAGE, shared memory, XTEST or 24-bit color.
+    Unavailable,
+    /// The display went away.
+    Lost,
+    Resized,
+}
+
+/// One wheel notch on the wire.
+const NOTCH: i32 = 120
+/// Most rectangles taken from the display at once. More are merged.
+const MAX_RECTS: u64 = 256
+
+pub linear struct Screen {
+    priv handle: Handle
+    /// What the shim reports and what it is asked for, as x, y, width, height.
+    priv raw: Vec<u32>
+    priv rects: Vec<u32>
+    /// Keycodes and buttons held down, to let go of when the client leaves.
+    priv keys: Vec<u32>
+    priv buttons: Vec<u32>
+    /// Wheel movement too small for a notch so far, vertical and horizontal.
+    priv wheel: [i32; 2]
+}
+
+/// Opens the X11 display `name`, or `$DISPLAY` if it is empty.
+pub fn Screen.open(name: str) -> Screen needs { Sys } fails { Error } {
+    let .Some(handle) = Sys.open(std.bytes.of_str(name)) else { fail .Unavailable }
+    Screen { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], keys: [], buttons: [], wheel: [0, 0] }
+}
+
+pub fn Screen.close(move s: Screen) needs { Sys } {
+    s.release()
+    let Screen { handle, .. } = move s
+    Sys.close(handle)
+}
+
+pub fn Screen.size(s: Screen) -> rdp.Desktop needs { Sys } {
+    rdp.Desktop { width: Sys.width(s.handle).to_u16(), height: Sys.height(s.handle).to_u16() }
+}
+
+/// Becomes readable when something changes. Call `changes` once before waiting on it, because an
+/// earlier call may already have read what it announces.
+pub fn Screen.fd(s: Screen) -> i32 needs { Sys } { Sys.fd(s.handle) }
+
+/// Replaces `areas` with what changed since the last call.
+pub fn Screen.changes(mut s: Screen, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
+    areas.clear()
+    let count = Sys.collect(s.handle, mut s.raw)
+    if count == -1 { fail .Lost }
+    if count == -2 { fail .Resized }
+    for i in 0..count.to_u64() {
+        let at = i * 4
+        areas.push(rdp.codec.Rect {
+            x: s.raw[at].to_u64()
+            y: s.raw[at + 1].to_u64()
+            width: s.raw[at + 2].to_u64()
+            height: s.raw[at + 3].to_u64()
+        })
+    }
+}
+
+/// Copies `areas` of the display into `image`, which must have the display's size.
+pub fn Screen.grab(mut s: Screen, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } fails { Error } {
+    s.rects.clear()
+    for area in areas {
+        for value in [area.x, area.y, area.width, area.height] { s.rects.push(value.to_u32()) }
+    }
+    if Sys.grab(s.handle, s.rects, mut image.pixels) != 0 { fail .Lost }
+}
+
+/// Plays `events` at once, as if they came from this machine's own keyboard and mouse.
+pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
+    if events.len() == 0 { return }
+    for event in events {
+        match event {
+            .Scancode { code, extended, key } => if keycode(code, extended) is .Some(one) { s.press(one, key) },
+            .Move { x, y } => Sys.move_to(s.handle, x.to_i32(), y.to_i32()),
+            .Press { button, key, x, y } => {
+                Sys.move_to(s.handle, x.to_i32(), y.to_i32())
+                let number: u32 = match button {
+                    .Left => 1,
+                    .Middle => 2,
+                    .Right => 3,
+                    .Back => 8,
+                    .Forward => 9,
+                }
+                hold(mut s.buttons, number, key)
+                Sys.button(s.handle, number, if key == .Down { 1 } else { 0 })
+            }
+            .Wheel { delta, horizontal, .. } => s.scroll(delta.to_i32(), horizontal),
+            .Locks { bits } => Sys.locks(s.handle, (bits & 2).to_i32(), (bits & 4).to_i32()),
+            .Unicode { .. } => {} // needs a spare key to borrow, which is not written yet
+        }
+    }
+    Sys.flush(s.handle)
+}
+
+/// Lets go of everything that is held down.
+pub fn Screen.release(mut s: Screen) needs { Sys } {
+    for key in s.keys { Sys.key(s.handle, key, 0) }
+    for button in s.buttons { Sys.button(s.handle, button, 0) }
+    s.keys.clear()
+    s.buttons.clear()
+    Sys.flush(s.handle)
+}
+
+priv fn hold(mut held: Vec<u32>, one: u32, key: rdp.Key) {
+    held.retain { other => other != one }
+    if key == .Down { held.push(one) }
+}
+
+priv fn Screen.press(mut s: Screen, code: u32, key: rdp.Key) needs { Sys } {
+    hold(mut s.keys, code, key)
+    Sys.key(s.handle, code, if key == .Down { 1 } else { 0 })
+}
+
+/// X has buttons instead of a wheel, so movement adds up until it makes a whole notch.
+priv fn Screen.scroll(mut s: Screen, delta: i32, horizontal: bool) needs { Sys } {
+    let axis: u64 = if horizontal { 1 } else { 0 }
+    s.wheel[axis] += delta
+    let notches = s.wheel[axis] / NOTCH
+    s.wheel[axis] -= notches * NOTCH
+    let button: u32 = match (horizontal, notches > 0) {
+        (false, true) => 4,
+        (false, false) => 5,
+        (true, false) => 6,
+        (true, true) => 7,
+    }
+    for _ in 0..notches.abs() {
+        Sys.button(s.handle, button, 1)
+        Sys.button(s.handle, button, 0)
+    }
+}

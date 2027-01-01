@@ -1,0 +1,31 @@
+namespace rdp.screen
+
+/// X keycodes of keys with the E0 prefix, as pairs of scan code and keycode.
+const EXTENDED: [(u8, u32); 29] = [
+    (0x1C, 104), (0x1D, 105), (0x35, 106), (0x37, 107), (0x38, 108), // keypad Enter, right Ctrl, /, Print, right Alt
+    (0x47, 110), (0x48, 111), (0x49, 112), (0x4B, 113), (0x4D, 114), // Home, Up, Page Up, Left, Right
+    (0x4F, 115), (0x50, 116), (0x51, 117), (0x52, 118), (0x53, 119), // End, Down, Page Down, Insert, Delete
+    (0x5B, 133), (0x5C, 134), (0x5D, 135), (0x46, 127), // left and right Windows, Menu, Break
+    (0x20, 121), (0x2E, 122), (0x30, 123), // mute, volume down, volume up
+    (0x10, 173), (0x19, 171), (0x22, 172), (0x24, 174), // previous, next, play, stop
+    (0x32, 180), (0x65, 225), (0x6A, 166), // home page, search, back
+]
+
+/// X keycodes of plain scan codes that do not follow the PC keyboard.
+const IRREGULAR: [(u8, u32); 18] = [
+    (0x59, 125), (0x70, 101), (0x73, 97), (0x79, 100), (0x7B, 102), (0x7D, 132), // keypad =, Japanese keys
+    (0x64, 191), (0x65, 192), (0x66, 193), (0x67, 194), (0x68, 195), (0x69, 196), // F13 to F18
+    (0x6A, 197), (0x6B, 198), (0x6C, 199), (0x6D, 200), (0x6E, 201), (0x76, 202), // F19 to F24
+]
+
+/// The X keycode of a PC scan code. Linux numbers keys after scan codes, and X adds 8.
+priv fn keycode(code: u8, extended: bool) -> Option<u32> {
+    if extended { return find(EXTENDED, code) }
+    if (code >= 1 && code <= 0x53) || (code >= 0x56 && code <= 0x58) { return .Some(code.to_u32() + 8) }
+    find(IRREGULAR, code)
+}
+
+priv fn find(table: [(u8, u32)], code: u8) -> Option<u32> {
+    for (from, to) in table { if from == code { return .Some(to) } }
+    .None
+}

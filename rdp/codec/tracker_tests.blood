@@ -1,17 +1,58 @@
 namespace rdp.codec
 
-test "a tracker reports only the tiles that changed" {
-    let image = Image.new(200, 100)
-    let tracker = Tracker.new()
+priv fn changed(mut t: Tracker, image: Image) -> Vec<Rect> {
     let tiles: Vec<Rect> = []
-    tracker.update(image, mut tiles)
-    assert tiles.len() == 8
-    tracker.update(image, mut tiles)
-    assert tiles.len() == 0
+    let limit: u64 = 1000
+    while t.next(image, mut limit) is .Some(tile) { tiles.push(tile) }
+    tiles
+}
+
+test "a new tracker sends every tile once" {
+    let image = Image.new(200, 100)
+    let t = Tracker.new(200, 100)
+    assert changed(mut t, image).len() == 8
+    assert t.is_clean()
+    assert changed(mut t, image).len() == 0
+}
+
+test "only marked tiles that really changed are sent" {
+    let image = Image.new(200, 100)
+    let t = Tracker.new(200, 100)
+    let _ = changed(mut t, image)
     image.pixels[99 * 200 + 199] = 0xFFFF_FFFF
-    tracker.update(image, mut tiles)
-    assert tiles == [Rect { x: 192, y: 64, width: 8, height: 36 }]
-    tracker.reset()
-    tracker.update(image, mut tiles)
-    assert tiles.len() == 8
+    assert changed(mut t, image).len() == 0
+    t.mark(Rect { x: 0, y: 0, width: 200, height: 100 })
+    assert !t.is_clean()
+    assert changed(mut t, image) == [Rect { x: 192, y: 64, width: 8, height: 36 }]
+    assert t.is_clean()
+}
+
+test "marks outside the picture are harmless" {
+    let t = Tracker.new(200, 100)
+    let _ = changed(mut t, Image.new(200, 100))
+    t.mark(Rect { x: 500, y: 500, width: 10, height: 10 })
+    t.mark(Rect { x: 10, y: 10, width: 0, height: 5 })
+    assert t.is_clean()
+}
+
+test "a peer that fell behind gets the newest picture, and no area starves" {
+    let image = Image.new(256, 64)
+    let t = Tracker.new(256, 64)
+    let limit: u64 = 1
+    assert t.next(image, mut limit) == .Some(Rect { x: 0, y: 0, width: 64, height: 64 })
+    assert limit == 0
+    // The first tile changes again before the others were ever sent.
+    image.pixels[0] = 0xFF12_3456
+    t.mark(Rect { x: 0, y: 0, width: 1, height: 1 })
+    limit = 1
+    assert t.next(image, mut limit) == .Some(Rect { x: 64, y: 0, width: 64, height: 64 })
+}
+
+test "wanted areas join neighbours and respect the limit" {
+    let t = Tracker.new(200, 100)
+    let areas: Vec<Rect> = []
+    t.wanted(1000, mut areas)
+    assert areas == [Rect { x: 0, y: 0, width: 200, height: 64 }, Rect { x: 0, y: 64, width: 200, height: 36 }]
+    t.wanted(2, mut areas)
+    assert areas == [Rect { x: 0, y: 0, width: 128, height: 64 }]
 }
