@@ -7,12 +7,21 @@
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <time.h>
 
 #include <xcb/damage.h>
 #include <xcb/shm.h>
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
 #include <xcb/xtest.h>
+
+enum { SPARES = 64, LEAST_MS = 50 };
+/* A key that the layout leaves empty, borrowed for a character that it lacks. */
+typedef struct spare {
+    uint8_t code;
+    xcb_keysym_t sym;
+    uint64_t used; /* in ms, 0 = never */
+} spare;
 
 typedef struct rs_screen {
     xcb_connection_t *x;
@@ -24,19 +33,26 @@ typedef struct rs_screen {
     xcb_shm_seg_t segment;
     uint32_t *shared;
     uint16_t high_surrogate;
-    uint8_t unicode_key;
-    uint8_t unicode_syms_len;
-    uint32_t last_unicode_sym;
-    xcb_keysym_t *saved_syms;
+    /* What each key types alone and with Shift. Read when first needed. */
+    xcb_keysym_t layout[256][2];
+    int has_layout;
+    spare spares[SPARES];
+    size_t spare_count;
 } rs_screen;
+
+/* Both levels of the key get the same symbol, so that Shift and Caps Lock leave it alone. */
+static void map_key(rs_screen *s, uint8_t code, xcb_keysym_t sym) {
+    xcb_keysym_t both[2] = {sym, sym};
+    xcb_change_keyboard_mapping(s->x, 1, code, 2, both);
+}
 
 void rs_close(rs_screen *s) {
     if (!s) return;
-    if (s->x && s->unicode_key && s->saved_syms) {
-        xcb_change_keyboard_mapping(s->x, 1, s->unicode_key, s->unicode_syms_len, s->saved_syms);
-        xcb_flush(s->x);
+    for (size_t i = 0; i < s->spare_count; i++) {
+        if (s->spares[i].sym) map_key(s, s->spares[i].code, XCB_NO_SYMBOL);
     }
-    free(s->saved_syms);
+    /* X drops what it has not read when a connection closes, such as the last keys let go of. */
+    if (s->x) free(xcb_get_input_focus_reply(s->x, xcb_get_input_focus(s->x), NULL));
     if (s->shared) shmdt(s->shared);
     if (s->x) xcb_disconnect(s->x);
     free(s);
@@ -153,6 +169,9 @@ int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
                 new_w = c->width;
                 new_h = c->height;
             }
+        } else if (type == XCB_MAPPING_NOTIFY) {
+            /* A new keyboard layout, unlike a borrowed key, changes many keys at once. */
+            if (((xcb_mapping_notify_event_t *)event)->count > 1) s->has_layout = 0;
         }
         free(event);
     }
@@ -180,6 +199,14 @@ int32_t rs_cursor(rs_screen *s, uint32_t *head, size_t heads, uint32_t *pixels, 
     }
     free(r);
     return fits ? 1 : 2;
+}
+
+/* Whether the display changed size, which the next `rs_collect` will report. */
+static int has_new_size(rs_screen *s) {
+    xcb_get_geometry_reply_t *now = xcb_get_geometry_reply(s->x, xcb_get_geometry(s->x, s->root), NULL);
+    int changed = now && (now->width != s->width || now->height != s->height);
+    free(now);
+    return changed;
 }
 
 /* Copies the given rectangles of the display into `pixels`, a picture of the whole display. */
@@ -216,7 +243,7 @@ int32_t rs_grab(rs_screen *s, const uint32_t *rects, size_t n, uint32_t *pixels,
                 for (uint32_t c = 0; c < r[2]; c++) out[c] = in[c] | 0xFF000000u;
             }
         }
-        if (failed) return -1;
+        if (failed) return has_new_size(s) ? 0 : -1;
     }
     return 0;
 }
@@ -258,75 +285,96 @@ static xcb_keysym_t unicode_to_keysym(uint32_t cp) {
     return 0;
 }
 
-static int ensure_unicode_key(rs_screen *s) {
-    if (s->unicode_key) return 0;
+static void read_layout(rs_screen *s) {
     const xcb_setup_t *setup = xcb_get_setup(s->x);
-    uint8_t first = setup->min_keycode;
-    uint8_t last = setup->max_keycode;
-    if (last < first) return -1;
-    uint32_t count = (uint32_t)last - first + 1;
-    if (count > 255) count = 255;
-    xcb_get_keyboard_mapping_reply_t *map = xcb_get_keyboard_mapping_reply(
-        s->x, xcb_get_keyboard_mapping(s->x, first, (uint8_t)count), NULL);
-    if (!map) return -1;
-    uint8_t per = map->keysyms_per_keycode;
-    const xcb_keysym_t *all = xcb_get_keyboard_mapping_keysyms(map);
-    int total = xcb_get_keyboard_mapping_keysyms_length(map);
-    if (per == 0 || (size_t)total < (size_t)count * per) {
-        free(map);
-        return -1;
-    }
-    uint32_t chosen = count - 1;
-    for (uint32_t i = count; i-- > 0;) {
-        int empty = 1;
-        for (uint8_t j = 0; j < per; j++) {
-            if (all[(size_t)i * per + j] != XCB_NO_SYMBOL) { empty = 0; break; }
+    uint8_t first = setup->min_keycode, count = (uint8_t)(setup->max_keycode - first + 1);
+    xcb_get_keyboard_mapping_reply_t *map =
+        xcb_get_keyboard_mapping_reply(s->x, xcb_get_keyboard_mapping(s->x, first, count), NULL);
+    if (!map) return;
+    const xcb_keysym_t *syms = xcb_get_keyboard_mapping_keysyms(map);
+    size_t per = map->keysyms_per_keycode;
+    memset(s->layout, 0, sizeof s->layout);
+    s->spare_count = 0;
+    for (size_t i = count; i-- > 0;) {
+        size_t used = 0;
+        for (size_t j = 0; j < per; j++) {
+            used += syms[i * per + j] != XCB_NO_SYMBOL;
+            if (j < 2) s->layout[first + i][j] = syms[i * per + j];
         }
-        if (empty) { chosen = i; break; }
+        if (!used && s->spare_count < SPARES) s->spares[s->spare_count++] = (spare){.code = (uint8_t)(first + i)};
     }
-    xcb_keysym_t *saved = malloc((size_t)per * sizeof *saved);
-    if (!saved) {
-        free(map);
-        return -1;
-    }
-    memcpy(saved, all + (size_t)chosen * per, (size_t)per * sizeof *saved);
-    s->saved_syms = saved;
-    s->unicode_syms_len = per;
-    s->unicode_key = (uint8_t)(first + chosen);
+    s->has_layout = 1;
     free(map);
+}
+
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+/* Types `sym` the way a person would, if the layout has it and no other modifier is down. */
+static int type_plain(rs_screen *s, xcb_keysym_t sym) {
+    enum { SHIFT_KEY = 50, NUM_LOCK = XCB_MOD_MASK_2, BUTTONS = 0x1F00 };
+    for (uint32_t code = 0; code < 256; code++) {
+        int shift = s->layout[code][0] != sym;
+        if (shift && s->layout[code][1] != sym) continue;
+        xcb_query_pointer_reply_t *p = xcb_query_pointer_reply(s->x, xcb_query_pointer(s->x, s->root), NULL);
+        int is_free = p && !(p->mask & ~(NUM_LOCK | BUTTONS));
+        free(p);
+        if (!is_free) return 0;
+        if (shift) rs_key(s, SHIFT_KEY, 1);
+        rs_key(s, code, 1);
+        rs_key(s, code, 0);
+        if (shift) rs_key(s, SHIFT_KEY, 0);
+        return 1;
+    }
     return 0;
 }
 
-void rs_unicode(rs_screen *s, uint32_t unit, int32_t down) {
-    uint16_t u = (uint16_t)(unit & 0xFFFFu);
-    uint32_t cp = u;
-    if (u >= 0xD800u && u <= 0xDBFFu) {
-        if (down) s->high_surrogate = u;
-        else if (s->high_surrogate == u) s->high_surrogate = 0;
+/* The spare key for `sym`, or 0. Programs look a key up only when they get to its event, so one that
+ * was just used must keep its symbol for a moment. With this many keys that rarely means waiting. */
+static uint8_t key_for(rs_screen *s, xcb_keysym_t sym) {
+    if (!s->spare_count) return 0;
+    spare *oldest = s->spares;
+    for (size_t i = 0; i < s->spare_count; i++) {
+        spare *k = s->spares + i;
+        if (k->sym == sym) {
+            k->used = now_ms();
+            return k->code;
+        }
+        if (k->used < oldest->used) oldest = k;
+    }
+    uint64_t age = now_ms() - oldest->used;
+    if (age < LEAST_MS) {
+        xcb_flush(s->x);
+        nanosleep(&(struct timespec){.tv_nsec = (long)(LEAST_MS - age) * 1000000}, NULL);
+    }
+    map_key(s, oldest->code, sym);
+    oldest->sym = sym;
+    oldest->used = now_ms();
+    return oldest->code;
+}
+
+/* Types one UTF-16 unit. The first half of a pair only waits for the second. */
+void rs_unicode(rs_screen *s, uint32_t unit) {
+    uint32_t cp = unit & 0xFFFF;
+    if (cp >= 0xD800 && cp < 0xDC00) {
+        s->high_surrogate = (uint16_t)cp;
         return;
     }
-    if (u >= 0xDC00u && u <= 0xDFFFu) {
+    if (cp >= 0xDC00 && cp < 0xE000) {
         if (!s->high_surrogate) return;
-        cp = 0x10000u + (((uint32_t)(s->high_surrogate - 0xD800u) << 10) | (uint32_t)(u - 0xDC00u));
-        if (!down) s->high_surrogate = 0;
-    } else if (!down) {
-        s->high_surrogate = 0;
+        cp = 0x10000 + ((s->high_surrogate - 0xD800u) << 10) + (cp - 0xDC00);
     }
     xcb_keysym_t sym = unicode_to_keysym(cp);
-    if (!sym || ensure_unicode_key(s) != 0) return;
-    if (s->last_unicode_sym != sym) {
-        xcb_keysym_t *syms = calloc(s->unicode_syms_len, sizeof *syms);
-        if (!syms) return;
-        syms[0] = sym;
-        /* Repeating the symbol prevents XKB from folding uppercase letters to lowercase at level 0. */
-        if (s->unicode_syms_len > 1) syms[1] = sym;
-        xcb_change_keyboard_mapping(s->x, 1, s->unicode_key, s->unicode_syms_len, syms);
-        free(syms);
-        /* Wait for X11 to apply the new mapping before the fake key event runs. */
-        free(xcb_get_input_focus_reply(s->x, xcb_get_input_focus(s->x), NULL));
-        s->last_unicode_sym = sym;
-    }
-    rs_key(s, s->unicode_key, down);
+    if (!sym) return;
+    if (!s->has_layout) read_layout(s);
+    if (type_plain(s, sym)) return;
+    uint8_t code = key_for(s, sym);
+    if (!code) return;
+    rs_key(s, code, 1);
+    rs_key(s, code, 0);
 }
 
 void rs_flush(rs_screen *s) { xcb_flush(s->x); }

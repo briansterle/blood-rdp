@@ -17,7 +17,7 @@ pub shareable extern service Sys {
     priv fn button(s: Handle, button: u32, down: i32) = "rs_button"
     priv fn move_to(s: Handle, x: i32, y: i32) = "rs_move"
     priv fn locks(s: Handle, num: i32, caps: i32) = "rs_locks"
-    priv fn unicode(s: Handle, unit: u32, down: i32) = "rs_unicode"
+    priv fn unicode(s: Handle, unit: u32) = "rs_unicode"
     priv fn flush(s: Handle) = "rs_flush"
 }
 
@@ -141,7 +141,9 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
             }
             .Wheel { delta, horizontal, .. } => s.scroll(delta.to_i32(), horizontal),
             .Locks { bits } => Sys.locks(s.handle, (bits & 2).to_i32(), (bits & 4).to_i32()),
-            .Unicode { unit, key } => Sys.unicode(s.handle, unit.to_u32(), if key == .Down { 1 } else { 0 }),
+            // A character is typed as a whole, as its key may be borrowed for another one next.
+            .Unicode { unit, key: .Down } => Sys.unicode(s.handle, unit.to_u32()),
+            .Unicode { .. } => {}
         }
     }
     Sys.flush(s.handle)
