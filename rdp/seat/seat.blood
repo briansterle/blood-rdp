@@ -38,6 +38,7 @@ pub fn Seat.open(place: Place) -> Seat needs { Sys } fails { Error } {
             s
         }
         .Wayland { address, user, token } => {
+            if std.os.target() is .Windows { fail .Unavailable { reason: "Wayland desktops are not available on Windows" } }
             let desktop = rdp.wayland.Session.open(address, user, token) catch { e => fail from_wayland(e) }
             let s = Seat { screens: Vec.new_linear(), selection: .None, desktops: Vec.new_linear() }
             s.desktops.push_linear(desktop)
@@ -55,7 +56,7 @@ pub fn Seat.close(move s: Seat) needs { Sys } {
 
 priv fn from_x11(e: rdp.screen.Error) -> Error {
     match e {
-        .Unavailable => .Unavailable { reason: "there is no X11 display to share" },
+        .Unavailable => .Unavailable { reason: if std.os.target() is .Windows { "cannot capture the Windows desktop with DXGI Desktop Duplication" } else { "there is no X11 display to share" } },
         .Lost => .Lost,
         .Resized => .Resized,
     }

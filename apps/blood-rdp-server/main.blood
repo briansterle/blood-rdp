@@ -142,6 +142,7 @@ priv fn gave_up(reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("c
 /// Where desktops come from, if clients shall have one of their own.
 priv fn own_host(args: Cli) -> Option<rdp.desktop.Host> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let .Some(command) = args.start else { return .None }
+    if std.os.target() is .Windows { fail Stop { message: "--start is not supported on Windows" } }
     if command.trim().is_empty() { fail Stop { message: "--start needs a command, such as openbox-session" } }
     if args.demo { fail Stop { message: "--start and --demo do not go together" } }
     if !args.display.is_empty() && rdp.desktop.display_number(args.display) is .None { fail Stop { message: "with --start, --display must be a number such as :7" } }

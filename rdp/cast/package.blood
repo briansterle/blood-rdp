@@ -19,5 +19,9 @@ Package {
             c_sources: ["no_cast_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
+        windows: Link {
+            c_sources: ["no_cast_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
     }
 }

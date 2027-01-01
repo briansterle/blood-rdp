@@ -4,13 +4,21 @@ namespace blood_rdp_server
 /// Where the certificate and its key live, or `.None` if the user has no home folder.
 priv fn identity_folder() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(config) && !config.is_empty() { return .Some("$config/blood-rdp") }
+    if std.os.target() is .Windows {
+        let .Some(data) = std.sys.Env.var("APPDATA") else { return .None }
+        if data.is_empty() { return .None }
+        return .Some("$data/blood-rdp")
+    }
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
     .Some("$home/.config/blood-rdp")
 }
 
 /// Reads the certificate, or makes one on the first start.
 pub fn load_identity() -> rdp.tls.Identity needs { std.sys.Env, std.sys.Fs, rdp.tls.Sys } fails { Stop } {
-    let .Some(folder) = identity_folder() else { fail Stop { message: "HOME is not set, so there is no place for the certificate" } }
+    let .Some(folder) = identity_folder() else {
+        let missing = if std.os.target() is .Windows { "APPDATA" } else { "HOME" }
+        fail Stop { message: "$missing is not set, so there is no place for the certificate" }
+    }
     let path = "$folder/server.pem"
     let known = std.sys.Fs.exists(path) catch { _ => fail Stop { message: "cannot look for $path" } }
     if known {
@@ -27,7 +35,8 @@ pub fn load_identity() -> rdp.tls.Identity needs { std.sys.Env, std.sys.Fs, rdp.
     identity
 }
 
-/// Writes a new file that only its owner can read.
+/// Writes a new file that only its owner can read. On Windows POSIX mode bits are ignored, so the
+/// file relies on the per-user ACL inherited from %APPDATA%.
 priv fn write_secret(path: str, key: [u8], cert: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     defer std.sys.Fs.close(move fd) ?? ()
