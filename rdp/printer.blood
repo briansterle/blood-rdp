@@ -1,0 +1,196 @@
+/// Printers that the client shares with the server over `rdpdr` ([MS-RDPEPC]).
+///
+/// The channel handshake and `IO_REQUEST` framing are shared with `rdp.Drives` and
+/// `rdp.DriveRequest`. This file holds the printer capability, announcement, custom
+/// `RDPDR_CTYP_PRN` messages, and reply encoding.
+namespace rdp
+
+const PRINTER_COMPONENT: u16 = 0x5052
+const PRINTER_SET_VERSION: u32 = 1
+const PRINTER_DEVICE: u32 = 4
+
+const PRN_CACHE_DATA: u16 = 0x5043
+const PRN_USING_XPS: u16 = 0x5543
+
+const ADD_PRINTER_EVENT: u32 = 1
+const UPDATE_PRINTER_EVENT: u32 = 2
+const DELETE_PRINTER_EVENT: u32 = 3
+const RENAME_PRINTER_EVENT: u32 = 4
+
+const PRINTER_ANNOUNCE_DEFAULT: u32 = 0x0000_0002
+
+const STATUS_SUCCESS: u32 = 0
+const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001
+const STATUS_BAD_REQUEST: u32 = 0xC000_000D
+const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB
+const STATUS_PRINT_QUEUE_FULL: u32 = 0xC000_00C6
+
+/// Built into every Windows version and produces PostScript, matching FreeRDP on Linux.
+pub const PRINTER_DRIVER: str = "MS Publisher Imagesetter"
+
+/// Most printers to announce in one session.
+pub const MAX_PRINTERS: u64 = 256
+
+/// Largest cached config blob accepted from a server without rejecting the packet.
+pub const MAX_PRINTER_CACHE: u64 = 1024 * 1024
+
+/// One local printer to announce to the server.
+@derive(Eq, Show)
+pub struct PrinterInfo {
+    pub name: str
+    pub is_default: bool = false
+}
+
+/// Custom messages sent by the server on component `RDPDR_CTYP_PRN`.
+@derive(Eq, Show)
+pub enum PrinterEvent {
+    /// Server reports XPS printing mode for a printer; ignored like FreeRDP.
+    UsingXps { printer_id: u32, flags: u32 },
+    AddCache { port: [u8; 8], pnp: str, driver: str, name: str, config: Vec<u8> },
+    UpdateCache { name: str, config: Vec<u8> },
+    DeleteCache { name: str },
+    RenameCache { old_name: str, new_name: str },
+}
+
+/// Outcome of a printer I/O request.
+@derive(Copy, Eq, Show)
+pub enum PrinterReply {
+    Opened { job: u32 },
+    Written { length: u32 },
+    Done,
+    QueueFull,
+    NotSupported,
+    BadRequest,
+    Failed,
+}
+
+/// Windows forbids backslashes in announced printer names; FreeRDP replaces them with `_`.
+pub fn sanitize_printer_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c == '\\' { out.push("_") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// Eight-byte ASCII port name (`PRN1`, `PRN2`, ...), NUL-padded, matching FreeRDP.
+pub fn printer_dos_name(port_num: u32) -> [u8; 8] {
+    let text = "PRN$port_num"
+    let bytes = std.bytes.of_str(text)
+    let out: [u8; 8] = [0; 8]
+    let n = std.num.min(bytes.len(), 8)
+    for i in 0..n { out[i] = bytes[i] }
+    out
+}
+
+/// Appends one `DEVICE_ANNOUNCE` entry with its `DR_PRN_DEVICE_ANNOUNCE` payload ([MS-RDPEPC] 2.2.2.1).
+pub fn encode_printer_device(device_id: u32, port_num: u32, printer: PrinterInfo, mut out: Vec<u8>) {
+    let driver: Vec<u8> = []
+    push_utf16(mut driver, PRINTER_DRIVER)
+    driver.push_u16_le(0)
+    let name: Vec<u8> = []
+    push_utf16(mut name, sanitize_printer_name(printer.name))
+    name.push_u16_le(0)
+    let data_len = 24 + driver.len() + name.len()
+    out.push_u32_le(PRINTER_DEVICE)
+    out.push_u32_le(device_id)
+    out.push_bytes(printer_dos_name(port_num))
+    out.push_u32_le(data_len.to_u32())
+    out.push_u32_le(if printer.is_default { PRINTER_ANNOUNCE_DEFAULT } else { 0 })
+    out.push_u32_le(0) // CodePage, reserved
+    out.push_u32_le(0) // PnPNameLen
+    out.push_u32_le(driver.len().to_u32())
+    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(0) // CachedFieldsLen
+    out.push_bytes(driver)
+    out.push_bytes(name)
+}
+
+/// Decodes one `RDPDR_CTYP_PRN` message body (after the 4-byte component + packet ID header).
+pub fn decode_printer_event(packet_id: u16, body: [u8]) -> PrinterEvent fails { Error } {
+    let r = Reader.new(body)
+    let first = r.u32_le()?
+    match packet_id {
+        PRN_USING_XPS => .UsingXps { printer_id: first, flags: r.u32_le()? },
+        PRN_CACHE_DATA => match first {
+            ADD_PRINTER_EVENT => {
+                let raw_port = r.take(8)?
+                let port: [u8; 8] = [0; 8]
+                for i in 0..8 { port[i] = raw_port[i] }
+                let pnp_len = check_cache_len(r.u32_le()?)?
+                let driver_len = check_cache_len(r.u32_le()?)?
+                let name_len = check_cache_len(r.u32_le()?)?
+                let config_len = check_cache_len(r.u32_le()?)?
+                let pnp = utf16_to_str(r.take(pnp_len)?)
+                let driver = utf16_to_str(r.take(driver_len)?)
+                let name = utf16_to_str(r.take(name_len)?)
+                let config = r.take(config_len)?.to_vec()
+                .AddCache { port, pnp, driver, name, config }
+            }
+            UPDATE_PRINTER_EVENT => {
+                let name_len = check_cache_len(r.u32_le()?)?
+                let config_len = check_cache_len(r.u32_le()?)?
+                let name = utf16_to_str(r.take(name_len)?)
+                let config = r.take(config_len)?.to_vec()
+                .UpdateCache { name, config }
+            }
+            DELETE_PRINTER_EVENT => {
+                let name_len = check_cache_len(r.u32_le()?)?
+                .DeleteCache { name: utf16_to_str(r.take(name_len)?) }
+            }
+            RENAME_PRINTER_EVENT => {
+                let old_len = check_cache_len(r.u32_le()?)?
+                let new_len = check_cache_len(r.u32_le()?)?
+                let old_name = utf16_to_str(r.take(old_len)?)
+                let new_name = utf16_to_str(r.take(new_len)?)
+                .RenameCache { old_name, new_name }
+            }
+            _ => fail Error.Malformed { part: .Channel },
+        },
+        _ => fail Error.Malformed { part: .Channel },
+    }
+}
+
+priv fn check_cache_len(len: u32) -> u64 fails { Error } {
+    let n = len.to_u64()
+    if n > MAX_PRINTER_CACHE { fail Error.Malformed { part: .Channel } }
+    n
+}
+
+/// Encodes the `IO_COMPLETION` answer to a printer request.
+pub fn DriveRequest.answer_printer(q: DriveRequest, reply: PrinterReply) -> Vec<u8> { printer_completion(q.device, q.completion, q.is_padded(), reply) }
+
+/// The server's completion ID for this request.
+pub fn DriveRequest.completion_id(q: DriveRequest) -> u32 { q.completion }
+
+/// The same answer when the request itself is gone. Some kinds are `padded` with a byte.
+pub fn printer_completion(device: u32, completion: u32, padded: bool, reply: PrinterReply) -> Vec<u8> {
+    let status = match reply {
+        .Opened { .. } | .Written { .. } | .Done => STATUS_SUCCESS,
+        .QueueFull => STATUS_PRINT_QUEUE_FULL,
+        .NotSupported => STATUS_NOT_SUPPORTED,
+        .BadRequest => STATUS_BAD_REQUEST,
+        .Failed => STATUS_UNSUCCESSFUL,
+    }
+    let out: Vec<u8> = Vec.with_capacity(24)
+    out.push_u16_le(CORE)
+    out.push_u16_le(IO_COMPLETION)
+    out.push_u32_le(device)
+    out.push_u32_le(completion)
+    out.push_u32_le(status)
+    match reply {
+        .Opened { job } => {
+            out.push_u32_le(job)
+            out.push(0)
+        }
+        .Written { length } => {
+            out.push_u32_le(length)
+            out.push(0)
+        }
+        .Done | .QueueFull | .NotSupported | .BadRequest | .Failed => {
+            out.push_u32_le(0)
+            if padded { out.push(0) }
+        }
+    }
+    out
+}

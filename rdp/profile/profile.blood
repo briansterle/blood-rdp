@@ -26,6 +26,7 @@ pub struct Profile {
     pub sound: bool = true
     pub microphone: bool = false
     pub clipboard: bool = true
+    pub printers: bool = false
     pub trouble: Option<str> = .None
 }
 
@@ -59,6 +60,7 @@ pub fn Profile.parse(bytes: [u8]) -> Profile {
             "audiomode" => p.sound = number == 0,
             "audiocapturemode" => p.microphone = number != 0,
             "redirectclipboard" => p.clipboard = number != 0,
+            "redirectprinters" => p.printers = number != 0,
             "remoteapplicationmode" => if number != 0 { p.trouble = .Some("The file wants a single program. This client shows the whole desktop.") },
             _ => {}
         }

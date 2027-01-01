@@ -12,12 +12,20 @@ test "a name alone is enough" {
     assert (p.host, p.port, p.title) == ("desk", 3389, "desk")
     assert p.size == rdp.Desktop { width: 1280, height: 720 }
     assert p.sound && !p.microphone && p.clipboard && !p.full_screen && !p.all_monitors
-    assert p.gateway == .None
+    assert p.printer == .Off && p.gateway == .None
 }
 
 test "all-monitors turns on full screen" {
     let p = plan(["desk", "--all-monitors"])?
     assert p.all_monitors && p.full_screen
+}
+
+test "printer option and rdp file setting enable all or one printer" {
+    assert plan(["desk", "--printer"])?.printer == .All
+    assert plan(["desk", "--printer=HP_Laser"])?.printer == .Named("HP_Laser")
+    let from_file = Cli { host: "work.rdp", port: .None, user: "", domain: "", gateway: .None, gateway_user: .None, size: .None, full_screen: false, all_monitors: false, title: .None, screenshot: .None, settle_ms: 2000, timeout: 15, replace_pin: .None, no_sound: false, microphone: false, no_clipboard: false, drive: [], drive_read_only: false, printer: .None, managed: false }
+    assert Plan.of(from_file, rdp.profile.Profile.parse(b"full address:s:desk\nredirectprinters:i:1"))?.printer == .All
+    assert Plan.of(from_file, rdp.profile.Profile.parse(b"full address:s:desk\nredirectprinters:i:0"))?.printer == .Off
 }
 
 test "a file fills in what the command line leaves open" {

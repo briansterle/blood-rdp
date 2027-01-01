@@ -76,7 +76,7 @@ Version:        $version
 Release:        $release%{?dist}
 Summary:        Remote Desktop Protocol (RDP) client
 License:        Apache-2.0
-Recommends:     fuse3, openh264
+Recommends:     fuse3, openh264, cups-libs
 
 %description
 A Remote Desktop Protocol (RDP) client written in Blood. Connects to Windows,
@@ -168,7 +168,7 @@ deb_deps() {
             real="$(readlink -f "$path" 2>/dev/null || echo "$path")"
             pkg=""
             for cand in "$path" "/usr$path" "$real"; do
-                pkg="$(dpkg -S "$cand" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+                pkg="$(dpkg -S "$cand" 2>/dev/null | grep -v "^diversion" | head -n 1 | cut -d: -f1 || true)"
                 [ -n "$pkg" ] && break
             done
             if [ -z "$pkg" ]; then
@@ -232,7 +232,7 @@ build_deb() {
         "Remote Desktop Protocol (RDP) client" \
         "Connects to Windows, FreeRDP, xrdp, and blood-rdp-server sessions." \
         "$deps_client" \
-        "fuse3, libopenh264-8 | libopenh264-7"
+        "fuse3, libcups2t64 | libcups2, libopenh264-8 | libopenh264-7"
     d="$work/deb-blood-rdp"
     install -d "$d/usr/bin" "$d/usr/share/man/man1"
     install -m 755 "$root/out/blood-rdp" "$d/usr/bin/blood-rdp"

@@ -1,0 +1,194 @@
+namespace rdp
+
+priv fn printer_server_offer(with_printers: bool, with_drives: bool) -> Vec<u8> {
+    let count: u16 = 1 + (if with_printers { 1 } else { 0 }) + (if with_drives { 1 } else { 0 })
+    let out: Vec<u8> = b"rDPS".to_vec()
+    out.push_u16_le(count)
+    out.push_u16_le(0)
+    out.push_bytes(b"\x01\x00\x2C\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x0D\x00\xFF\xFF\x00\x00\x00\x00\x00\x00\x04")
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    if with_printers { out.push_bytes(b"\x02\x00\x08\x00\x01\x00\x00\x00") }
+    if with_drives { out.push_bytes(b"\x04\x00\x08\x00\x02\x00\x00\x00") }
+    out
+}
+
+priv fn hear_prn(mut d: Drives, message: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let _ = d.receive(message, mut out)?
+    out
+}
+
+test "printers alone announce only printer capability and PostScript driver" {
+    let d = Drives.new([], "pc")
+    let out: Vec<Vec<u8>> = []
+    d.set_printers([PrinterInfo { name: "Office\\PS", is_default: true }, PrinterInfo { name: "Lab", is_default: false }], mut out)
+    assert out.is_empty()
+
+    let _ = hear_prn(mut d, b"rDnI\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    let caps = hear_prn(mut d, printer_server_offer(true, true))?
+    assert caps.len() == 1
+    assert caps[0].len() == 8 + 44 + 8
+    assert caps[0][4] == 2
+    assert caps[0][52..60] == b"\x02\x00\x08\x00\x01\x00\x00\x00"
+
+    assert hear_prn(mut d, b"rDCC\x01\x00\x0D\x00\x07\x00\x00\x00")?.is_empty()
+    let list = hear_prn(mut d, b"rDLU")?
+    assert list.len() == 1
+    let r = Reader.new(list[0])
+    assert r.take(4)? == b"rDAD"
+    assert r.u32_le()? == 2
+    // First printer: device 1, PRN1, default flag set, backslash sanitized to underscore.
+    assert r.u32_le()? == 4
+    assert r.u32_le()? == 1
+    assert r.take(8)? == b"PRN1\x00\x00\x00\x00"
+    let data1 = Reader.new(r.counted()?)
+    assert data1.u32_le()? == 2 // DEFAULTPRINTER
+    assert data1.u32_le()? == 0 // CodePage
+    assert data1.u32_le()? == 0 // PnPNameLen
+    let driver_len = data1.u32_le()?.to_u64()
+    let name_len = data1.u32_le()?.to_u64()
+    assert data1.u32_le()? == 0 // CachedFieldsLen
+    assert utf16_to_str(data1.take(driver_len)?) == "MS Publisher Imagesetter"
+    assert utf16_to_str(data1.take(name_len)?) == "Office_PS"
+    assert data1.remaining() == 0
+    // Second printer: device 2, PRN2, not default.
+    assert r.u32_le()? == 4
+    assert r.u32_le()? == 2
+    assert r.take(8)? == b"PRN2\x00\x00\x00\x00"
+    let data2 = Reader.new(r.counted()?)
+    assert data2.u32_le()? == 0
+    assert d.printer_index(1) == .Some(0)
+    assert d.printer_index(2) == .Some(1)
+    assert d.printer_index(0) == .None
+    assert d.printer_index(3) == .None
+}
+
+test "drives and printers share one device list with contiguous ids" {
+    let d = Drives.new(["work"], "pc")
+    let none: Vec<Vec<u8>> = []
+    d.set_printers([PrinterInfo { name: "PDF", is_default: true }], mut none)
+    let _ = hear_prn(mut d, b"rDnI\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    let caps = hear_prn(mut d, printer_server_offer(true, true))?
+    assert caps[0][4] == 3 // general, printer, drive
+    assert hear_prn(mut d, b"rDCC\x01\x00\x0D\x00\x07\x00\x00\x00")?.is_empty()
+    let list = hear_prn(mut d, b"rDLU")?
+    let r = Reader.new(list[0])
+    assert r.take(4)? == b"rDAD"
+    assert r.u32_le()? == 2
+    assert r.u32_le()? == 8 // drive
+    assert r.u32_le()? == 1
+    r.skip(8)?
+    let _ = r.counted()?
+    assert r.u32_le()? == 4 // printer
+    assert r.u32_le()? == 2
+    assert d.printer_index(1) == .None
+    assert d.printer_index(2) == .Some(0)
+}
+
+test "late printers announce after handshake when server offered printers" {
+    let d = Drives.new(["work"], "pc")
+    d.enable_printers()
+    let _ = hear_prn(mut d, b"rDnI\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    let caps = hear_prn(mut d, printer_server_offer(true, true))?
+    assert caps[0][4] == 3
+    let _ = hear_prn(mut d, b"rDCC\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    assert hear_prn(mut d, b"rDLU")?.len() == 1 // drive only
+    let late: Vec<Vec<u8>> = []
+    d.set_printers([PrinterInfo { name: "Late", is_default: true }], mut late)
+    assert late.len() == 1
+    let r = Reader.new(late[0])
+    assert r.take(4)? == b"rDAD"
+    assert r.u32_le()? == 1
+    assert r.u32_le()? == 4
+    assert r.u32_le()? == 2
+}
+
+test "server without printer capability never receives printer announcements" {
+    let d = Drives.new([], "pc")
+    let none: Vec<Vec<u8>> = []
+    d.set_printers([PrinterInfo { name: "PDF", is_default: true }], mut none)
+    let _ = hear_prn(mut d, b"rDnI\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    let caps = hear_prn(mut d, printer_server_offer(false, true))?
+    assert caps[0][4] == 1
+    let _ = hear_prn(mut d, b"rDCC\x01\x00\x0D\x00\x07\x00\x00\x00")?
+    assert hear_prn(mut d, b"rDLU")?.is_empty()
+}
+
+test "printer custom component events decode and malformed ones do not break the channel" {
+    let xps = b"\x01\x00\x00\x00\x02\x00\x00\x00"
+    assert decode_printer_event(PRN_USING_XPS, xps)? == .UsingXps { printer_id: 1, flags: 2 }
+
+    let del: Vec<u8> = []
+    del.push_u32_le(DELETE_PRINTER_EVENT)
+    del.push_u32_le(6)
+    push_utf16(mut del, "ab")
+    del.push_u16_le(0)
+    assert decode_printer_event(PRN_CACHE_DATA, del)? == .DeleteCache { name: "ab" }
+
+    let add: Vec<u8> = []
+    add.push_u32_le(ADD_PRINTER_EVENT)
+    add.push_bytes(b"PRN1\x00\x00\x00\x00")
+    add.push_u32_le(0) // pnp
+    add.push_u32_le(4) // driver
+    add.push_u32_le(4) // name
+    add.push_u32_le(2) // config
+    push_utf16(mut add, "d")
+    add.push_u16_le(0)
+    push_utf16(mut add, "n")
+    add.push_u16_le(0)
+    add.push_bytes(b"\xAA\xBB")
+    assert decode_printer_event(PRN_CACHE_DATA, add)? == .AddCache {
+        port: [80, 82, 78, 49, 0, 0, 0, 0]
+        pnp: ""
+        driver: "d"
+        name: "n"
+        config: b"\xAA\xBB".to_vec()
+    }
+
+    let d = Drives.new(["work"], "pc")
+    let out: Vec<Vec<u8>> = []
+    let bad = b"RPCP\x01\x00\x00\x00PRN1\x00\x00\x00\x00\xFF\xFF\xFF\x7F\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert d.receive(bad, mut out)? == .Nothing
+    assert out.is_empty()
+}
+
+test "printer answers encode status and padding per MS-RDPEPC" {
+    let open = DriveRequest.decode(b"rDRI\x02\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+    assert open.answer_printer(.Opened { job: 7 }) == b"rDCI\x02\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00"
+    assert open.answer_printer(.QueueFull) == b"rDCI\x02\x00\x00\x00\x09\x00\x00\x00\xC6\x00\x00\xC0\x00\x00\x00\x00\x00"
+
+    let write = DriveRequest.decode(b"rDRI\x02\x00\x00\x00\x07\x00\x00\x00\x0A\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00abc")?
+    assert write.answer_printer(.Written { length: 3 }) == b"rDCI\x02\x00\x00\x00\x0A\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00"
+
+    let close = DriveRequest.decode(b"rDRI\x02\x00\x00\x00\x07\x00\x00\x00\x0B\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00")?
+    assert close.answer_printer(.Done) == b"rDCI\x02\x00\x00\x00\x0B\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert close.answer_printer(.Failed) == b"rDCI\x02\x00\x00\x00\x0B\x00\x00\x00\x01\x00\x00\xC0\x00\x00\x00\x00"
+}
+
+test "no printer decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = []
+    for i in 0..tape.pick(220) {
+        bytes.push(if i < 40 && tape.pick(4) > 0 { tape.pick(16).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    let d = Drives.new([], "pc")
+    d.enable_printers()
+    let out: Vec<Vec<u8>> = []
+    for packet in [PRN_CACHE_DATA, PRN_USING_XPS, 0u16, 0xFFFF] {
+        let _ = try decode_printer_event(packet, bytes)
+        let msg: Vec<u8> = []
+        msg.push_u16_le(PRINTER_COMPONENT)
+        msg.push_u16_le(packet)
+        msg.push_bytes(bytes)
+        let _ = try d.receive(msg, mut out)
+    }
+    for major in 0..20u32 {
+        let msg = b"rDRI\x01\x00\x00\x00\x03\x00\x00\x00\x09\x00\x00\x00".to_vec()
+        msg.push_u32_le(major)
+        msg.push_u32_le(tape.pick(3).to_u32())
+        msg.push_bytes(bytes)
+        let q = DriveRequest.decode(msg)?
+        for reply in [PrinterReply.Opened { job: 1 }, .Written { length: 0 }, .Done, .QueueFull, .NotSupported, .BadRequest, .Failed] {
+            assert q.answer_printer(reply).len() >= 20
+        }
+    }
+}

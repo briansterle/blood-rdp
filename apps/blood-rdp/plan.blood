@@ -22,8 +22,13 @@ pub struct Cli {
     @cli.Command(help: "keep the clipboards of both computers apart") pub no_clipboard: bool
     @cli.Command(value_name: "NAME=FOLDER", help: "share a folder with the server; may be given again") pub drive: Vec<str>
     @cli.Command(help: "let the server only read the shared folders") pub drive_read_only: bool
+    @cli.Command(last_wins: true, default_missing: "*", value_name: "NAME", help: "share printers from CUPS, or only NAME") pub printer: Option<str>
     @cli.Command(help: "report in JSON on stdout, and come to the front for each line on stdin") pub managed: bool
 }
+
+/// Which local CUPS printers to announce to the server.
+@derive(Eq, Show)
+pub enum PrinterChoice { Off, All, Named(str) }
 
 /// A gateway to go through, and who to be there if not the one that logs on to the server.
 @derive(Eq, Show)
@@ -52,6 +57,7 @@ pub struct Plan {
     pub clipboard: bool
     pub drive: Vec<str>
     pub drive_read_only: bool
+    pub printer: PrinterChoice
     pub managed: bool
 }
 
@@ -97,6 +103,12 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
         clipboard: file.clipboard && !cli.no_clipboard
         drive: cli.drive.clone()
         drive_read_only: cli.drive_read_only
+        printer: match cli.printer {
+            .Some("*") => .All,
+            .Some(name) if !name.is_empty() => .Named(name.clone()),
+            .Some(_) => .All,
+            .None => if file.printers { .All } else { .Off },
+        }
         managed: cli.managed
     }
 }

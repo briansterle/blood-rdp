@@ -367,8 +367,10 @@ pub fn DriveRequest.answer(q: DriveRequest, reply: DriveReply) -> Vec<u8> {
 /// The body of an answer with nothing in it: a length or a file number of 0, and the padding of its kind.
 priv fn DriveRequest.push_empty(q: DriveRequest, mut out: Vec<u8>) {
     out.push_u32_le(0)
-    if q.major == IRP_OPEN || q.major == IRP_WRITE || q.major == IRP_DIRECTORY || q.major == IRP_LOCK { out.push(0) }
+    if q.is_padded() { out.push(0) }
 }
+
+fn DriveRequest.is_padded(q: DriveRequest) -> bool { q.major == IRP_OPEN || q.major == IRP_WRITE || q.major == IRP_DIRECTORY || q.major == IRP_LOCK }
 
 priv fn push_counted(mut out: Vec<u8>, body: [u8]) {
     out.push_u32_le(body.len().to_u32())

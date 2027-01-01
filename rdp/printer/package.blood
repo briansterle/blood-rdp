@@ -1,0 +1,20 @@
+/// `rdp.printer`: client printers from CUPS, loaded dynamically only when requested.
+///
+/// `printer_shim.c` loads `libcups` with `dlopen` and runs CUPS calls on per-job worker threads
+/// with no global state, so a hung CUPS never stalls the session and users without `--printer`
+/// never load `libcups`.
+Package {
+    name: "rdp.printer"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "rdp" },
+    ]
+    ffi: Ffi {
+        symbols: ["rprn_*"]
+        common: Link {
+            c_sources: ["printer_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2", "-pthread"]
+        }
+    }
+}

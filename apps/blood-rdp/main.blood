@@ -18,8 +18,8 @@ priv fn channels(args: Plan) -> Vec<rdp.ChannelRequest> {
     if args.clipboard { wanted.push(rdp.ChannelRequest { name: rdp.CLIPBOARD_CHANNEL }) }
     if args.screenshot is .Some(_) { return wanted }
     // Windows keeps silent about folders if the channel for sound is missing.
-    if args.sound || !args.drive.is_empty() { wanted.push(rdp.ChannelRequest { name: rdp.SOUND_CHANNEL }) }
-    if !args.drive.is_empty() { wanted.push(rdp.ChannelRequest { name: rdp.DRIVE_CHANNEL }) }
+    if args.sound || !args.drive.is_empty() || args.printer != .Off { wanted.push(rdp.ChannelRequest { name: rdp.SOUND_CHANNEL }) }
+    if !args.drive.is_empty() || args.printer != .Off { wanted.push(rdp.ChannelRequest { name: rdp.DRIVE_CHANNEL }) }
     wanted
 }
 
@@ -231,19 +231,61 @@ priv fn open_folders(args: Plan, mut folders: rdp.drive.Folders) -> Vec<str> nee
 /// network takes only so many at a time.
 const ERRANDS: u64 = 64
 
-/// Does what the server wants of the shared folders, as far as its answers are small.
-priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
+/// Does what the server wants of the shared folders and printers, as far as its answers are small.
+priv fn run_errand(mut client: rdp.client.Client, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers) needs { std.sys.Net, std.os.Libc, rdp.tls.Sys, rdp.drive.Sys, rdp.printer.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     for _ in 0..ERRANDS {
         match client.next_errand() {
-            .Some(.Forget) => folders.forget(),
+            .Some(.Forget) => {
+                folders.forget()
+                printers.forget()
+            }
             .Some(.Ask { message }) => {
                 let request = rdp.DriveRequest.decode(message)?
-                client.answer(request.answer(folders.answer(request.device, request.file, request.action)))
+                if client.printer_index(request.device) is .Some(printer_idx) {
+                    if printers.handle(printer_idx, request) is .Some(reply) { client.answer(reply) }
+                } else {
+                    client.answer(request.answer(folders.answer(request.device, request.file, request.action)))
+                }
             }
             .None => break,
         }
     }
+    let ready: Vec<Vec<u8>> = []
+    printers.pump_deferred(mut ready)
+    for reply in move ready { client.answer(reply) }
     client.send_answers()?
+}
+
+priv fn open_printers(choice: PrinterChoice) -> rdp.printer.Printers needs { rdp.printer.Sys } {
+    match choice {
+        .Off => rdp.printer.Printers.disabled(),
+        .All => rdp.printer.Printers.open(""),
+        .Named(name) => rdp.printer.Printers.open(name),
+    }
+}
+
+priv fn poll_printers(mut client: rdp.client.Client, mut printers: rdp.printer.Printers, mut known: Option<Vec<rdp.PrinterInfo>>) needs { std.sys.Stdio, rdp.printer.Sys } {
+    match printers.poll_ready() {
+        .Some(.Ok(list)) => {
+            if !list.is_empty() {
+                client.announce_printers(list.clone())
+                known = .Some(list)
+            }
+        }
+        .Some(.Err(msg)) => {
+            std.sys.Stdio.eprintln("blood-rdp: printers: $msg")
+            known = .Some([])
+        }
+        .None => {}
+    }
+}
+
+priv fn wait_limit(pause: Option<u64>, poll_printers: bool) -> Option<u32> {
+    if !poll_printers { return match pause { .Some(ms) => .Some(ms.to_u32()), .None => .None } }
+    match pause {
+        .Some(ms) => .Some(std.num.min(ms, 20).to_u32()),
+        .None => .Some(20),
+    }
 }
 
 /// How long a server may take to change its size before it is asked again.
@@ -311,10 +353,13 @@ priv fn flush_mic(mut client: rdp.client.Client, mic: Option<rdp.window.Mic>, mu
 
 /// Runs sessions in one window until the user closes it or the server ends the session. If only the
 /// network fails, another session takes the place of the lost one.
-priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
+    let printers = open_printers(args.printer)
+    defer printers.close()
+    let known_printers: Option<Vec<rdp.PrinterInfo>> = .None
     let around = surroundings(args, rdp.window.keyboard_layout()?)?
     let connecting = std.time.Timer.start()
     let framed = args.size
@@ -350,9 +395,10 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
         if move mic is .Some(m) { m.close() }
     }
     wanted.window = rdp.MonitorLayout.primary(client.session.desktop, 100)
-    while run(args, move client, mut window, mut folders, names, audio, mic, mut wanted)? is .Some(gap) {
+    while run(args, move client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted)? is .Some(gap) {
         let size = rdp.Desktop { width: gap.picture.width.to_u16(), height: gap.picture.height.to_u16() }
         folders.forget()
+        printers.forget()
         if gap.to is .None {
             std.sys.Stdio.eprintln("lost the server: connecting again")
             window.rename("$title (connecting again)")
@@ -453,14 +499,14 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
     defer {
         if mic is .Some(m) { m.stop() }
     }
     let begun = std.time.Timer.start()
-    talk(args, mut client, mut window, mut folders, names, audio, mic, mut wanted) catch {
+    talk(args, mut client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted) catch {
         rdp.link.Error.Network(_) | rdp.link.Error.Closed => {
             if client.take_redirection() is .Some(to) { return .Some(Gap { picture: client.screen.image.clone(), to: .Some(to) }) }
             let dismissed = client.was_dismissed()
@@ -486,8 +532,16 @@ priv fn follow_monitors(args: Plan, window: rdp.window.Window, mut wanted: Wante
 }
 
 /// Carries everything between the window and the server until the user closes the window.
-priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
+    if printers.is_enabled() {
+        client.enable_printers()
+        if known_printers is .Some(list) {
+            if !list.is_empty() { client.announce_printers(list.clone()) }
+        } else {
+            poll_printers(mut client, mut printers, mut known_printers)
+        }
+    }
     client.stop_waiting()?
     if !args.sound { client.refuse_sound() }
     if args.microphone { client.enable_mic() }
@@ -533,7 +587,7 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
         events.clear()
         input.clear()
-        window.wait(mut events, match client.pause() { .Some(ms) => .Some(ms.to_u32()), .None => .None })
+        window.wait(mut events, wait_limit(client.pause(), printers.needs_poll()))
         for event in events {
             match event {
                 .Quit => return,
@@ -563,8 +617,9 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
         if events.contains(.Mic) {
             flush_mic(mut client, mic, mut mic_buf)?
         }
-        // Files come last, in short turns.
-        if client.pause() == .Some(0) { run_errand(mut client, mut folders)? }
+        if printers.is_enabled() { poll_printers(mut client, mut printers, mut known_printers) }
+        // Files and print jobs come last, in short turns.
+        if client.pause() == .Some(0) || printers.needs_poll() { run_errand(mut client, mut folders, mut printers)? }
         if events.contains(.Readable) || client.is_full() != waits_for_room {
             waits_for_room = client.is_full()
             window.listen(waits_for_room)
@@ -652,7 +707,7 @@ priv fn make_plan(wishes: Cli) -> Plan needs { std.sys.Fs } fails { Stop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, std.os.Libc, rdp.mount.Sys } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, std.os.Libc, rdp.mount.Sys } {
         let wishes: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         let args = make_plan(wishes) catch {
             Stop { message, .. } => return give_up(wishes.managed, .Failed { why: .Other, text: message.clone() }, message),

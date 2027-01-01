@@ -103,6 +103,19 @@ pub fn Client.share(mut c: Client, names: [str]) {
     }
 }
 
+/// Advertises printer redirection once the server offers `CAP_PRINTER_TYPE`.
+pub fn Client.enable_printers(mut c: Client) { c.sharing.drives.enable_printers() }
+
+/// Announces discovered printers to the server, either with the handshake or right away if it finished.
+pub fn Client.announce_printers(mut c: Client, move printers: Vec<rdp.PrinterInfo>) {
+    let replies: Vec<Vec<u8>> = []
+    c.sharing.drives.set_printers(printers, mut replies)
+    for reply in move replies { c.sharing.leaving.push(reply) }
+}
+
+/// Index into the announced printers if `device` names a printer rather than a folder.
+pub fn Client.printer_index(c: Client, device: u32) -> Option<u64> { c.sharing.drives.printer_index(device) }
+
 /// From now on, sending returns at once when the network is slow. Wait for room if `is_full`.
 pub fn Client.stop_waiting(mut c: Client) needs { std.sys.Net, std.os.Libc, rdp.link.Sys } fails { rdp.link.Error } { c.link.stop_waiting()? }
 

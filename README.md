@@ -44,7 +44,7 @@ Client
 ------
 
     blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
-              [--all-monitors] [--no-sound] [--microphone] [--no-clipboard]
+              [--all-monitors] [--no-sound] [--microphone] [--no-clipboard] [--printer[=NAME]]
     blood-rdp FILE.rdp
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
@@ -95,6 +95,10 @@ shows them in the Explorer, blood-rdp-server in ~/tsclient, and xrdp in
 ~/thinclient_drives, where names have at most 8 characters. The server can read, change and delete everything in these
 folders, or only read with --drive-read-only. It cannot get out of them: links
 are not followed and not shown.
+
+--printer shares your printers from CUPS, or only NAME with --printer=NAME. So does
+redirectprinters:i:1 in an .rdp file. They appear on Windows as PostScript printers.
+This has been tried with a test server, not yet with Windows.
 
 blood-rdp-manager is a window with your saved computers. It starts blood-rdp,
 which has to be in the same folder or in PATH, for each one you open, through a
@@ -163,8 +167,7 @@ hears what the server's default output plays, if PulseAudio or PipeWire runs the
 Shared folders have been tried with xrdp and xfreerdp, not yet with Windows. In
 ~/tsclient there are no links, and of the rights of a file only whether it is
 read-only. The client's microphone is shared only with --microphone, and is on only while a
-program on the server records, which needs PipeWire there. There is no printer
-sharing.
+program on the server records, which needs PipeWire there.
 
 
 License

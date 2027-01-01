@@ -1,0 +1,230 @@
+/// Client printers from CUPS. Nothing calls `open` unless the user asks for printers, so `libcups`
+/// stays unloaded otherwise.
+namespace rdp.printer
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn open(filter: [u8]) -> Option<Handle> = "rprn_open"
+    priv fn state(h: Handle) -> i32 = "rprn_state"
+    priv fn count(h: Handle) -> u64 = "rprn_count"
+    priv fn name(h: Handle, index: u64, mut out: [u8]) -> u64 = "rprn_name"
+    priv fn is_default(h: Handle, index: u64) -> i32 = "rprn_is_default"
+    priv fn error(h: Handle, mut out: [u8]) -> u64 = "rprn_error"
+    priv fn job_open(h: Handle, printer_index: u64) -> u32 = "rprn_job_open"
+    priv fn job_write(h: Handle, job_id: u32, data: [u8]) -> i64 = "rprn_job_write"
+    priv fn job_close(h: Handle, job_id: u32) -> i32 = "rprn_job_close"
+    priv fn job_cancel_all(h: Handle) = "rprn_job_cancel_all"
+    priv fn close(h: Handle) = "rprn_close"
+}
+
+/// Upper bound on bytes buffered in Blood while waiting for a full CUPS job ring buffer.
+const MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum length of a CUPS printer name or error string read back across FFI.
+const MAX_TEXT: u64 = 256
+
+priv struct PendingWrite {
+    device: u32
+    job_id: u32
+    completion: u32
+    total_len: u32
+    data: Vec<u8>
+    at: u64
+    /// Completion ID of a `Close` that arrived while this write was still draining.
+    close_after: Option<u32>
+}
+
+pub linear struct Printers {
+    priv handle: Option<Handle>
+    priv discovered: bool
+    priv pending: Vec<PendingWrite>
+    priv pending_bytes: u64
+    priv active_jobs: Vec<u32>
+}
+
+/// Empty handle that loads no library and starts no thread.
+pub fn Printers.disabled() -> Printers {
+    Printers { handle: .None, discovered: true, pending: [], pending_bytes: 0, active_jobs: [] }
+}
+
+/// Starts asynchronous CUPS discovery. `filter` empty means all printers; otherwise exact name.
+pub fn Printers.open(filter: str) -> Printers needs { Sys } {
+    let handle = Sys.open(std.bytes.of_str(filter))
+    Printers { handle, discovered: handle is .None, pending: [], pending_bytes: 0, active_jobs: [] }
+}
+
+pub fn Printers.is_enabled(p: Printers) -> bool { p.handle is .Some(_) }
+
+/// True while discovery is running or a deferred write is waiting for ring-buffer space.
+pub fn Printers.needs_poll(p: Printers) -> bool {
+    (p.handle is .Some(_) && !p.discovered) || !p.pending.is_empty()
+}
+
+/// Once CUPS discovery finishes, returns `Ok(printers)` or `Err(message)`. Returns `.None` while pending or already reported.
+pub fn Printers.poll_ready(mut p: Printers) -> Option<Result<Vec<rdp.PrinterInfo>, str>> needs { Sys } {
+    if p.discovered { return .None }
+    let .Some(h) = p.handle else { return .None }
+    match Sys.state(h) {
+        0 => .None,
+        1 => {
+            p.discovered = true
+            let n = Sys.count(h)
+            let list: Vec<rdp.PrinterInfo> = []
+            let buf: Vec<u8> = Vec.filled(MAX_TEXT, 0)
+            for i in 0..n {
+                let got = Sys.name(h, i, mut buf)
+                let is_def = Sys.is_default(h, i) != 0
+                list.push(rdp.PrinterInfo { name: std.text.from_utf8_lossy(buf[0..got]), is_default: is_def })
+            }
+            if list.is_empty() {
+                let err = read_error(h)
+                if !err.is_empty() { return .Some(.Err(err)) }
+            }
+            .Some(.Ok(list))
+        }
+        _ => {
+            p.discovered = true
+            let err = read_error(h)
+            .Some(.Err(if err.is_empty() { "CUPS is not available" } else { err }))
+        }
+    }
+}
+
+priv fn read_error(h: Handle) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(MAX_TEXT, 0)
+    let got = Sys.error(h, mut buf)
+    std.text.from_utf8_lossy(buf[0..got])
+}
+
+/// Handles one `rdpdr` request addressed to printer `printer_index`. Returns an immediate reply,
+/// or `.None` when a write is deferred until the job's bounded ring buffer has room.
+pub fn Printers.handle(mut p: Printers, printer_index: u64, request: rdp.DriveRequest) -> Option<Vec<u8>> needs { Sys } {
+    let .Some(h) = p.handle else { return .Some(request.answer_printer(.Failed)) }
+    match request.action {
+        .Open(_) => {
+            let job = Sys.job_open(h, printer_index)
+            if job == 0 { return .Some(request.answer_printer(.QueueFull)) }
+            p.active_jobs.push(job)
+            .Some(request.answer_printer(.Opened { job }))
+        }
+        .Write { data, .. } => {
+            if !p.active_jobs.contains(request.file) { return .Some(request.answer_printer(.Failed)) }
+            // Keep writes ordered per job: if an earlier write is still draining, wait behind it.
+            if p.has_pending(request.file) {
+                return p.defer_write(request.file, request, data, 0)
+            }
+            let wrote = Sys.job_write(h, request.file, data)
+            // The job keeps its place until the server closes it.
+            if wrote < 0 { return .Some(request.answer_printer(.Failed)) }
+            let done = wrote.to_u64()
+            if done >= data.len() {
+                return .Some(request.answer_printer(.Written { length: data.len().to_u32() }))
+            }
+            p.defer_write(request.file, request, data, done)
+        }
+        .Close => {
+            if !p.active_jobs.contains(request.file) { return .Some(request.answer_printer(.Failed)) }
+            if p.last_pending_index(request.file) is .Some(last) {
+                p.pending[last].close_after = .Some(request.completion_id())
+                return .None
+            }
+            p.active_jobs.retain({ id => id != request.file })
+            let rc = Sys.job_close(h, request.file)
+            .Some(request.answer_printer(if rc == 0 { .Done } else { .Failed }))
+        }
+        .Control => .Some(request.answer_printer(.Done)),
+        .Broken => .Some(request.answer_printer(.BadRequest)),
+        _ => .Some(request.answer_printer(.NotSupported)),
+    }
+}
+
+priv fn Printers.has_pending(p: Printers, job_id: u32) -> bool {
+    p.pending.any({ w => w.job_id == job_id })
+}
+
+priv fn Printers.last_pending_index(p: Printers, job_id: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..p.pending.len() {
+        if p.pending[i].job_id == job_id { found = .Some(i) }
+    }
+    found
+}
+
+priv fn Printers.defer_write(mut p: Printers, job_id: u32, request: rdp.DriveRequest, data: [u8], at: u64) -> Option<Vec<u8>> {
+    let rem = data.len() - at
+    if p.pending_bytes + rem > MAX_PENDING_BYTES {
+        return .Some(request.answer_printer(.QueueFull))
+    }
+    p.pending_bytes += rem
+    p.pending.push(PendingWrite {
+        device: request.device
+        job_id
+        completion: request.completion_id()
+        total_len: data.len().to_u32()
+        data: data[at..].to_vec()
+        at: 0
+        close_after: .None
+    })
+    .None
+}
+
+priv fn Printers.drop_job(mut p: Printers, job_id: u32) {
+    p.active_jobs.retain({ id => id != job_id })
+}
+
+/// Retries deferred writes whose CUPS ring buffer was full. Appends completed replies to `out`.
+pub fn Printers.pump_deferred(mut p: Printers, mut out: Vec<Vec<u8>>) needs { Sys } {
+    let .Some(h) = p.handle else { return }
+    let i: u64 = 0
+    while i < p.pending.len() {
+        let job_id = p.pending[i].job_id
+        // Preserve order: skip later writes for the same job until the earlier one completes.
+        let blocked = for j in 0..i { if p.pending[j].job_id == job_id { break true } } else { false }
+        if blocked {
+            i += 1
+            continue
+        }
+        let wrote = Sys.job_write(h, job_id, p.pending[i].data[p.pending[i].at..])
+        if wrote < 0 {
+            let .Ok(item) = try p.pending.remove(i) else { break }
+            p.pending_bytes -= item.data.len() - item.at
+            out.push(rdp.printer_completion(item.device, item.completion, true, .Failed))
+            if item.close_after is .Some(close_id) {
+                p.drop_job(job_id)
+                let _ = Sys.job_close(h, job_id)
+                out.push(rdp.printer_completion(item.device, close_id, false, .Failed))
+            }
+            continue
+        }
+        let done = wrote.to_u64()
+        p.pending[i].at += done
+        p.pending_bytes -= done
+        if p.pending[i].at < p.pending[i].data.len() {
+            i += 1
+            continue
+        }
+        let .Ok(item) = try p.pending.remove(i) else { break }
+        out.push(rdp.printer_completion(item.device, item.completion, true, .Written { length: item.total_len }))
+        if item.close_after is .Some(close_id) {
+            p.drop_job(job_id)
+            let rc = Sys.job_close(h, job_id)
+            out.push(rdp.printer_completion(item.device, close_id, false, if rc == 0 { .Done } else { .Failed }))
+        }
+    }
+}
+
+/// Cancels all active jobs without printing them (used when the server restarts or disconnects).
+pub fn Printers.forget(mut p: Printers) needs { Sys } {
+    p.pending.clear()
+    p.pending_bytes = 0
+    p.active_jobs.clear()
+    if p.handle is .Some(h) { Sys.job_cancel_all(h) }
+}
+
+pub fn Printers.close(move p: Printers) needs { Sys } {
+    let Printers { handle, .. } = move p
+    if handle is .Some(h) { Sys.close(h) }
+}
