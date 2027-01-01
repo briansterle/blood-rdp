@@ -805,10 +805,10 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         locate_pane(w, find_pane(w, e.button.windowID), e.button.x, e.button.y, out);
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
-        float sign = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
+        /* The system has applied the direction that the user chose, such as natural scrolling. */
         out->kind = EV_WHEEL;
-        out->x = (int32_t)(e.wheel.x * 120.0f * sign);
-        out->y = (int32_t)(e.wheel.y * 120.0f * sign);
+        out->x = (int32_t)lroundf(e.wheel.x * 120.0f);
+        out->y = (int32_t)lroundf(e.wheel.y * 120.0f);
         break;
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
