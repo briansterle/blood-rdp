@@ -39,7 +39,7 @@ test "commands state their own length" {
 test "a client's reports are understood" {
     let wire = b"\x0D\0\0\0\x14\0\0\0\x00\0\0\0\x07\0\0\0\x09\0\0\0\x12\0\0\0\x16\0\0\0\x01\0\x05\x01\x08\0\x04\0\0\0\x10\0\0\0"
     let r = rdp.Reader.new(wire)
-    assert Report.decode(mut r)? == .Shown { frame: 7, silent: false }
+    assert Report.decode(mut r)? == .Shown { frame: 7, count: 9, silent: false }
     assert Report.decode(mut r)? == .Versions([Version { number: 0x0008_0105, flags: 0x10 }])
     assert r.remaining() == 0
 }

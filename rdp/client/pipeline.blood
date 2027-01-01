@@ -19,6 +19,8 @@ linear struct Pipeline {
     priv bulk: rdp.graphics.Bulk
     priv commands: Vec<u8>
     priv canvas: Canvas
+    /// How many frames came since the graphics channel was opened.
+    priv frames: u32
     /// The display control channel, its server caps, and any fragmented message.
     priv disp_channel: Option<u32>
     priv disp_caps: Option<rdp.DisplayCaps>
@@ -56,6 +58,7 @@ fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
         bulk: rdp.graphics.Bulk.new()
         commands: []
         canvas: Canvas.open()
+        frames: 0
         disp_channel: .None
         disp_caps: .None
         disp_parts: []
@@ -102,6 +105,7 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
             if is_graphics {
                 p.channel = .Some(channel)
                 p.bulk = rdp.graphics.Bulk.new()
+                p.frames = 0
                 p.report(.Versions(rdp.graphics.offered_versions(p.canvas.has_h264())), mut tx)
             } else if is_display {
                 p.disp_channel = .Some(channel)
@@ -299,7 +303,10 @@ priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx
                 fail e
             }
         }
-        if command is .End { frame } { p.report(.Shown { frame, silent: false }, mut tx) }
+        if command is .End { frame } {
+            p.frames = p.frames.wrapping_add(1)
+            p.report(.Shown { frame, count: p.frames, silent: false }, mut tx)
+        }
     }
     p.canvas.detach(mut screen)
     p.commands = commands

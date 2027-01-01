@@ -360,8 +360,9 @@ pub fn read_h264_areas(data: [u8]) -> (Vec<rdp.codec.Rect>, [u8]) fails { rdp.Er
 @derive(Eq, Show)
 pub enum Report {
     Versions(Vec<Version>),
-    /// The client has shown `frame`, or, if `silent`, will not say so from now on.
-    Shown { frame: u32, silent: bool },
+    /// The client has shown `frame`, its `count`th, or, if `silent`, will not say so from now on. Windows leaves
+    /// out numbers of frames, and ends the session if `count` is higher than it should be.
+    Shown { frame: u32, count: u32, silent: bool },
     /// Pictures the client kept from an earlier session.
     CacheOffer,
     /// Nothing a server has to act on.
@@ -394,10 +395,10 @@ pub fn Report.encode(report: Report, mut out: Vec<u8>) {
                 out.push_u32_le(v.flags)
             }
         }
-        .Shown { frame, silent } => {
+        .Shown { frame, count, silent } => {
             out.push_u32_le(if silent { 0xFFFF_FFFF } else { 0 })
             out.push_u32_le(frame)
-            out.push_u32_le(frame)
+            out.push_u32_le(count)
         }
         .CacheOffer => out.push_u16_le(0),
         .Other => {}
@@ -415,7 +416,7 @@ pub fn Report.decode(mut r: rdp.Reader) -> Report fails { rdp.Error } {
     match code {
         0x0D => {
             let depth = b.u32_le()?
-            .Shown { frame: b.u32_le()?, silent: depth == 0xFFFF_FFFF }
+            .Shown { frame: b.u32_le()?, count: b.u32_le()?, silent: depth == 0xFFFF_FFFF }
         }
         0x10 => .CacheOffer,
         0x12 => {

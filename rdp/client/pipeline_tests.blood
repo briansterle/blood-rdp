@@ -1,0 +1,48 @@
+namespace rdp.client
+
+/// What the static channel brings for a whole `message`.
+priv fn chunk(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(message.len().to_u32())
+    out.push_u32_le(3)
+    out.push_bytes(message)
+    out
+}
+
+test "frames are counted, as a server may leave out numbers" {
+    provide { rdp.h264.Sys } {
+        let via = rdp.ChannelId { raw: 1004 }
+        let p = Pipeline.open(rdp.Session {
+            sender: rdp.Sender { side: .Client, user: rdp.UserId(1007), channel: rdp.ChannelId { raw: 1003 } }
+            channels: [rdp.Channel { name: rdp.DYNAMIC_CHANNEL, id: via }]
+            peer: rdp.Capabilities { width: 8, height: 8 }
+            desktop: rdp.Desktop { width: 8, height: 8 }
+            license: .None
+        })
+        defer p.close()
+        let screen = Screen.new(rdp.Desktop { width: 8, height: 8 })
+        let sounds: Vec<Vec<u8>> = []
+        let mics: Vec<Vec<u8>> = []
+        let tx: Vec<u8> = []
+        let open: Vec<u8> = []
+        rdp.push_dynamic_open(mut open, 7, rdp.graphics.CHANNEL)
+        p.receive(chunk(open), mut screen, mut tx, mut sounds, mut mics)?
+        tx.clear()
+        let commands: Vec<u8> = []
+        for frame in [1u32, 2, 6] { rdp.graphics.Command.End { frame }.encode(mut commands) }
+        let drawn = b"\x30\x07".to_vec()
+        rdp.graphics.push_segments(mut drawn, commands)
+        p.receive(chunk(drawn), mut screen, mut tx, mut sounds, mut mics)?
+        let counts: Vec<(u32, u32)> = []
+        let at: u64 = 0
+        while at < tx.len() {
+            let .Slow { len } = rdp.Frame.peek(tx.view_of()[at..])? else { break }
+            let .Data { payload, .. } = rdp.Mcs.decode(rdp.data_payload(tx.view_of()[at..at + len])?)? else { break }
+            let .Data { data, .. } = rdp.DynamicReply.decode(payload[8..])? else { break }
+            let r = rdp.Reader.new(data)
+            if rdp.graphics.Report.decode(mut r)? is .Shown { frame, count, .. } { counts.push((frame, count)) }
+            at += len
+        }
+        assert counts == [(1, 1), (2, 2), (6, 3)]
+    }
+}

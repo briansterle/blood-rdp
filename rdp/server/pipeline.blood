@@ -293,7 +293,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, way: Option<r
                 p.wrap(mut tx)
                 fresh = true
             }
-            .Shown { frame, silent } => if silent { p.pace.stop() } else { p.pace.shown(frame, now, way) },
+            .Shown { frame, silent, .. } => if silent { p.pace.stop() } else { p.pace.shown(frame, now, way) },
             .CacheOffer => {
                 p.push(.DeclineCache)
                 p.wrap(mut tx)
