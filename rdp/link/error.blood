@@ -10,4 +10,6 @@ pub enum Error {
     Tls(rdp.tls.TlsError),
     /// The peer's certificate is not the one pinned for it.
     Untrusted { fingerprint: str },
+    /// Connecting or completing the handshake took too long.
+    TimedOut,
 }

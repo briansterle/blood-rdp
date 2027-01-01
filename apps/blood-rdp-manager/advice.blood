@@ -19,6 +19,9 @@ pub fn advise(pc: Computer, reason: str) -> Advice {
     if reason.starts_with("cannot reach") {
         return Advice { title: "Unable to reach $name", text: "Make sure that the PC is on, that it is connected to the network, and that remote desktop is turned on. Also check the PC name and the port." }
     }
+    if reason.starts_with("timed out") {
+        return Advice { title: "$name did not answer in time", text: "The PC accepted the connection, but did not finish setting up the session in time. Check that it is responsive and try again." }
+    }
     if reason.contains("certificate is not the one seen before") {
         return Advice { title: "The identity of $name has changed", text: "Its certificate is not the one from your last visit. That happens when the PC was set up again, but it can also mean that another machine answers in its place. If you expected the change, remove the line for ${pc.address.host}:${pc.address.port} from known_hosts in Blood-RDP's settings folder, then try again." }
     }

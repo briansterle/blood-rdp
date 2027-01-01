@@ -15,3 +15,12 @@ test "adding a pin keeps the earlier ones" {
         assert read_pins("/home/me/blood-rdp")? == "a:3389 11\nb:3389 22\n"
     }
 }
+
+test "replacing a pin updates only the matching server" {
+    provide { std.sys.MemFs } {
+        add_pin("/home/me/blood-rdp", "a:3389", "11")?
+        add_pin("/home/me/blood-rdp", "b:3389", "22")?
+        replace_pin("/home/me/blood-rdp", "a:3389", "99")?
+        assert read_pins("/home/me/blood-rdp")? == "b:3389 22\na:3389 99\n"
+    }
+}

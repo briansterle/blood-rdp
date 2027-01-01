@@ -33,6 +33,31 @@ pub fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns 
     fail Error.Unreachable { host: host.clone() }
 }
 
+/// A deadline shared across all steps of a handshake.
+pub struct Deadline {
+    priv timer: std.time.Timer
+    priv limit_ms: u64
+}
+
+pub fn Deadline.after(limit_ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { timer: std.time.Timer.start(), limit_ms }
+}
+
+priv fn Deadline.remaining_ns(d: Deadline) -> u64 needs { std.sys.Clock } fails { Error } {
+    let spent = d.timer.elapsed_ms()
+    if spent >= d.limit_ms { fail Error.TimedOut }
+    (d.limit_ms - spent) * 1_000_000
+}
+
+priv fn wait_fd(fd: std.os.BorrowedFd, limit_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail Error.Network(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { e => fail Error.Network(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(limit_ns)) catch { e => fail Error.Network(e) }
+    count > 0
+}
+
 /// Reads plaintext until `rx` starts with a whole TPKT, and returns its length.
 pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Error, rdp.Error } {
     while true {
@@ -41,6 +66,21 @@ pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std
             .Fast { .. } => fail rdp.Error.Malformed { part: .Framing },
             .Incomplete => {}
         }
+        let count = std.sys.Net.recv(fd, mut rx) catch { e => fail Error.Network(e) }
+        if count == 0 { fail Error.Closed }
+    }
+    0
+}
+
+/// Like `read_plain_pdu`, failing with `TimedOut` once `deadline` expires.
+pub fn read_plain_pdu_within(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: Deadline) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, rdp.Error } {
+    while true {
+        match rdp.Frame.peek(rx.view_of())? {
+            .Slow { len } => return len,
+            .Fast { .. } => fail rdp.Error.Malformed { part: .Framing },
+            .Incomplete => {}
+        }
+        if !wait_fd(fd.borrow(), deadline.remaining_ns()?)? { fail Error.TimedOut }
         let count = std.sys.Net.recv(fd, mut rx) catch { e => fail Error.Network(e) }
         if count == 0 { fail Error.Closed }
     }
@@ -57,6 +97,25 @@ pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls) -> Link needs { st
         match result {
             .Ok(true) => break,
             .Ok(false) => {
+                let _ = link.receive()?
+            }
+            .Err(e) => fail Error.Tls(e),
+        }
+    }
+    link
+}
+
+/// Like `Link.secure`, failing with `TimedOut` once `deadline` expires.
+pub fn Link.secure_within(move fd: std.os.Fd, move tls: rdp.tls.Tls, deadline: Deadline) -> Link needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    let link = Link { fd, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], waiting: std.bytes.Bytes.new(), sent: 0, rx: [], tx: [] }
+    errdefer link.close()
+    while true {
+        let result = try link.tls.handshake()
+        link.send_sealed()?
+        match result {
+            .Ok(true) => break,
+            .Ok(false) => {
+                if !wait_fd(link.fd(), deadline.remaining_ns()?)? { fail Error.TimedOut }
                 let _ = link.receive()?
             }
             .Err(e) => fail Error.Tls(e),
@@ -129,6 +188,14 @@ pub fn Link.flush(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Err
 /// Blocks until more plaintext arrives, and appends it to `rx`.
 pub fn Link.fill(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     while !link.take_buffered()? { let _ = link.receive()? }
+}
+
+/// Like `fill`, failing with `TimedOut` once `deadline` expires.
+pub fn Link.fill_within(mut link: Link, deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    while !link.take_buffered()? {
+        if !wait_fd(link.fd(), deadline.remaining_ns()?)? { fail Error.TimedOut }
+        let _ = link.receive()?
+    }
 }
 
 /// Appends plaintext that needs no further reads. Returns whether there was any.

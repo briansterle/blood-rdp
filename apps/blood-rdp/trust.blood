@@ -33,3 +33,17 @@ pub fn add_pin(folder: str, server: str, fingerprint: str) needs { std.sys.Fs } 
     defer std.sys.Fs.close(move file) ?? ()
     std.sys.Fs.write_all(file, std.bytes.of_str("$server $fingerprint\n"))?
 }
+
+/// Replaces any recorded pin for `server` with `fingerprint`, keeping all other entries.
+pub fn replace_pin(folder: str, server: str, fingerprint: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let existing = read_pins(folder)?
+    let out = ""
+    for line in existing.lines() {
+        let parts = line.split(" ")
+        if parts.len() == 2 && parts[0] == server { continue }
+        if !line.is_empty() { out = "$out$line\n" }
+    }
+    out = "$out$server $fingerprint\n"
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/known_hosts", std.bytes.of_str(out))?
+}
