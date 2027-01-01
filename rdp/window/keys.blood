@@ -26,13 +26,11 @@ pub fn key_input(usage: u32, key: rdp.Key) -> Option<rdp.Input> {
 
 const ENTER: u32 = 40
 const LCTRL: u32 = 224
-const LALT: u32 = 226
 const LGUI: u32 = 227
 const RCTRL: u32 = 228
-const RALT: u32 = 230
 const RGUI: u32 = 231
 const CTRLS: [u32; 2] = [LCTRL, RCTRL]
-const ALTS: [u32; 2] = [LALT, RALT]
+const ALTS: [u32; 2] = [226, 230]
 const GUIS: [u32; 2] = [LGUI, RGUI]
 
 priv fn is_gui(usage: u32) -> bool { usage == LGUI || usage == RGUI }
@@ -141,8 +139,9 @@ pub fn Keys.mac_step(mut k: Keys, usage: u32, key: rdp.Key, mut out: Vec<(u32, r
             if !k.holds(GUIS) {
                 k.gui_used = false
                 if k.fake_ctrl {
+                    // The other Ctrl may be down for real, which is a key of its own.
                     k.fake_ctrl = false
-                    if !k.holds(CTRLS) { k.emit(LCTRL, .Up, mut out) }
+                    k.emit(LCTRL, .Up, mut out)
                 }
             }
             return false

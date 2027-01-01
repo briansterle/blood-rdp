@@ -138,6 +138,7 @@ test "macOS key down and up in every order leaves no key held" {
     check_all_orders([LGUI, 8], [0u8, 0], mut seq) // Cmd+E (Windows key)
     check_all_orders([LGUI, 225, 29], [0u8, 0, 0], mut seq) // Cmd+Shift+Z
     check_all_orders([LGUI, LCTRL, 6], [0u8, 0, 0], mut seq) // Cmd+Ctrl+C
+    check_all_orders([LGUI, RCTRL, 6], [0u8, 0, 0], mut seq) // the same with the other Ctrl
     check_all_orders([LGUI, RGUI, 6], [0u8, 0, 0], mut seq) // both Cmds + C
     check_all_orders([LGUI, RGUI, 8], [0u8, 0, 0], mut seq) // both Cmds + E
 }
