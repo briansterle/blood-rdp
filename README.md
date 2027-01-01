@@ -10,9 +10,10 @@ RDP clients, so either half can be used on its own.
 Building
 --------
 
-Blood 0.0.30 is required. On Fedora, the libraries come from
+Blood 0.0.30 is required. On Fedora, everything else comes from
 
-    sudo dnf install SDL3-devel libxcb-devel openh264-devel pulseaudio-libs-devel
+    sudo dnf install make clang lld SDL3-devel libxcb-devel openh264-devel \
+                     pulseaudio-libs-devel
 
 Then:
 
