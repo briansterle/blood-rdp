@@ -61,5 +61,5 @@ Start-Sleep 3
 Step 'out/blood-rdp.exe' @('127.0.0.1', '--port', '33890', '-u', 'x', '--screenshot', 'out/screen.png')
 Stop-Process $server -ErrorAction SilentlyContinue
 Get-Content out/server.log
-pwsh -NoProfile -File ci/windows-interop.ps1 # tells only
+Step pwsh @('-NoProfile', '-File', 'ci/windows-interop.ps1')
 if ($failed) { Write-Host "failed: $($failed -join ', ')"; exit 1 }

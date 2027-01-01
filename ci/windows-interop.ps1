@@ -6,7 +6,11 @@ $out = (Resolve-Path out).Path
 $shared = (New-Item -ItemType Directory -Force "$out/interop").FullName
 # `net user` asks about passwords of more than 14 characters.
 $password = (-join (1..11 | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })) + 'A1!'
-function Tell($ok, $what) { Write-Host "$(if ($ok) { 'ok  ' } else { 'FAIL' }) $what" }
+$bad = 0
+function Tell($ok, $what) {
+  Write-Host "$(if ($ok) { 'ok  ' } else { 'FAIL' }) $what"
+  if (-not $ok) { $script:bad++ }
+}
 function Wait-For([int]$seconds, [scriptblock]$what) {
   $end = (Get-Date).AddSeconds($seconds)
   while ((Get-Date) -lt $end) { if (& $what) { return $true }; Start-Sleep -Milliseconds 500 }
@@ -45,7 +49,7 @@ Check 'a file gets another time' { (Get-Item "$there\new name.txt").LastWriteTim
 Check 'folders are made and deleted' { New-Item -ItemType Directory "$there\made\deep" -ErrorAction Stop; Remove-Item -Recurse "$there\made" -ErrorAction Stop; -not (Test-Path "$there\made") }
 Check 'text arrives through the clipboard' { for ($i = 0; $i -lt 40; $i++) { if ((Get-Clipboard) -eq 'from outside') { return $true }; Start-Sleep -Milliseconds 500 }; $false }
 Set-Clipboard "from inside $([char]0xFC)"
-Check "sound goes to $((Get-CimInstance Win32_SoundDevice).Name -join ', ')" { (New-Object Media.SoundPlayer "$env:SystemRoot\Media\tada.wav").PlaySync(); $true }
+Check 'sound plays without an error' { (New-Object Media.SoundPlayer "$env:SystemRoot\Media\tada.wav").PlaySync(); $true }
 $lines | Set-Content C:\rdptry\result.txt
 '@ | Set-Content "$work\try.ps1"
 icacls $work /grant 'rdptry:(OI)(CI)M' | Out-Null
@@ -66,7 +70,11 @@ Start-Sleep 20
 Look 'interop-signing-in'
 $done = Wait-For 100 { Test-Path "$work\result.txt" }
 Tell $done 'the new user has signed in and tried everything'
-if ($done) { Get-Content "$work\result.txt" }
+if ($done) {
+  $told = Get-Content "$work\result.txt"
+  $told
+  $bad += @($told -like 'FAIL*').Count
+}
 Tell ((Get-Clipboard) -eq "from inside $([char]0xFC)") 'text comes back through the clipboard'
 Tell ((Test-Path "$shared/back.bin") -and (Get-FileHash "$shared/back.bin").Hash -eq (Get-FileHash "$env:SystemRoot\System32\notepad.exe").Hash) 'the file that came back is whole'
 Look 'interop-windows'
@@ -98,4 +106,5 @@ foreach ($kind in @{ name = 'picture'; port = 33891; more = '--demo' }, @{ name 
 }
 Stop-Process $eye -ErrorAction SilentlyContinue
 cmdkey /delete:TERMSRV/127.0.0.2 | Out-Null
+if ($bad) { Write-Host "$bad of these failed"; exit 1 }
 exit 0
