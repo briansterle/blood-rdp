@@ -1,10 +1,13 @@
-/// The one HTTP request that turns a connection to a gateway into a WebSocket ([MS-TSGU] 3.3.5.1, RFC 6455).
+/// The HTTP requests that open a gateway tunnel: WebSocket upgrade when supported, or the paired
+/// `RDG_OUT_DATA` / `RDG_IN_DATA` HTTP requests otherwise ([MS-TSGU] 3.3.5.1, RFC 6455).
 namespace rdp.gateway
 
 @derive(Copy, Eq, Show)
 pub enum Method {
     /// What gateways expect.
     OutData,
+    /// The upload leg when the gateway does not upgrade to WebSocket.
+    InData,
     /// What proxies in front of them may insist on.
     Get,
 }
@@ -13,25 +16,55 @@ pub enum Method {
 pub struct Request {
     pub method: Method
     pub host: str
-    /// Random.
-    pub key: [u8; 16]
+    /// Ties `RDG_OUT_DATA` and `RDG_IN_DATA` together. Random.
+    pub connection_id: [u8; 16]
+    /// Random; used only when `upgrade` is true.
+    pub key: [u8; 16] = [0; 16]
+    /// Ask to upgrade to WebSocket. False for `RDG_IN_DATA`.
+    pub upgrade: bool = true
+    /// Send `Transfer-Encoding: chunked` instead of `Content-Length: 0`.
+    pub chunked: bool = false
     /// The value of the header of this name.
     pub authorization: Option<str> = .None
-    /// The client will show a token once the WebSocket is open.
+    /// `name=value` pairs returned by earlier gateway responses.
+    pub cookies: [str] = []
+    /// The client will show a token once the tunnel is open.
     pub with_token: bool = false
 }
 
 pub fn Request.encode(request: Request, mut out: Vec<u8>) {
-    let Request { method, host, key, .. } = request
-    let word = if method == .Get { "GET" } else { "RDG_OUT_DATA" }
-    let id = std.enc.hex_str(key)
+    let Request { method, host, connection_id, key, .. } = request
+    let word = match method {
+        .Get => "GET",
+        .InData => "RDG_IN_DATA",
+        .OutData => "RDG_OUT_DATA",
+    }
+    let id = std.enc.hex_str(connection_id)
     let guid = "{${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}}"
     out.push_str("$word /remoteDesktopGateway/ HTTP/1.1\r\nHost: $host\r\nAccept: */*\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n")
-    out.push_str("User-Agent: MS-RDGateway/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
-    out.push_str("Sec-WebSocket-Key: ${std.enc.base64_str(key, .Standard)}\r\nRDG-Connection-Id: $guid\r\nRDG-Correlation-Id: $guid\r\n")
+    out.push_str("User-Agent: MS-RDGateway/1.0\r\n")
+    if request.upgrade {
+        out.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
+        out.push_str("Sec-WebSocket-Key: ${std.enc.base64_str(key, .Standard)}\r\n")
+    } else {
+        out.push_str("Connection: Keep-Alive\r\n")
+    }
+    out.push_str("RDG-Connection-Id: $guid\r\nRDG-Correlation-Id: $guid\r\n")
     if request.with_token { out.push_str("RDG-Auth-Scheme: PAA\r\n") }
     if request.authorization is .Some(value) { out.push_str("Authorization: $value\r\n") }
-    out.push_str("Content-Length: 0\r\n\r\n")
+    if request.cookies.len() > 0 {
+        out.push_str("Cookie: ")
+        for i in 0..request.cookies.len() {
+            if i > 0 { out.push_str("; ") }
+            out.push_str(request.cookies[i])
+        }
+        out.push_str("\r\n")
+    }
+    if request.chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+    } else {
+        out.push_str("Content-Length: 0\r\n\r\n")
+    }
 }
 
 /// The value of `Authorization` for a login by name and password in the clear.
@@ -44,7 +77,11 @@ pub struct Response {
     pub status: u16
     /// What the server takes as `Authorization`.
     pub challenges: Vec<str>
-    /// Bytes of the whole answer.
+    /// `name=value` pairs from `Set-Cookie`.
+    pub cookies: Vec<str>
+    /// Whether the response body uses `Transfer-Encoding: chunked`.
+    pub chunked: bool
+    /// Bytes of the whole answer (or just the header when streaming).
     pub len: u64
 }
 
@@ -52,9 +89,19 @@ pub struct Response {
 const MAX_HEAD: u64 = 64 * 1024
 /// Longest text that may come with a refusal.
 const MAX_BODY: u64 = 1024 * 1024
+/// Most cookies accepted from a gateway.
+pub const MAX_COOKIES: u64 = 64
+/// Longest single chunk size line (including optional extensions).
+const MAX_CHUNK_LINE: u64 = 4096
 
 /// Reads an answer at the start of `bytes`, or returns `.None` if it has not arrived whole.
-pub fn Response.decode(bytes: [u8]) -> Option<Response> fails { rdp.Error } {
+pub fn Response.decode(bytes: [u8]) -> Option<Response> fails { rdp.Error } { decode_response(bytes, false)? }
+
+/// Like `decode`, but returns right after the headers on `200` so a streaming `RDG_OUT_DATA` body
+/// can be read incrementally.
+pub fn Response.decode_open(bytes: [u8]) -> Option<Response> fails { rdp.Error } { decode_response(bytes, true)? }
+
+priv fn decode_response(bytes: [u8], stream_ok: bool) -> Option<Response> fails { rdp.Error } {
     let reach = std.num.min(bytes.len(), MAX_HEAD)
     let head = std.bytes.find(bytes, 0, reach, b"\r\n\r\n")
     if head == reach {
@@ -64,51 +111,114 @@ pub fn Response.decode(bytes: [u8]) -> Option<Response> fails { rdp.Error } {
     let body_at = head + 4
     let lines = std.text.from_utf8_lossy(bytes[0..head]).split("\r\n")
     let words = lines[0].split(" ")
-    if words.len() < 2 || !words[0].starts_with("HTTP/1.") { fail malformed() }
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.") || words[1].len() != 3 { fail malformed() }
     let status = std.num.parse_u64(words[1]) catch { _ => fail malformed() }
     if status < 100 || status > 999 { fail malformed() }
     let challenges: Vec<str> = []
+    let cookies: Vec<str> = []
     let body: u64 = 0
     let chunked = false
     for i in 1..lines.len() {
         let .Ok(std.text.Pair { before: name, after: value }) = try lines[i].split_once(":") else { continue }
         match name.lower() {
             "www-authenticate" => challenges.push(value.trim().clone()),
+            "set-cookie" => {
+                if cookies.len() < MAX_COOKIES {
+                    if parse_cookie(value.trim()) is .Some(cookie) { cookies.push(cookie) }
+                }
+            }
             "content-length" => body = std.num.parse_u64(value.trim()) catch { _ => fail malformed() },
             "transfer-encoding" => chunked = value.lower().contains("chunked"),
             _ => {}
         }
     }
-    // After a switch of protocols, the rest belongs to the new one.
-    if status < 200 { return .Some(Response { status: status.to_u16(), challenges, len: body_at }) }
+    // After a switch of protocols, or when starting a streaming OUT body, the rest belongs to the tunnel.
+    if status < 200 || (stream_ok && status == 200) {
+        return .Some(Response { status: status.to_u16(), challenges, cookies, chunked, len: body_at })
+    }
     if body > MAX_BODY { fail malformed() }
     if chunked {
         let .Some(size) = chunks_len(bytes[body_at..])? else { return .None }
         body = size
     }
     if bytes.len() - body_at < body { return .None }
-    .Some(Response { status: status.to_u16(), challenges, len: body_at + body })
+    .Some(Response { status: status.to_u16(), challenges, cookies, chunked, len: body_at + body })
+}
+
+/// Extracts `name=value` from a `Set-Cookie` header value, ignoring attributes.
+priv fn parse_cookie(raw: str) -> Option<str> {
+    let .Ok(std.text.Pair { before: name, after: rest }) = try raw.split_once("=") else { return .None }
+    let key = name.trim()
+    if key.is_empty() { return .None }
+    let bytes = std.bytes.of_str(rest)
+    let end: u64 = 0
+    if bytes.len() > 0 && bytes[0] == '"' {
+        end = 1
+        while end < bytes.len() {
+            if bytes[end] == '\\' && end + 1 < bytes.len() {
+                end += 2
+                continue
+            }
+            if bytes[end] == '"' {
+                end += 1
+                break
+            }
+            end += 1
+        }
+    } else {
+        while end < bytes.len() && bytes[end] != ';' && bytes[end] != ' ' && bytes[end] != '\t' { end += 1 }
+    }
+    .Some("$key=${std.text.from_utf8_lossy(bytes[0..end])}")
 }
 
 /// Bytes of a body that comes in chunks, if it has arrived whole.
 priv fn chunks_len(bytes: [u8]) -> Option<u64> fails { rdp.Error } {
     let at: u64 = 0
     while at < bytes.len() {
-        let end = std.bytes.find(bytes, at, bytes.len(), b"\r\n")
-        if end == bytes.len() { return .None }
-        let size: u64 = 0
-        for digit in bytes[at..end] {
-            if digit == ';' || digit == ' ' { break }
-            let .Some(value) = hex_digit(digit) else { fail malformed() }
-            size = size * 16 + value
-            if size > MAX_BODY { fail malformed() }
+        let reach = std.num.min(bytes.len(), at + MAX_CHUNK_LINE)
+        let end = std.bytes.find(bytes, at, reach, b"\r\n")
+        if end == reach {
+            if reach - at >= MAX_CHUNK_LINE { fail malformed() }
+            return .None
         }
-        at = end + 2 + size + 2
+        let size = parse_chunk_size(bytes[at..end])?
+        let data_at = end + 2
+        if size > MAX_BODY || data_at > MAX_BODY { fail malformed() }
+        if size == 0 {
+            if bytes.len() - data_at < 2 { return .None }
+            if bytes[data_at] != '\r' || bytes[data_at + 1] != '\n' { fail malformed() }
+            return .Some(data_at + 2)
+        }
+        if bytes.len() - data_at < size + 2 { return .None }
+        if bytes[data_at + size] != '\r' || bytes[data_at + size + 1] != '\n' { fail malformed() }
+        at = data_at + size + 2
         if at > MAX_BODY { fail malformed() }
-        if size == 0 { return if at <= bytes.len() { .Some(at) } else { .None } }
     }
     .None
 }
+
+/// Parses `<hex>[;ext]` strictly, rejecting empty sizes, non-hex digits, and overflow past `MAX_CHUNK_SIZE`.
+priv fn parse_chunk_size_bounded(line: [u8], limit: u64) -> u64 fails { rdp.Error } {
+    let size: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if c == ';' || c == ' ' || c == '\t' { break }
+        let .Some(value) = hex_digit(c) else { fail malformed() }
+        if size > (limit - value) / 16 { fail malformed() }
+        size = size * 16 + value
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { fail malformed() }
+    // Allow optional whitespace and `;extension` after the hex length (RFC 9112 7.1.1).
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i < line.len() && line[i] != ';' { fail malformed() }
+    size
+}
+
+priv fn parse_chunk_size(line: [u8]) -> u64 fails { rdp.Error } { parse_chunk_size_bounded(line, MAX_BODY)? }
 
 priv fn hex_digit(c: u8) -> Option<u64> {
     if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }

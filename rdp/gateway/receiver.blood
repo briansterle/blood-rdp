@@ -1,5 +1,5 @@
-/// The two wrappers around what passes through a gateway: messages of a WebSocket (RFC 6455, 5.2), and in
-/// them the packets of the tunnel ([MS-TSGU] 2.2.10). Neither keeps to the borders of the other.
+/// The wrappers around what passes through a gateway: either WebSocket messages (RFC 6455, 5.2) or
+/// raw / chunked HTTP bodies ([MS-TSGU] 3.3.5.1), carrying the packets of the tunnel ([MS-TSGU] 2.2.10).
 namespace rdp.gateway
 
 const OP_CONTINUATION: u8 = 0
@@ -15,6 +15,11 @@ const PACKET_HEAD: u64 = 8
 pub const MAX_DATA: u64 = 16 * 1024
 /// Longest packet to take. Data fills at most 64 KiB, and messages to people are short.
 const MAX_PACKET: u64 = 256 * 1024
+/// Largest single HTTP chunk accepted on `RDG_OUT_DATA`.
+const MAX_CHUNK_SIZE: u64 = 16 * 1024 * 1024
+/// Random padding bytes the gateway sends right after `200 OK` on `RDG_OUT_DATA`.
+/// [MS-TSGU] 3.3.5.1 allows up to 100; Windows and rdpgw both send 10 (as FreeRDP's `rdg_skip_seed_payload` reads).
+pub const SEED_BYTES: u64 = 10
 
 /// A packet that is for this end of the tunnel.
 @derive(Eq, Show)
@@ -53,6 +58,25 @@ priv fn push_message(mut out: Vec<u8>, op: u8, payload: [u8], key: [u8; 4]) {
     for i in 0..size { out[at + i] = out[at + i] ^ key[i & 3] }
 }
 
+priv fn push_chunk_head(mut out: Vec<u8>, size: u64) {
+    let buf: [u8; 16] = [0; 16]
+    let at: u64 = 16
+    let n = size
+    if n == 0 {
+        at -= 1
+        buf[at] = '0'
+    } else {
+        while n > 0 {
+            let d = (n & 15).to_u8()
+            at -= 1
+            buf[at] = if d < 10 { '0' + d } else { 'a' + (d - 10) }
+            n >>= 4u64
+        }
+    }
+    out.push_bytes(buf[at..16])
+    out.push_bytes(b"\r\n")
+}
+
 /// Appends a packet in a message of its own.
 pub fn push_packet(mut out: Vec<u8>, packet: Packet, key: [u8; 4]) { push_message(mut out, OP_BINARY, packet.encode(), key) }
 
@@ -65,28 +89,91 @@ pub fn push_data(mut out: Vec<u8>, data: [u8], key: [u8; 4]) {
     push_message(mut out, OP_BINARY, packet, key)
 }
 
-/// Takes both wrappers off.
+/// Appends a packet as one HTTP chunk on `RDG_IN_DATA`.
+pub fn push_chunked_packet(mut out: Vec<u8>, packet: Packet) {
+    push_chunk_head(mut out, PACKET_HEAD + packet.body.len())
+    push_head(mut out, packet.kind, packet.body.len())
+    out.push_bytes(packet.body)
+    out.push_bytes(b"\r\n")
+}
+
+/// Appends up to `MAX_DATA` bytes as one HTTP chunk on `RDG_IN_DATA`, without an intermediate copy.
+pub fn push_chunked_data(mut out: Vec<u8>, data: [u8]) {
+    push_chunk_head(mut out, PACKET_HEAD + 2 + data.len())
+    push_head(mut out, PACKET_DATA, 2 + data.len())
+    out.push_u16_le(data.len().to_u16())
+    out.push_bytes(data)
+    out.push_bytes(b"\r\n")
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    WebSocket,
+    HttpIdentity,
+    HttpChunked,
+}
+
+@derive(Copy, Eq)
+priv enum ChunkState {
+    SizeLine,
+    Data { left: u64 },
+    TailCr,
+    TailLf,
+    /// Saw `0\r\n`; draining optional trailers up to the final empty `\r\n`.
+    EndLine { used: u64 },
+}
+
+/// Takes the transport framing and tunnel packet wrappers off.
 pub struct Receiver {
+    priv mode: Mode
     /// Received, from `read` on not yet looked at.
     priv raw: Vec<u8>
     priv read: u64
-    /// Bytes still to come of the message that has begun.
+    /// Bytes still to come of the WebSocket message that has begun.
     priv message_left: u64
+    /// State of the HTTP chunk decoder (`HttpChunked` mode only).
+    priv chunk: ChunkState
+    /// Initial random bytes to discard after `200 OK` on `RDG_OUT_DATA`.
+    priv seed_left: u64
     /// Parts of packets, from `taken` on not yet looked at.
     priv packets: Vec<u8>
     priv taken: u64
 }
 
-pub fn Receiver.new() -> Receiver { Receiver { raw: [], read: 0, message_left: 0, packets: [], taken: 0 } }
+pub fn Receiver.new() -> Receiver {
+    Receiver { mode: .WebSocket, raw: [], read: 0, message_left: 0, chunk: .SizeLine, seed_left: 0, packets: [], taken: 0 }
+}
+
+/// A receiver for the HTTP `RDG_OUT_DATA` stream after `200 OK`.
+pub fn Receiver.new_http(chunked: bool) -> Receiver {
+    let mode: Mode = if chunked { .HttpChunked } else { .HttpIdentity }
+    Receiver { mode, raw: [], read: 0, message_left: 0, chunk: .SizeLine, seed_left: SEED_BYTES, packets: [], taken: 0 }
+}
+
+/// Appends tunnel payload bytes after skipping any remaining `RDG_OUT_DATA` seed padding.
+priv fn Receiver.push_payload(mut r: Receiver, bytes: [u8]) {
+    let skip = std.num.min(bytes.len(), r.seed_left)
+    r.seed_left -= skip
+    if skip < bytes.len() { r.packets.push_bytes(bytes[skip..]) }
+}
 
 /// Takes bytes as they come from the gateway, and appends what the WebSocket has to answer. `key` is random.
-/// Returns false when the gateway closes the WebSocket.
+/// Returns false when the gateway closes the stream.
 pub fn Receiver.feed(mut r: Receiver, bytes: [u8], key: [u8; 4], mut answers: Vec<u8>) -> bool fails { rdp.Error } {
-    r.raw.consume(r.read)
-    r.read = 0
     r.packets.consume(r.taken)
     r.taken = 0
+    if r.mode == .HttpIdentity {
+        r.push_payload(bytes)
+        return true
+    }
+    r.raw.consume(r.read)
+    r.read = 0
     r.raw.push_bytes(bytes)
+    if r.mode == .HttpChunked { return r.feed_chunked()? }
+    r.feed_websocket(key, mut answers)?
+}
+
+priv fn Receiver.feed_websocket(mut r: Receiver, key: [u8; 4], mut answers: Vec<u8>) -> bool fails { rdp.Error } {
     while true {
         let rest = r.raw.view_of()[r.read..]
         if r.message_left > 0 {
@@ -110,6 +197,55 @@ pub fn Receiver.feed(mut r: Receiver, bytes: [u8], key: [u8; 4], mut answers: Ve
                 r.read += head.len + head.size
             }
             _ => fail malformed(),
+        }
+    }
+    true
+}
+
+priv fn Receiver.feed_chunked(mut r: Receiver) -> bool fails { rdp.Error } {
+    while r.read < r.raw.len() {
+        let rest = r.raw.view_of()[r.read..]
+        match r.chunk {
+            .SizeLine => {
+                let reach = std.num.min(rest.len(), MAX_CHUNK_LINE)
+                let end = std.bytes.find(rest, 0, reach, b"\r\n")
+                if end == reach {
+                    if reach >= MAX_CHUNK_LINE { fail malformed() }
+                    return true
+                }
+                let size = parse_chunk_size_bounded(rest[0..end], MAX_CHUNK_SIZE)?
+                r.read += end + 2
+                r.chunk = if size == 0 { .EndLine { used: 0 } } else { .Data { left: size } }
+            }
+            .Data { left } => {
+                let part = std.num.min(rest.len(), left)
+                r.push_payload(rest[0..part])
+                r.read += part
+                let rem = left - part
+                if rem == 0 { r.chunk = .TailCr } else { r.chunk = .Data { left: rem } }
+            }
+            .TailCr => {
+                if rest[0] != '\r' { fail malformed() }
+                r.read += 1
+                r.chunk = .TailLf
+            }
+            .TailLf => {
+                if rest[0] != '\n' { fail malformed() }
+                r.read += 1
+                r.chunk = .SizeLine
+            }
+            .EndLine { used } => {
+                let limit = MAX_HEAD - used
+                let reach = std.num.min(rest.len(), limit)
+                let end = std.bytes.find(rest, 0, reach, b"\r\n")
+                if end == reach {
+                    if reach >= limit { fail malformed() }
+                    return true
+                }
+                r.read += end + 2
+                if end == 0 { return false }
+                r.chunk = .EndLine { used: used + end + 2 }
+            }
         }
     }
     true

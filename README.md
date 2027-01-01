@@ -53,10 +53,11 @@ command line count more. Folders are never shared because a file says so.
     blood-rdp HOST -u NAME --gateway HOST[:PORT] [--gateway-user NAME]
 
 goes through a Remote Desktop Gateway, with the same login or with another one, for
-which it asks or takes the password from BLOOD_RDP_GATEWAY_PASSWORD. The gateway has
-to support WebSocket, and NTLM, Basic or a token from its web page, which comes in an
-.rdp file or in BLOOD_RDP_GATEWAY_TOKEN. This has been tried with rdpgw, not yet with
-the gateway of Windows.
+which it asks or takes the password from BLOOD_RDP_GATEWAY_PASSWORD. It uses WebSocket
+when the gateway offers it and falls back to the older HTTP transport otherwise, with
+NTLM, Basic or a token from the gateway's web page, which comes in an .rdp file or in
+BLOOD_RDP_GATEWAY_TOKEN. This has been tried with rdpgw, not yet with the gateway of
+Windows.
 
 Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
 server, also those that your own desktop would act on, such as Alt+Tab.

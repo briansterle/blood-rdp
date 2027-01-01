@@ -22,7 +22,7 @@ priv fn data_packet(data: [u8]) -> Vec<u8> {
 
 test "a request asks for a WebSocket" {
     let out: Vec<u8> = []
-    Request { method: .OutData, host: "gate", key: [0xAB; 16], authorization: .Some("NTLM x") }.encode(mut out)
+    Request { method: .OutData, host: "gate", connection_id: [0xAB; 16], key: [0xCD; 16], authorization: .Some("NTLM x") }.encode(mut out)
     let text = std.text.from_utf8_lossy(out)
     assert text.starts_with("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gate\r\n")
     assert text.contains("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
@@ -31,6 +31,52 @@ test "a request asks for a WebSocket" {
     assert !text.contains("PAA")
     assert text.ends_with("\r\n\r\n")
     assert basic_login("ann", "päss") == "Basic YW5uOnDDpHNz"
+}
+
+test "an HTTP upload request carries connection id, cookies, and framing" {
+    let auth: Vec<u8> = []
+    Request {
+        method: .InData
+        host: "gate"
+        connection_id: [0x12; 16]
+        upgrade: false
+        authorization: .Some("NTLM y")
+        cookies: ["a=1", "b=2"]
+        with_token: true
+    }.encode(mut auth)
+    let auth_text = std.text.from_utf8_lossy(auth)
+    assert auth_text.starts_with("RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gate\r\n")
+    assert auth_text.contains("\r\nConnection: Keep-Alive\r\n")
+    assert !auth_text.contains("Upgrade")
+    assert !auth_text.contains("Sec-WebSocket")
+    assert auth_text.contains("\r\nRDG-Connection-Id: {12121212-1212-1212-1212-121212121212}\r\n")
+    assert auth_text.contains("\r\nRDG-Auth-Scheme: PAA\r\n")
+    assert auth_text.contains("\r\nAuthorization: NTLM y\r\n")
+    assert auth_text.contains("\r\nCookie: a=1; b=2\r\n")
+    assert auth_text.ends_with("\r\nContent-Length: 0\r\n\r\n")
+
+    let stream_req: Vec<u8> = []
+    Request { method: .InData, host: "gate", connection_id: [0x12; 16], upgrade: false, chunked: true }.encode(mut stream_req)
+    let stream_text = std.text.from_utf8_lossy(stream_req)
+    assert !stream_text.contains("Content-Length")
+    assert stream_text.ends_with("\r\nTransfer-Encoding: chunked\r\n\r\n")
+}
+
+test "an answer keeps cookies and stops at headers for streaming 200" {
+    let text = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/; HttpOnly\r\nset-cookie: q=\"x;y\\\"z\"; Secure\r\nSet-Cookie: bad\r\nSet-Cookie: =no\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n"
+    let .Some(answer) = Response.decode_open(text)? else { fail malformed() }
+    assert answer.status == 200
+    assert answer.chunked
+    assert answer.cookies == ["sid=abc", "q=\"x;y\\\"z\""]
+    assert answer.len == text.len() - 15
+}
+
+test "a plain 200 response stops at headers without waiting for EOF" {
+    let text = b"HTTP/1.1 200 OK\r\nDate: Fri, 01 Jan 2027 00:00:00 GMT\r\n\r\n0123456789\x02\0\0\0"
+    let .Some(answer) = Response.decode_open(text)? else { fail malformed() }
+    assert answer.status == 200
+    assert !answer.chunked
+    assert answer.len == text.len() - 14
 }
 
 test "an answer counts once it is whole" {
@@ -176,16 +222,146 @@ test "a gateway says why it refuses" {
     assert refusal(0x8000_4005)? == .Some(.Other { code: 0x8000_4005 })
 }
 
+test "data leaves in a chunked HTTP packet without masking" {
+    let out: Vec<u8> = []
+    push_chunked_data(mut out, b"hi")
+    assert out == b"c\r\n\x0A\0\0\0\x0C\0\0\0\x02\0hi\r\n".to_vec()
+    let pkt: Vec<u8> = []
+    push_chunked_packet(mut pkt, Packet { kind: KIND_KEEP_ALIVE, body: [] })
+    assert pkt == b"8\r\n\x0D\0\0\0\x08\0\0\0\r\n".to_vec()
+    let long: Vec<u8> = []
+    let sevens: Vec<u8> = Vec.filled(MAX_DATA, 7)
+    push_chunked_data(mut long, sevens)
+    assert long[0..6] == b"400a\r\n".to_vec()
+    assert long.len() == 6 + 10 + MAX_DATA + 2
+    assert long[long.len() - 2..] == b"\r\n".to_vec()
+}
+
+priv fn http_payload() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(SEED_BYTES, 0xAB)
+    out.push_bytes(data_packet(b"first"))
+    let nines: Vec<u8> = Vec.filled(300, 9)
+    out.push_bytes(data_packet(nines))
+    out.push_bytes(Packet { kind: KIND_KEEP_ALIVE, body: [] }.encode())
+    out.push_bytes(data_packet(b"last"))
+    out
+}
+
+priv fn chunked_stream(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cuts: [u64; 5] = [4, 7, 15, 199, payload.len()]
+    let at: u64 = 0
+    for cut in cuts {
+        let end = std.num.min(cut, payload.len())
+        if end <= at { continue }
+        push_chunk_head(mut out, end - at)
+        out.push_bytes(payload[at..end])
+        out.push_bytes(b"\r\n")
+        at = end
+    }
+    out
+}
+
+test "HTTP identity data skips the seed and comes out whole across any cut" (seed: u64, mut tape: std.Tape) {
+    let bytes = http_payload()
+    let (r, data, answers, orders): (Receiver, Vec<u8>, Vec<u8>, u64) = (Receiver.new_http(false), [], [], 0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1 + tape.pick(if tape.pick(2) == 0 { 4 } else { 400 }), bytes.len())
+        assert r.feed(bytes[at..end], MASK, mut answers)?
+        while r.next(mut data)? is .Some(packet) {
+            assert Order.of(packet)? == .Some(.Answer(Packet { kind: KIND_KEEP_ALIVE, body: [] }))
+            assert data.len() == 305
+            orders += 1
+        }
+        at = end
+    }
+    let expected = b"first".to_vec()
+    expected.resize_u8(305, 9)
+    expected.push_bytes(b"last")
+    assert data == expected
+    assert orders == 1
+    assert answers.is_empty()
+}
+
+test "HTTP chunked data skips the seed and comes out whole across any cut" (seed: u64, mut tape: std.Tape) {
+    let bytes = chunked_stream(http_payload())
+    let (r, data, answers, orders): (Receiver, Vec<u8>, Vec<u8>, u64) = (Receiver.new_http(true), [], [], 0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1 + tape.pick(if tape.pick(2) == 0 { 4 } else { 400 }), bytes.len())
+        assert r.feed(bytes[at..end], MASK, mut answers)?
+        while r.next(mut data)? is .Some(packet) {
+            assert Order.of(packet)? == .Some(.Answer(Packet { kind: KIND_KEEP_ALIVE, body: [] }))
+            assert data.len() == 305
+            orders += 1
+        }
+        at = end
+    }
+    let expected = b"first".to_vec()
+    expected.resize_u8(305, 9)
+    expected.push_bytes(b"last")
+    assert data == expected
+    assert orders == 1
+    assert answers.is_empty()
+}
+
+test "HTTP chunked stream rejects hostile sizes and framing" {
+    let bad: [[u8]] = [
+        b"\r\n",
+        b";ext=1\r\n",
+        b"zz\r\n",
+        b"0x10\r\n",
+        b"-1\r\n",
+        b"10000000\r\n",
+        b"ffffffffffffffff\r\n",
+        b"1\r\nxXX",
+        b"1\r\nx\rX",
+        b"1 junk\r\nx\r\n",
+    ]
+    for sample in bad {
+        let (r, answers): (Receiver, Vec<u8>) = (Receiver.new_http(true), [])
+        assert (try r.feed(sample, MASK, mut answers)) is .Err(_)
+    }
+    let long_line: Vec<u8> = Vec.filled(MAX_CHUNK_LINE + 1, '1')
+    let (r2, answers2): (Receiver, Vec<u8>) = (Receiver.new_http(true), [])
+    assert (try r2.feed(long_line, MASK, mut answers2)) is .Err(_)
+    // Terminating zero chunk ends the stream cleanly.
+    let (r3, answers3): (Receiver, Vec<u8>) = (Receiver.new_http(true), [])
+    assert !r3.feed(b"0\r\n\r\n", MASK, mut answers3)?
+    // Extensions and trailers on a terminating chunk are accepted.
+    let (r4, answers4): (Receiver, Vec<u8>) = (Receiver.new_http(true), [])
+    assert !r4.feed(b"0;done=1\r\nX-End: 1\r\n\r\n", MASK, mut answers4)?
+    // Response chunked bodies reject empty sizes and bad trailers too.
+    assert (try Response.decode(b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n\r\n")) is .Err(_)
+    assert (try Response.decode(b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX")) is .Err(_)
+    assert (try Response.decode(b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nXX")) is .Err(_)
+    assert (try Response.decode(b"HTTP/1.1 +200 OK\r\n\r\n")) is .Err(_)
+}
+
 test "nothing that a gateway sends traps" (seed: u64, mut tape: std.Tape) {
-    let bytes = if tape.pick(3) == 0 { b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec() } else { stream() }
+    let bytes = match tape.pick(4) {
+        0 => b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec(),
+        1 => chunked_stream(http_payload()),
+        2 => http_payload(),
+        _ => stream(),
+    }
     for _ in 0..tape.pick(4) + 1 { bytes[tape.pick(bytes.len())] = tape.pick(256).to_u8() }
     let _: Option<Option<Response>> = try Response.decode(bytes)
-    let (r, data, out): (Receiver, Vec<u8>, Vec<u8>) = (Receiver.new(), [], [])
-    let fed: Option<bool> = try r.feed(bytes, MASK, mut out)
-    if fed is .Some(_) {
-        while true {
-            let next: Option<Option<Packet>> = try r.next(mut data)
-            if !(next is .Some(.Some(_))) { break }
+    let _: Option<Option<Response>> = try Response.decode_open(bytes)
+    for mode in 0..3u64 {
+        let r = match mode {
+            0 => Receiver.new(),
+            1 => Receiver.new_http(false),
+            _ => Receiver.new_http(true),
+        }
+        let (data, out): (Vec<u8>, Vec<u8>) = ([], [])
+        let fed: Option<bool> = try r.feed(bytes, MASK, mut out)
+        if fed is .Some(_) {
+            while true {
+                let next: Option<Option<Packet>> = try r.next(mut data)
+                if !(next is .Some(.Some(_))) { break }
+            }
         }
     }
     let all = answers()

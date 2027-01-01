@@ -17,14 +17,25 @@ const MAX_DIAL_NS: u64 = 10_000_000_000
 
 /// Opens a TCP connection to the first address of `host` that answers.
 pub fn dial(host: str, port: u16, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let (fd, _) = dial_ip(host, port, deadline)?
+    fd
+}
+
+fn dial_ip(host: str, port: u16, deadline: Deadline) -> (std.os.Fd, std.sys.IpAddr) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
     let addresses = std.sys.Dns.resolve(host) catch { _ => fail Error.Unreachable { host: host.clone() } }
     for address in addresses {
         let ip = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => continue }
         let left = std.num.min(deadline.remaining_ns()?, MAX_DIAL_NS)
         let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
-        if (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(limit))) is .Ok(fd) { return fd }
+        if (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(limit))) is .Ok(fd) { return (fd, ip) }
     }
     fail Error.Unreachable { host: host.clone() }
+}
+
+fn dial_addr(ip: std.sys.IpAddr, port: u16, host: str, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let left = std.num.min(deadline.remaining_ns()?, MAX_DIAL_NS)
+    let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+    std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(limit)) catch { _ => fail Error.Unreachable { host: host.clone() } }
 }
 
 /// When a connection must be up. Every step of a handshake fails with `TimedOut` past it, so a peer
@@ -120,10 +131,15 @@ const MAX_SILENCE_S: i32 = 16
 /// Makes `receive` and `flush` return at once from now on, instead of waiting for the network. They
 /// fail if the network is gone.
 pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc, Sys } fails { Error } {
-    std.sys.Net.set_nonblocking(link.wire.fd, true) catch { e => fail Error.Network(e) }
-    Sys.expect_answers(link.fd().raw_fd(), MAX_SILENCE_S)
+    tune_socket(link.wire.fd)?
+    if link.wire.upload is .Some(up) { tune_socket(up.fd)? }
+}
+
+priv fn tune_socket(fd: std.os.Fd) needs { std.sys.Net, std.os.Libc, Sys } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail Error.Network(e) }
+    Sys.expect_answers(fd.borrow().raw_fd(), MAX_SILENCE_S)
     // Without this option everything still works, only later.
-    std.os.set_option(link.wire.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
 }
 
 /// What the system knows about a connection, from `way_shim.c`.
