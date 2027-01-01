@@ -78,9 +78,9 @@ test "a server can impose its desktop size" {
     assert client.desktop == desktop
 }
 
-test "connecting takes six flights however many channels are requested" {
+test "connecting takes five flights however many channels are requested" {
     let (_, _, _, flights) = connect(options(Offer { nla: true }), ServerOptions {})?
-    assert flights == 6
+    assert flights == 5
 }
 
 test "a server that requires NLA turns TLS-only clients down" {

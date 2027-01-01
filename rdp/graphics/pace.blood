@@ -15,6 +15,10 @@ const DRAWING_MS: u64 = 15
 const LEAST_BUDGET: u64 = 8 * 1024
 const PLENTY: u64 = 2 * 1024 * 1024
 
+/// A client that takes this long to answer is far away, and gets this much at first.
+const FAR_MS: u64 = 10
+const CAUTIOUS: u64 = 48 * 1024
+
 @derive(Copy)
 priv struct Sent {
     frame: u32
@@ -37,7 +41,9 @@ pub struct Pace {
 }
 
 /// For a client that takes `round_trip` milliseconds to answer.
-pub fn Pace.new(round_trip: u64) -> Pace { Pace { waiting: [], flying: 0, quickest: round_trip + DRAWING_MS, most: PLENTY, silent: false } }
+pub fn Pace.new(round_trip: u64) -> Pace {
+    Pace { waiting: [], flying: 0, quickest: round_trip + DRAWING_MS, most: if round_trip < FAR_MS { PLENTY } else { CAUTIOUS }, silent: false }
+}
 
 /// Notes that `frame`, which took this many `bytes`, was sent at `now`.
 pub fn Pace.sent(mut p: Pace, frame: u32, bytes: u64, now: u64) {

@@ -112,23 +112,20 @@ pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>)
         .Attaching { channels, io } => {
             let .AttachConfirm { user } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }
             let sender = Sender { side: .Client, user, channel: io }
-            // All joins go out at once, so a far server costs one round trip rather than one each.
+            // The joins and what comes after them go out at once, so that a far server costs one
+            // round trip rather than one each.
             Mcs.JoinRequest { user, channel: ChannelId { raw: user } }.encode(mut tx)
             Mcs.JoinRequest { user, channel: io }.encode(mut tx)
             for channel in channels { Mcs.JoinRequest { user, channel: channel.id }.encode(mut tx) }
+            let at = begin_send(mut tx, .Client, sender.user, sender.channel)
+            options.info.encode(mut tx)
+            end_send(mut tx, at)
             let waiting = channels.len() + 2
             .Joining { sender, channels, waiting }
         }
         .Joining { sender, channels, waiting } => {
             let .JoinConfirm { .. } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }
-            if waiting > 1 {
-                .Joining { sender, channels, waiting: waiting - 1 }
-            } else {
-                let at = begin_send(mut tx, .Client, sender.user, sender.channel)
-                options.info.encode(mut tx)
-                end_send(mut tx, at)
-                .Licensing { sender, channels }
-            }
+            if waiting > 1 { .Joining { sender, channels, waiting: waiting - 1 } } else { .Licensing { sender, channels } }
         }
         .Licensing { sender, channels } => {
             let .Data { payload, channel } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }

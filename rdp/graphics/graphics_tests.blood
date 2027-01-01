@@ -77,7 +77,7 @@ priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
 
 test "a picture costs what the link can take in a moment" {
     let slow = settle_on(400, 40, 300_000)
-    assert slow >= 8 * 1024 && slow < 400 * 50
+    assert slow >= 8 * 1024 && slow < 400 * 60
     let middle = settle_on(6000, 20, 300_000)
     assert middle > 6000 * 15 && middle < 6000 * 50
     assert settle_on(100_000, 1, 300_000) == 300_000
