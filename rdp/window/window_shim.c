@@ -17,9 +17,13 @@ typedef struct rw_event {
 
 typedef struct rw_window {
     SDL_Window *window;
+    /* Either the window's own surface, which shows changed pixels without touching the rest, or a
+     * renderer, which can scale. SDL allows one at a time. */
     SDL_Renderer *renderer;
     SDL_Texture *texture;
-    int width, height;
+    bool direct;
+    bool stale; /* the whole picture has to be drawn again */
+    int width, height; /* of the desktop, in pixels */
     uint32_t socket_event;
     SDL_Thread *watcher;
     SDL_Semaphore *rearm;
@@ -54,18 +58,46 @@ void rw_close(rw_window *w) {
     SDL_Quit();
 }
 
+/* Picks the way to draw that suits the window's size now. */
+static int prepare(rw_window *w) {
+    int width = 0, height = 0;
+    SDL_GetWindowSizeInPixels(w->window, &width, &height);
+    const char *driver = SDL_GetCurrentVideoDriver();
+    /* On X11 a surface is shared memory. Elsewhere SDL puts a texture behind it, which gains nothing. */
+    bool direct = driver && !strcmp(driver, "x11") && width == w->width && height == w->height;
+    if (direct) {
+        if (w->texture) SDL_DestroyTexture(w->texture);
+        if (w->renderer) SDL_DestroyRenderer(w->renderer);
+        w->texture = NULL;
+        w->renderer = NULL;
+        /* Without this, SDL draws the surface through OpenGL after all. */
+        SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+        SDL_Surface *s = SDL_GetWindowSurface(w->window);
+        direct = s && SDL_BYTESPERPIXEL(s->format) == 4;
+    }
+    if (!direct && !w->texture) {
+        SDL_DestroyWindowSurface(w->window);
+        if (!w->renderer) w->renderer = SDL_CreateRenderer(w->window, NULL);
+        if (!w->renderer) return -1;
+        SDL_SetRenderVSync(w->renderer, 0); /* show a frame when it is ready, not a refresh later */
+        w->texture = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w->width,
+                                       w->height);
+        if (!w->texture) return -1;
+        SDL_SetTextureBlendMode(w->texture, SDL_BLENDMODE_NONE);
+        SDL_SetRenderLogicalPresentation(w->renderer, w->width, w->height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    }
+    w->direct = direct;
+    w->stale = true;
+    return 0;
+}
+
 /* The desktop is scaled to fit the window; `width` and `height` are its size in pixels. */
 int32_t rw_resize(rw_window *w, uint32_t width, uint32_t height) {
-    SDL_Texture *t = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                       (int)width, (int)height);
-    if (!t) return -1;
-    if (w->texture) SDL_DestroyTexture(w->texture);
-    w->texture = t;
     w->width = (int)width;
     w->height = (int)height;
-    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
-    SDL_SetRenderLogicalPresentation(w->renderer, (int)width, (int)height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
-    return 0;
+    if (w->texture) SDL_DestroyTexture(w->texture);
+    w->texture = NULL;
+    return prepare(w);
 }
 
 rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
@@ -80,9 +112,7 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     if (!w) return NULL;
     w->fd = fd;
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    w->renderer = w->window ? SDL_CreateRenderer(w->window, NULL) : NULL;
-    if (!w->renderer || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
-    SDL_SetRenderVSync(w->renderer, 0); /* show a frame when it is ready, not a refresh later */
+    if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
     w->socket_event = SDL_RegisterEvents(1);
     w->rearm = SDL_CreateSemaphore(0);
     w->watcher = SDL_CreateThread(watch, "rdp-socket", w);
@@ -90,19 +120,26 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     return w;
 }
 
-/* `pixels` is the whole desktop; only the given rectangle is uploaded. */
-int32_t rw_upload(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, uint32_t y, uint32_t width,
-                  uint32_t height) {
-    if ((uint64_t)x + width > (uint64_t)w->width || (uint64_t)y + height > (uint64_t)w->height ||
-        count < (size_t)w->width * (size_t)w->height) return -1;
-    SDL_Rect r = {(int)x, (int)y, (int)width, (int)height};
-    return SDL_UpdateTexture(w->texture, &r, pixels + (size_t)y * (size_t)w->width + x, w->width * 4) ? 0 : -1;
-}
-
-void rw_present(rw_window *w) {
-    SDL_RenderClear(w->renderer);
-    SDL_RenderTexture(w->renderer, w->texture, NULL, NULL);
-    SDL_RenderPresent(w->renderer);
+/* Shows the given rectangle of `pixels`, which is the whole desktop. */
+int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, uint32_t y, uint32_t width,
+                uint32_t height) {
+    if (count < (size_t)w->width * (size_t)w->height) return -1;
+    SDL_Rect whole = {0, 0, w->width, w->height}, r = {(int)x, (int)y, (int)width, (int)height};
+    if (w->stale) r = whole;
+    if (!SDL_GetRectIntersection(&r, &whole, &r)) return 0;
+    const uint32_t *from = pixels + (size_t)r.y * (size_t)w->width + r.x;
+    w->stale = false;
+    if (!w->direct) {
+        if (!SDL_UpdateTexture(w->texture, &r, from, w->width * 4)) return -1;
+        SDL_RenderClear(w->renderer);
+        SDL_RenderTexture(w->renderer, w->texture, NULL, NULL);
+        return SDL_RenderPresent(w->renderer) ? 0 : -1;
+    }
+    SDL_Surface *s = SDL_GetWindowSurface(w->window);
+    if (!s || s->w < w->width || s->h < w->height) { w->stale = true; return 0; } /* a resize is on its way */
+    uint8_t *to = (uint8_t *)s->pixels + (size_t)r.y * (size_t)s->pitch + (size_t)r.x * 4;
+    if (!SDL_ConvertPixels(r.w, r.h, SDL_PIXELFORMAT_XRGB8888, from, w->width * 4, s->format, to, s->pitch)) return -1;
+    return SDL_UpdateWindowSurfaceRects(w->window, &r, 1) ? 0 : -1;
 }
 
 /* Call after reading the socket, to hear about the next data. */
@@ -121,7 +158,7 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     SDL_zerop(out);
     if (!(timeout_ms < 0 ? SDL_WaitEvent(&e) : timeout_ms == 0 ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, timeout_ms)))
         return 0;
-    SDL_ConvertEventToRenderCoordinates(w->renderer, &e);
+    if (!w->direct) SDL_ConvertEventToRenderCoordinates(w->renderer, &e);
     if (e.type == w->socket_event) { out->kind = EV_SOCKET; return 1; }
     switch (e.type) {
     case SDL_EVENT_QUIT: out->kind = EV_QUIT; break;
@@ -157,8 +194,8 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         out->down = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         out->locks = locks();
         break;
-    case SDL_EVENT_WINDOW_EXPOSED:
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: out->kind = EV_EXPOSED; break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: prepare(w); out->kind = EV_EXPOSED; break;
+    case SDL_EVENT_WINDOW_EXPOSED: w->stale = true; out->kind = EV_EXPOSED; break;
     default: out->kind = EV_NONE; break;
     }
     return 1;

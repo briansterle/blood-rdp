@@ -13,8 +13,7 @@ pub extern service Sys {
     priv fn open(title: [u8], width: u32, height: u32, fd: i32) -> Option<Handle> = "rw_open"
     priv fn close(w: Handle) = "rw_close"
     priv fn resize(w: Handle, width: u32, height: u32) -> i32 = "rw_resize"
-    priv fn upload(w: Handle, pixels: [u32], x: u32, y: u32, width: u32, height: u32) -> i32 = "rw_upload"
-    priv fn present(w: Handle) = "rw_present"
+    priv fn show(w: Handle, pixels: [u32], x: u32, y: u32, width: u32, height: u32) -> i32 = "rw_show"
     priv fn rearm(w: Handle) = "rw_rearm"
     priv fn next(w: Handle, timeout_ms: i32, mut out: RawEvent) -> i32 = "rw_next"
 }
@@ -52,18 +51,14 @@ pub fn Window.close(move w: Window) needs { Sys } {
     Sys.close(handle)
 }
 
-/// Changes the desktop's size. Show the whole picture afterwards.
+/// Changes the desktop's size. The next `show` draws everything.
 pub fn Window.resize(w: Window, size: rdp.Desktop) needs { Sys } fails { Error } {
     if Sys.resize(w.handle, size.width.to_u32(), size.height.to_u32()) != 0 { fail .Lost }
 }
 
-/// Uploads `area` of `image` and shows it at once.
+/// Shows `area` of `image` at once, or all of it if the window lost its content.
 pub fn Window.show(w: Window, image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } fails { Error } {
-    if !area.is_empty() {
-        let result = Sys.upload(w.handle, image.pixels, area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())
-        if result != 0 { fail .Lost }
-    }
-    Sys.present(w.handle)
+    if Sys.show(w.handle, image.pixels, area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32()) != 0 { fail .Lost }
 }
 
 pub fn Window.listen_again(w: Window) needs { Sys } { Sys.rearm(w.handle) }
