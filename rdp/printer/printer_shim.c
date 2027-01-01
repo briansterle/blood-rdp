@@ -134,7 +134,7 @@ static void lib_unref(rprn_lib *lib) {
     if (--lib->refs == 0) drop = 1;
     pthread_mutex_unlock(&lib->mu);
     if (drop) {
-        if (lib->dl) dlclose(lib->dl);
+        /* libcups registers a pthread_key_create destructor, so leave the mapping loaded. */
         pthread_mutex_destroy(&lib->mu);
         free(lib);
     }
@@ -155,7 +155,7 @@ static rprn_lib *lib_open(char *err, size_t err_cap) {
     };
     void *dl = NULL;
     for (size_t i = 0; i < sizeof names / sizeof *names && !dl; i++) {
-        dl = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+        dl = dlopen(names[i], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     }
     if (!dl) {
         copy_str(err, err_cap, dlerror());
