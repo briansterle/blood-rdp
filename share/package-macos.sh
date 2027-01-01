@@ -34,7 +34,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundleExecutable</key>
     <string>blood-rdp-manager</string>
     <key>CFBundleIdentifier</key>
-    <string>org.blood-lang.blood-rdp</string>
+    <string>io.github.briansterle.blood-rdp</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

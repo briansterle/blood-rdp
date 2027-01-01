@@ -13,4 +13,5 @@ step make client
 step out/blood-rdp --help
 step make server
 step make manager
+step sh share/package-macos.sh
 [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }

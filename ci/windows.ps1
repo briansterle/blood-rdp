@@ -51,4 +51,6 @@ Step 'out/blood-rdp.exe' @('--help')
 Step blood @('build', 'blood_rdp_server.main', '-o', 'out/blood-rdp-server.exe')
 Step 'out/blood-rdp-server.exe' @('--help')
 Step blood @('build', 'blood_rdp_manager.main', '-o', 'out/blood-rdp-manager.exe')
+Step dotnet @('tool', 'install', '--tool-path', "$deps/wix", 'wix', '--version', '5.0.2')
+Step "$deps/wix/wix.exe" @('build', 'share/blood-rdp.wxs', '-d', 'Version=0.1.0', '-d', 'BinDir=out', '-o', 'out/blood-rdp.msi')
 if ($failed) { Write-Host "failed: $($failed -join ', ')"; exit 1 }
