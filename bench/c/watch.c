@@ -131,6 +131,7 @@ static int cmd_frames(int argc, char **argv) {
         if (seen && count < MAXF) { last = seen; ns[count] = seen; ts[count++] = now_ns(); }
         /* Copy a few frames to compare later. Keep a copy only if the frame was still there afterwards. */
         if (shots < SHOTS && t - start > length * (2 * shots + 1) / (2 * SHOTS) && (seen || workload == IDLE)) {
+            sleep_until(now_ns() + 2000000); /* some clients paint a frame piece by piece, for less than 1 ms */
             for (int y = 0; y < H; y++) memcpy(shot[shots] + y * W, fb + y * stride, W * 4);
             if (workload == IDLE || scene_shows(s, seen, fb, stride) == 2) shot_n[shots++] = workload == IDLE ? 0 : seen;
         }
