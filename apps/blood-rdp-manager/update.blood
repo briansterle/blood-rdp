@@ -149,11 +149,7 @@ priv fn State.save(mut s: State) {
 /// Opens a dialog with the cursor in its first empty field. News on the screen waits again.
 priv fn State.ask(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
     if s.sheet.take() is .Some(open) && (open is .Problem(_) || open is .Doubt(_)) { s.waiting.push(open) }
-    match sheet {
-        .Editor(_) => cmds.focus(HOST_ID),
-        .Logon(logon) => cmds.focus(if logon.user.is_empty() { USER_ID } else { PASSWORD_ID }),
-        .Remove { .. } | .Problem(_) | .Doubt(_) | .BadFile { .. } => cmds.focus(SUBMIT_ID),
-    }
+    cmds.focus(sheet.start())
     s.sheet = .Some(sheet)
 }
 

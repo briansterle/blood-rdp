@@ -12,6 +12,21 @@ pub const PASSWORD_ID: ui.Id = PANEL_ID.child("password").child("input")
 pub const GATEWAY_ID: ui.Id = PANEL_ID.child("tabs").child("fields").child("gateway").child("input")
 pub const SUBMIT_ID: ui.Id = PANEL_ID.child("buttons").child("submit")
 
+/// Where the keyboard goes when a dialog opens, and when a click beside its fields would take it away. The
+/// second half of a double click does that, and then a password could be typed into the wrong field.
+fn Sheet.start(sheet: Sheet) -> ui.Id {
+    match sheet {
+        .Editor(_) => HOST_ID,
+        .Logon(logon) => if logon.user.is_empty() { USER_ID } else { PASSWORD_ID },
+        .Remove { .. } | .Problem(_) | .Doubt(_) | .BadFile { .. } => SUBMIT_ID,
+    }
+}
+
+/// Keeps the keyboard in the dialog when what was drawn last is pressed.
+priv fn hold_focus(mut v: ui.View<Msg>, sheet: Sheet) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move _ => .Send(.Focus(sheet.start())) }
+}
+
 priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
     let c = skin.colors
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.32)) })
@@ -38,8 +53,10 @@ priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
                     }
                 }
             }
+            hold_focus(mut v, sheet)
         }
     }
+    hold_focus(mut v, sheet)
 }
 
 priv fn heading_and_text(mut v: ui.View<Msg>, title: str, text: str, skin: Skin) {
@@ -178,10 +195,14 @@ priv fn certificate_question(mut v: ui.View<Msg>, s: State, doubt: Doubt, skin: 
     let .Some(at) = s.find(doubt.id) else { return }
     let d = s.devices[at]
     let (who, pc) = if d.pc.gateway is .Some(_) { ("${d.pc.title()} or its gateway", "machine") } else { (d.pc.title(), "PC") }
-    heading_and_text(mut v, "The identity of $who has changed", "Its certificate is not the one from your earlier visits. That is normal after the $pc was set up again or got a new certificate. Otherwise another machine may be answering in its place, to read your password and what you do. Nothing has been sent to it yet.", skin)
+    // Only gateways are asked about when they are new.
+    let is_new = doubt.old.is_empty()
+    let title = if is_new { "Nobody vouches for the gateway of ${d.pc.title()}" } else { "The identity of $who has changed" }
+    let text = if is_new { "You have not used this gateway before, and no authority that this computer trusts confirms its certificate. Compare it with what the people who run the gateway tell you. Otherwise another machine may be answering in its place, to read your password. Nothing has been sent to it yet." } else { "Its certificate is not the one from your earlier visits. That is normal after the $pc was set up again or got a new certificate. Otherwise another machine may be answering in its place, to read your password and what you do. Nothing has been sent to it yet." }
+    heading_and_text(mut v, title, text, skin)
     v.spacer("gap", .Fill, pt(2.0))
-    fingerprint(mut v, "old", "Known certificate (SHA-256)", doubt.old, skin)
-    fingerprint(mut v, "new", "Certificate shown now", doubt.new, skin)
+    if !is_new { fingerprint(mut v, "old", "Known certificate (SHA-256)", doubt.old, skin) }
+    fingerprint(mut v, "new", if is_new { "Its certificate (SHA-256)" } else { "Certificate shown now" }, doubt.new, skin)
     buttons(mut v, "Do Not Connect", true, skin, false) { .Some(("Trust and Connect", .Trust)) }
 }
 

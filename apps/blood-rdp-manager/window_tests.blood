@@ -327,6 +327,35 @@ test "a menu fills a field of the form, and its keys do not reach the form" {
     }
 }
 
+/// Presses and lets go at a spot where the dialog has nothing to press.
+priv fn Desk.press(mut d: Desk, x: f32, y: f32) needs { Outside } {
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+}
+
+test "a click beside the fields of a dialog leaves the cursor in one of them" {
+    provide { Pretend } {
+        let d = Desk.open(three())
+        let card = d.scene.rect_of(card_id(0, 1)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        // The second half of a double click meets the dialog that the first one opened.
+        d.click(card_id(0, 1))
+        assert d.scene.focused() == USER_ID
+        d.press(card.x + 10.0, card.y + 10.0)
+        assert d.scene.focused() == USER_ID
+        d.write("ana")
+        let panel = d.scene.rect_of(PANEL_ID) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        d.press(panel.x + 5.0, panel.y + 5.0)
+        assert d.scene.focused() == PASSWORD_ID
+        d.click(USER_ID)
+        assert d.scene.focused() == USER_ID
+        d.key(.Tab)
+        d.write("hunter2")
+        assert d.state.sheet is .Some(.Logon(logon)) && logon.user == "ana"
+        d.key(.Enter)
+        assert SessionsControl.orders().len() == 1
+    }
+}
+
 test "a changed certificate is the user's choice, and no is the default" {
     provide { Pretend } {
         let d = Desk.open(three())
