@@ -18,3 +18,20 @@ test "consent is remembered only if it covers keyboard and mouse" {
     assert token_to_keep(.options([("devices", .U32(0)), ("restore_token", .Text("t"))])) == ""
     assert token_to_keep(.options([("restore_token", .Text("t"))])) == ""
 }
+
+/// A screen with this product name and scale, as GNOME lists it.
+priv fn screen(product: str, scale: f64) -> rdp.bus.Value {
+    let names: rdp.bus.Value = .Struct([.Text("Meta-0"), .Text("MetaVendor"), .Text(product.clone()), .Text("0x1")])
+    .Struct([.I32(0), .I32(0), .number(scale), .U32(0), .Bool(true), .List { of: "(ssss)", items: [names] }, .options([])])
+}
+
+priv fn desktop(layout_mode: u32) -> Vec<rdp.bus.Value> {
+    let places: rdp.bus.Value = .List { of: "(iiduba(ssss)a{sv})", items: [screen("Some monitor", 1.5), screen(OWN_SCREEN, 2.0)] }
+    [.U32(1), .Bool(false), places, .options([("layout-mode", .U32(layout_mode))])]
+}
+
+test "the scale is that of the screen made for the session" {
+    assert scale_of_own(desktop(1)) == 2.0
+    assert scale_of_own(desktop(IN_PIXELS)) == 1.0
+    assert scale_of_own([]) == 1.0
+}

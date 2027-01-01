@@ -5,6 +5,7 @@ namespace blood_rdp_server
 priv struct Known {
     /// What the desktop portal gave so that the user is not asked again.
     token: str
+    /// The size of the monitor. A screen made for one client says nothing about the next.
     size: Option<rdp.Desktop>
 }
 
@@ -36,14 +37,14 @@ fn Desk.close(move d: Desk) {
     known.release_mutex()
 }
 
-/// The size that the desktop had for the last client.
+/// The size that the monitor had for the last client.
 fn Desk.last_size(d: Desk) -> Option<rdp.Desktop> { d.known.with_mutex { mut known => known.size } }
 
 /// Begins a session. One client at a time does, as a token is good for one session, and a user should not be asked
-/// twice at once.
-fn Desk.enter(d: Desk) -> rdp.seat.Seat needs { rdp.seat.Sys, std.sys.Fs } fails { rdp.seat.Error } {
+/// twice at once. A desktop without a monitor makes one like `wish`.
+fn Desk.enter(d: Desk, wish: rdp.cast.Wish) -> rdp.seat.Seat needs { rdp.seat.Sys, std.sys.Fs } fails { rdp.seat.Error } {
     d.known.with_mutex { mut known =>
-        let seat = rdp.seat.Seat.open(.Wayland { address: d.address.clone(), user: d.user, token: known.token.clone() })?
+        let seat = rdp.seat.Seat.open(.Wayland { address: d.address.clone(), user: d.user, token: known.token.clone(), wish })?
         d.learn(mut known, mut seat)
         seat
     }
@@ -56,7 +57,7 @@ fn Desk.leave(d: Desk, move seat: rdp.seat.Seat) needs { rdp.seat.Sys, std.sys.F
 }
 
 priv fn Desk.learn(d: Desk, mut known: Known, mut seat: rdp.seat.Seat) needs { rdp.seat.Sys, std.sys.Fs } {
-    known.size = .Some(seat.size())
+    known.size = if seat.is_own() { .None } else { .Some(seat.size()) }
     let .Some(token) = seat.take_token() else { return }
     known.token = token
     let .Some(path) = d.path else { return }

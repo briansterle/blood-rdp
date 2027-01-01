@@ -10,6 +10,8 @@ pub linear struct Session {
     priv line: Line
     priv cast: rdp.cast.Cast
     priv place: rdp.bus.Value
+    priv wish: rdp.cast.Wish
+    priv is_own: bool
     priv token: str
     /// Nobody has taken the token yet.
     priv is_token_new: bool
@@ -23,13 +25,13 @@ pub linear struct Session {
 }
 
 /// Begins to share the desktop of the user with the number `user`, whose session bus is at `address`. `token` is
-/// what `take_token` gave before, or empty.
-pub fn Session.open(address: str, user: u32, token: str) -> Session needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+/// what `take_token` gave before, or empty. A desktop without a monitor makes one like `wish`.
+pub fn Session.open(address: str, user: u32, token: str, wish: rdp.cast.Wish) -> Session needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     let line = Line.open(address, user) catch { e => fail why(e) }
     errdefer { line.close() }
-    let Begun { cast, place, token: next } = line.start(token)?
+    let Begun { cast, place, is_own, token: next } = line.start(token, wish)?
     let is_token_new = !next.is_empty()
-    Session { line, cast, place, token: next, is_token_new, hands: Hands.new(), board: Board.new(), acts: [], has_ended: false, locks: .None }
+    Session { line, cast, place, wish, is_own, token: next, is_token_new, hands: Hands.new(), board: Board.new(), acts: [], has_ended: false, locks: .None }
 }
 
 /// Lets go of everything and ends the session.
@@ -47,6 +49,9 @@ pub fn Session.take_token(mut s: Session) -> Option<str> { if std.mem.replace(mu
 
 pub fn Session.size(s: Session) -> rdp.Desktop needs { rdp.cast.Sys } { s.cast.size() }
 
+/// Whether the screen was made for this session, and ends with it.
+pub fn Session.has_own_screen(s: Session) -> bool { s.is_own }
+
 /// Becomes readable when something happens, also on the clipboard.
 pub fn Session.fd(s: Session) -> i32 { s.line.group.fd() }
 
@@ -62,9 +67,10 @@ pub fn Session.changes(mut s: Session, mut areas: Vec<rdp.codec.Rect>) needs { r
 
 /// GNOME ends a session when the monitor changes, and then there is another one to share.
 priv fn Session.begin_again(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
-    let Begun { cast, place, .. } = s.line.start_again(s.place) catch { _ => fail .Lost }
+    let Begun { cast, place, is_own, .. } = s.line.start_again(s.place, s.wish) catch { _ => fail .Lost }
     std.mem.replace(mut s.cast, cast).close()
     s.place = place
+    s.is_own = is_own
     s.has_ended = false
     s.hands = Hands.new()
     s.board.stop()

@@ -6,7 +6,7 @@ priv struct Handle { priv raw: u64 }
 
 /// Each task owns its own `Handle`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open(remote: i32, node: u32, ms: i32) -> Option<Handle> = "rc_open"
+    priv fn open(remote: i32, node: u32, width: u32, height: u32, scale: u32, ms: i32) -> Option<Handle> = "rc_open"
     priv fn close(c: Handle) = "rc_close"
     priv fn fd(c: Handle) -> i32 = "rc_fd"
     priv fn width(c: Handle) -> u32 = "rc_width"
@@ -26,6 +26,14 @@ pub enum Error {
 /// Most rectangles to take at once, as in the shim.
 const MAX_RECTS: u64 = 256
 
+/// What a client would like to see.
+@derive(Copy, Eq, Show)
+pub struct Wish {
+    pub size: rdp.Desktop
+    /// How large things are to be drawn, in percent.
+    pub scale: u32
+}
+
 /// The pictures of one monitor.
 pub linear struct Cast {
     priv handle: Handle
@@ -40,9 +48,9 @@ pub linear struct Cast {
 const BEGIN_MS: i32 = 5000
 
 /// Connects to `node` of the PipeWire at the descriptor `remote`, which it closes, or of the user's own. Returns
-/// `.None` if no pictures come from there.
-pub fn Cast.open(remote: Option<i32>, node: u32) -> Option<Cast> needs { Sys } {
-    let handle = Sys.open(remote ?? -1, node, BEGIN_MS)?
+/// `.None` if no pictures come from there. A screen that the desktop makes for them becomes like `wish`.
+pub fn Cast.open(remote: Option<i32>, node: u32, wish: Wish) -> Option<Cast> needs { Sys } {
+    let handle = Sys.open(remote ?? -1, node, wish.size.width.to_u32(), wish.size.height.to_u32(), wish.scale, BEGIN_MS)?
     .Some(Cast { handle, raw: Vec.filled(MAX_RECTS * 4, 0), rects: [], pointer: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0) })
 }
 

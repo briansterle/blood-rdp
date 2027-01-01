@@ -4,7 +4,10 @@
 
 typedef struct cast cast;
 
-cast *rc_open(int32_t remote, uint32_t node, int32_t ms) { (void)remote; (void)node; (void)ms; return NULL; }
+cast *rc_open(int32_t remote, uint32_t node, uint32_t width, uint32_t height, uint32_t scale, int32_t ms) {
+    (void)remote; (void)node; (void)width; (void)height; (void)scale; (void)ms;
+    return NULL;
+}
 void rc_close(cast *c) { (void)c; }
 int32_t rc_fd(cast *c) { (void)c; return -1; }
 uint32_t rc_width(cast *c) { (void)c; return 0; }

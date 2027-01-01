@@ -2,7 +2,7 @@ namespace rdp.wayland
 
 const SIZE: rdp.Desktop = rdp.Desktop { width: 2000, height: 1000 }
 
-priv fn gnome() -> Route { .Mutter { session: "/s", stream: "/t" } }
+priv fn gnome() -> Route { .Mutter { session: "/s", stream: "/t", scale: 1.0 } }
 /// A monitor that shows everything twice as large.
 priv fn portal() -> Route { .Portal { session: "/p", node: 5, width: 1000.0, height: 500.0 } }
 
@@ -10,6 +10,8 @@ test "GNOME counts in pixels, and the portals in units of the desktop" {
     let m = gnome().act(.Move { x: 300, y: 100 }, SIZE)
     assert m.member == "NotifyPointerMotionAbsolute" && m.path == "/s"
     assert m.body == [.Text("/t"), .number(300.0), .number(100.0)]
+    let own: Route = .Mutter { session: "/s", stream: "/t", scale: 2.0 }
+    assert own.act(.Move { x: 300, y: 100 }, SIZE).body == [.Text("/t"), .number(150.0), .number(50.0)]
     let p = portal().act(.Move { x: 300, y: 100 }, SIZE)
     assert p.path == PORTAL_PATH
     assert p.body == [.Path("/p"), .options([]), .U32(5), .number(150.0), .number(50.0)]

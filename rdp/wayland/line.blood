@@ -17,7 +17,7 @@ fn Line.open(address: str, user: u32) -> Line needs { rdp.bus.Sys } fails { rdp.
     let group = rdp.bus.Group.new()?
     errdefer { group.close() }
     group.join(bus.fd(), false)?
-    Line { bus, group, route: .Mutter { session: "", stream: "" }, owner: "" }
+    Line { bus, group, route: .Mutter { session: "", stream: "", scale: 1.0 }, owner: "" }
 }
 
 fn Line.close(move l: Line) needs { rdp.bus.Sys } {

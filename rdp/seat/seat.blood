@@ -18,8 +18,8 @@ pub enum Place {
     /// Xauthority file.
     X11 { name: str, cookie: Vec<u8> },
     /// The desktop of the user with the number `user`, whose session bus is at `address`. `token` spares them a
-    /// question, if a session before gave one.
-    Wayland { address: str, user: u32, token: str },
+    /// question, if a session before gave one. A desktop without a monitor makes one like `wish`.
+    Wayland { address: str, user: u32, token: str, wish: rdp.cast.Wish },
 }
 
 /// One of the two lists has one element. What an enum or an option holds cannot be changed in place.
@@ -37,9 +37,9 @@ pub fn Seat.open(place: Place) -> Seat needs { Sys } fails { Error } {
             s.screens.push_linear(screen)
             s
         }
-        .Wayland { address, user, token } => {
+        .Wayland { address, user, token, wish } => {
             if std.os.target() is .Windows { fail .Unavailable { reason: "Wayland desktops are not available on Windows" } }
-            let desktop = rdp.wayland.Session.open(address, user, token) catch { e => fail from_wayland(e) }
+            let desktop = rdp.wayland.Session.open(address, user, token, wish) catch { e => fail from_wayland(e) }
             let s = Seat { screens: Vec.new_linear(), selection: .None, desktops: Vec.new_linear() }
             s.desktops.push_linear(desktop)
             s
@@ -76,6 +76,9 @@ priv fn from_wayland(e: rdp.wayland.Error) -> Error {
 priv fn Seat.is_x11(s: Seat) -> bool { s.desktops.is_empty() }
 
 pub fn Seat.size(s: Seat) -> rdp.Desktop needs { Sys } { if s.is_x11() { s.screens[0].size() } else { s.desktops[0].size() } }
+
+/// Whether the screen was made for this client, and ends with its session.
+pub fn Seat.is_own(s: Seat) -> bool { !s.desktops.is_empty() && s.desktops[0].has_own_screen() }
 
 /// What the next session on Wayland should be opened with.
 pub fn Seat.take_token(mut s: Seat) -> Option<str> { if s.is_x11() { .None } else { s.desktops[0].take_token() } }

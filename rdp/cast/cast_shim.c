@@ -6,7 +6,9 @@
  * Pictures arrive on a thread of their own. A desktop without a free buffer leaves pictures out, and the last one of an
  * animation would then never come. The lock of the loop guards everything in `cast`. */
 #include <pipewire/pipewire.h>
+#include <spa/param/tag-utils.h>
 #include <spa/param/video/format-utils.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,12 +248,12 @@ static const struct pw_stream_events EVENTS = {
     PW_VERSION_STREAM_EVENTS, .state_changed = on_state, .param_changed = on_param, .process = on_process, .remove_buffer = on_remove_buffer,
 };
 
-/* Takes pictures of any size and never asks for fewer of them than there are. Some desktops only know rates
- * above zero. */
-static const struct spa_pod *format_of(struct spa_pod_builder *b, int is_plain) {
+/* Takes pictures of any size, where a screen without one takes `usual`, and never asks for fewer of them than there
+ * are. Some desktops only know rates above zero. */
+static const struct spa_pod *format_of(struct spa_pod_builder *b, struct spa_rectangle usual, int is_plain) {
     struct spa_pod_frame frame;
     struct spa_fraction none = {0, 1}, one = {1, 1}, most = {1000, 1};
-    struct spa_rectangle least = {1, 1}, usual = {1920, 1080}, largest = {16384, 16384};
+    struct spa_rectangle least = {1, 1}, largest = {16384, 16384};
     spa_pod_builder_push_object(b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
     spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
@@ -261,7 +263,18 @@ static const struct spa_pod *format_of(struct spa_pod_builder *b, int is_plain) 
     return spa_pod_builder_pop(b, &frame);
 }
 
-static int start(cast *c, int32_t remote, uint32_t node) {
+/* How large GNOME is to draw on a screen that it makes for us, in percent. */
+static const struct spa_pod *scale_of(struct spa_pod_builder *b, uint32_t scale) {
+    char text[16];
+    snprintf(text, sizeof text, "%u.%02u", scale / 100, scale % 100);
+    struct spa_pod_frame frame;
+    struct spa_dict_item item = SPA_DICT_ITEM_INIT("org.gnome.preferred-scale", text);
+    spa_tag_build_start(b, &frame, SPA_PARAM_Tag, SPA_DIRECTION_INPUT);
+    spa_tag_build_add_dict(b, &SPA_DICT_INIT(&item, 1));
+    return spa_tag_build_end(b, &frame);
+}
+
+static int start(cast *c, int32_t remote, uint32_t node, struct spa_rectangle usual, uint32_t scale) {
     c->news = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (c->news >= 0) c->loop = pw_thread_loop_new("pictures", NULL);
     if (c->loop) c->context = pw_context_new(pw_thread_loop_get_loop(c->loop), NULL, 0);
@@ -277,8 +290,8 @@ static int start(cast *c, int32_t remote, uint32_t node) {
     pw_stream_add_listener(c->stream, &c->listener, &EVENTS, c);
     uint8_t room[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(room, sizeof room);
-    const struct spa_pod *formats[] = {format_of(&b, 1), format_of(&b, 0)};
-    return pw_stream_connect(c->stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT, formats, 2);
+    const struct spa_pod *params[] = {format_of(&b, usual, 1), format_of(&b, usual, 0), scale_of(&b, scale)};
+    return pw_stream_connect(c->stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT, params, 3);
 }
 
 static void finish(cast *c) {
@@ -305,12 +318,13 @@ static int settle(cast *c, int ms) {
 }
 
 /* Connects to the pictures of `node`, over the connection `remote`, which it closes, or the user's own PipeWire if
- * that is -1. Returns NULL if they do not begin within `ms`. */
-cast *rc_open(int32_t remote, uint32_t node, int32_t ms) {
+ * that is -1. A screen that is made for them gets this size and `scale` in percent. Returns NULL if they do not
+ * begin within `ms`. */
+cast *rc_open(int32_t remote, uint32_t node, uint32_t width, uint32_t height, uint32_t scale, int32_t ms) {
     pw_init(NULL, NULL);
     cast *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    if (start(c, remote, node) >= 0 && settle(c, ms) == 0) return c;
+    if (start(c, remote, node, SPA_RECTANGLE(width, height), scale) >= 0 && settle(c, ms) == 0) return c;
     finish(c);
     return NULL;
 }

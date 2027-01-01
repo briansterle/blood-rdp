@@ -9,6 +9,12 @@ const CAST: str = "org.gnome.Mutter.ScreenCast"
 const CAST_PATH: str = "/org/gnome/Mutter/ScreenCast"
 const CAST_SESSION: str = "org.gnome.Mutter.ScreenCast.Session"
 const CAST_STREAM: str = "org.gnome.Mutter.ScreenCast.Stream"
+const DISPLAYS: str = "org.gnome.Mutter.DisplayConfig"
+const DISPLAYS_PATH: str = "/org/gnome/Mutter/DisplayConfig"
+/// The product name of every screen that GNOME makes for a session.
+const OWN_SCREEN: str = "Virtual remote monitor"
+/// The layout mode of a desktop that counts in pixels everywhere.
+const IN_PIXELS: u32 = 2
 const PORTAL_CAST: str = "org.freedesktop.portal.ScreenCast"
 const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
 
@@ -27,8 +33,17 @@ linear struct Begun {
     cast: rdp.cast.Cast
     /// Where the picture is on the desktop.
     place: rdp.bus.Value
+    /// Whether the desktop made this screen for the session.
+    is_own: bool
     /// What spares the user the question next time, or nothing.
     token: str
+}
+
+/// Calls a method and returns the whole answer.
+priv fn Line.call_all(mut l: Line, to: str, path: str, interface: str, member: str, move body: Vec<rdp.bus.Value>) -> Vec<rdp.bus.Value> needs { rdp.bus.Sys } fails { Error } {
+    let m = l.bus.call(.call(to, path, interface, member, body), ANSWER_MS) catch { e => fail why(e) }
+    rdp.bus.close_files(m)
+    m.body.clone()
 }
 
 /// Calls a method and returns the first value of the answer.
@@ -50,22 +65,22 @@ priv fn Line.property(mut l: Line, of: str, path: str, interface: str, name: str
 
 /// Begins a session with GNOME itself if it runs here, or else through the portals. Those ask the user unless
 /// `token` is from a session before.
-fn Line.start(mut l: Line, token: str) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+fn Line.start(mut l: Line, token: str, wish: rdp.cast.Wish) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     let made = l.bus.call(.call(MUTTER, MUTTER_PATH, MUTTER, "CreateSession", []), ANSWER_MS) catch {
-        rdp.bus.Error.Refused { name: "org.freedesktop.DBus.Error.ServiceUnknown", .. } => return l.start_portal(token)?,
+        rdp.bus.Error.Refused { name: "org.freedesktop.DBus.Error.ServiceUnknown", .. } => return l.start_portal(token, wish)?,
         e => fail why(e),
     }
     rdp.bus.close_files(made)
-    l.start_mutter(first(made.body).text() ?? fail why(.Malformed), .None)?
+    l.start_mutter(first(made.body).text() ?? fail why(.Malformed), .None, wish)?
 }
 
 /// Begins another session after the desktop ended one whose picture was at `before`. GNOME does that when the monitor
 /// changes. If the monitor is as it was, the user ended it, and that is `Lost`: nothing is shared again then. Portals do
 /// not tell which it was before they share, so there the end is always the end.
-fn Line.start_again(mut l: Line, before: rdp.bus.Value) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+fn Line.start_again(mut l: Line, before: rdp.bus.Value, wish: rdp.cast.Wish) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     let .Mutter { .. } = l.route else { fail .Lost }
     let session = l.call_for_text(MUTTER, MUTTER_PATH, MUTTER, "CreateSession", [])?
-    l.start_mutter(session, .Some(before.clone()))?
+    l.start_mutter(session, .Some(before.clone()), wish)?
 }
 
 /// Where a picture is on the desktop. The rest of what a desktop says about it is new in each session.
@@ -73,22 +88,47 @@ fn spot(parameters: rdp.bus.Value) -> rdp.bus.Value {
     .Struct([parameters.find("position") ?? .Bool(false), parameters.find("size") ?? .Bool(false)])
 }
 
-priv fn Line.start_mutter(mut l: Line, session: str, before: Option<rdp.bus.Value>) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+priv fn Line.start_mutter(mut l: Line, session: str, before: Option<rdp.bus.Value>, wish: rdp.cast.Wish) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     let id = l.property(MUTTER, session, MUTTER_SESSION, "SessionId")?
     let cast = l.call_for_text(CAST, CAST_PATH, CAST, "CreateSession", [.options([("remote-desktop-session-id", id)])])?
+    let is_own = false
     // No name stands for the primary monitor.
     let stream = l.call_for_text(CAST, cast, CAST_SESSION, "RecordMonitor", [.Text(""), .options([("cursor-mode", .U32(POINTER_BESIDE))])]) catch {
         // A desktop without a monitor makes one that lasts as long as the session.
-        _ => l.call_for_text(CAST, cast, CAST_SESSION, "RecordVirtual", [.options([("cursor-mode", .U32(POINTER_BESIDE))])])?
+        _ => {
+            is_own = true
+            l.call_for_text(CAST, cast, CAST_SESSION, "RecordVirtual", [.options([("cursor-mode", .U32(POINTER_BESIDE))])])?
+        }
     }
     let place = spot(l.property(CAST, stream, CAST_STREAM, "Parameters")?)
     if before is .Some(old) && old == place { fail .Lost }
-    l.route = .Mutter { session: session.clone(), stream: stream.clone() }
+    l.route = .Mutter { session: session.clone(), stream: stream.clone(), scale: 1.0 }
     l.ask("EnableClipboard", [.options([])])
     let _ = l.call(MUTTER, session, MUTTER_SESSION, "Start", [])?
     let added = l.bus.expect(stream, CAST_STREAM, "PipeWireStreamAdded", ANSWER_MS) catch { e => fail why(e) }
     let node = first(added.body).u32() ?? fail why(.Malformed)
-    Begun { cast: l.watch(.None, node)?, place, token: "" }
+    let cast = l.watch(.None, node, wish)?
+    // The screen exists only now.
+    if is_own && (try l.call_all(DISPLAYS, DISPLAYS_PATH, DISPLAYS, "GetCurrentState", [])) is .Ok(state) {
+        l.route = .Mutter { session: session.clone(), stream, scale: scale_of_own(state) }
+    }
+    Begun { cast, place, is_own, token: "" }
+}
+
+/// How many pixels make a unit on the screen that GNOME made for us, from what it says about all screens. That is a
+/// number, the monitors, and where they are on the desktop.
+fn scale_of_own(state: [rdp.bus.Value]) -> f64 {
+    if state.len() < 4 || (state[3].find("layout-mode") ?? .Bool(false)).u32() == .Some(IN_PIXELS) { return 1.0 }
+    let .List { items: places, .. } = state[2] else { return 1.0 }
+    for place in places {
+        let .Struct(parts) = place else { continue }
+        if parts.len() < 6 { continue }
+        let .List { items: shown, .. } = parts[5] else { continue }
+        for monitor in shown {
+            if monitor is .Struct(names) && names.len() > 2 && names[2].text() == .Some(OWN_SCREEN) && parts[2].f64() is .Some(scale) && scale > 0.0 { return scale }
+        }
+    }
+    1.0
 }
 
 priv fn first(body: [rdp.bus.Value]) -> rdp.bus.Value { if body.is_empty() { .Bool(false) } else { body[0].clone() } }
@@ -102,8 +142,8 @@ priv fn extent(v: rdp.bus.Value) -> Option<(f64, f64)> {
 }
 
 /// Connects to the pictures.
-priv fn Line.watch(l: Line, remote: Option<i32>, node: u32) -> rdp.cast.Cast needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
-    let .Some(cast) = rdp.cast.Cast.open(remote, node) else { fail .Unavailable { reason: "no picture comes from the desktop. Is PipeWire running?" } }
+priv fn Line.watch(l: Line, remote: Option<i32>, node: u32, wish: rdp.cast.Wish) -> rdp.cast.Cast needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+    let .Some(cast) = rdp.cast.Cast.open(remote, node, wish) else { fail .Unavailable { reason: "no picture comes from the desktop. Is PipeWire running?" } }
     errdefer { cast.close() }
     l.group.join(cast.fd(), false) catch { e => fail why(e) }
     cast
@@ -121,7 +161,7 @@ priv fn Line.request(mut l: Line, interface: str, member: str, move body: Vec<rd
     }
 }
 
-priv fn Line.start_portal(mut l: Line, token: str) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
+priv fn Line.start_portal(mut l: Line, token: str, wish: rdp.cast.Wish) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     // Signals of the portals go to all who ask for them.
     l.bus.tell(.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [.Text("type='signal',sender='$PORTAL'")]))
     let modes = l.property(PORTAL, PORTAL_PATH, PORTAL_CAST, "AvailableCursorModes")?.u32() ?? 0
@@ -145,11 +185,11 @@ priv fn Line.start_portal(mut l: Line, token: str) -> Begun needs { rdp.bus.Sys,
         rdp.bus.close_files(remote)
         fail why(.Malformed)
     }
-    let cast = l.watch(.Some(remote.files[0]), node)?
+    let cast = l.watch(.Some(remote.files[0]), node, wish)?
     let size = cast.size()
     let (width, height) = extent(stream[1].find("size") ?? .Bool(false)) ?? (size.width.to_f64(), size.height.to_f64())
     l.route = .Portal { session, node, width, height }
-    Begun { cast, place: spot(stream[1]), token: token_to_keep(result) }
+    Begun { cast, place: spot(stream[1]), is_own: false, token: token_to_keep(result) }
 }
 
 /// The token for the next session, or nothing if the user did not allow keyboard and mouse. GNOME's dialog has them off

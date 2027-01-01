@@ -80,7 +80,7 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         // The login comes first, as the desktop shows or even asks its user that somebody is there.
         let peer = accept(arrivals, present, guesses, identity, account, rdp.ServerOptions { desktop: own.last_size() }, mut totals)?
         defer peer.close()
-        let screen = own.enter()?
+        let screen = own.enter(rdp.cast.Wish { size: peer.session.desktop, scale: peer.scale })?
         defer own.leave(screen)
         if screen.size() != peer.session.desktop { peer.resize(screen.size())? }
         attach(mut peer, mut screen, .None, sound_hub, mut totals)?

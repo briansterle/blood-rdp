@@ -4,8 +4,9 @@ namespace rdp.wayland
 /// Where a session is, and what its picture has to be called for the pointer.
 @derive(Eq, Show)
 enum Route {
-    /// GNOME itself.
-    Mutter { session: str, stream: str },
+    /// GNOME itself. The pointer counts in pixels on a monitor. On a screen that was made for the session it counts in
+    /// units of `scale` pixels.
+    Mutter { session: str, stream: str, scale: f64 },
     /// The desktop portals. The pointer counts in the units of the desktop, of which `width` and `height` make the
     /// whole picture.
     Portal { session: str, node: u32, width: f64, height: f64 },
@@ -28,12 +29,12 @@ const FROM_WHEEL: u32 = 2
 /// The call for one thing that a hand does.
 fn Route.act(r: Route, act: Act, size: rdp.Desktop) -> rdp.bus.Message {
     match r {
-        .Mutter { session, stream } => {
+        .Mutter { session, stream, scale } => {
             let (member, body): (str, Vec<rdp.bus.Value>) = match act {
                 .Key { number, key } => ("NotifyKeyboardKeycode", [.U32(number), .Bool(key == .Down)]),
                 .Character { code, key } => ("NotifyKeyboardKeysym", [.U32(code), .Bool(key == .Down)]),
                 .Button { number, key } => ("NotifyPointerButton", [.I32(number.to_i32()), .Bool(key == .Down)]),
-                .Move { x, y } => ("NotifyPointerMotionAbsolute", [.Text(stream.clone()), .number(x.to_f64()), .number(y.to_f64())]),
+                .Move { x, y } => ("NotifyPointerMotionAbsolute", [.Text(stream.clone()), .number(x.to_f64() / scale), .number(y.to_f64() / scale)]),
                 .Notches { count, horizontal } => ("NotifyPointerAxisDiscrete", [.U32(axis(horizontal)), .I32(count)]),
                 .Scroll { amount, horizontal } => {
                     let (right, down) = units(amount, horizontal)

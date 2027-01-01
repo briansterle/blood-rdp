@@ -4,6 +4,7 @@ Package {
     entry: "blood_rdp_server.main"
     ffi: Ffi {} // for one socket option
     deps: [
+        Dep { name: "rdp.cast" },
         Dep { name: "rdp" },
         Dep { name: "rdp.codec" },
         Dep { name: "rdp.nla" },

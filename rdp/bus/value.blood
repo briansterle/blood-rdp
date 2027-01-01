@@ -71,6 +71,7 @@ pub fn Value.text(v: Value) -> Option<str> {
 
 pub fn Value.u32(v: Value) -> Option<u32> { if v is .U32(n) { .Some(n) } else { .None } }
 pub fn Value.i32(v: Value) -> Option<i32> { if v is .I32(n) { .Some(n) } else { .None } }
+pub fn Value.f64(v: Value) -> Option<f64> { if v is .F64(bits) { .Some(std.f64.from_bits(bits)) } else { .None } }
 pub fn Value.bool(v: Value) -> Option<bool> { if v is .Bool(b) { .Some(b) } else { .None } }
 
 /// The texts of a list, also of one that somebody wrapped in a struct of its own.
