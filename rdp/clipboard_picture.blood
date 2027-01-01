@@ -22,14 +22,14 @@ fn is_dib(bytes: [u8]) -> bool {
 }
 
 /// A bitmap as a PNG file, if it is a whole one of a sensible size.
-fn png_of_dib(dib: [u8]) -> Option<Vec<u8>> {
+pub fn png_of_dib(dib: [u8]) -> Option<Vec<u8>> {
     let picture: Option<image.Image> = try image.bmp_decode_dib(dib, image.Caps {})
     try image.png_encode(picture?)
 }
 
 /// A PNG file as a bitmap with 24 bits per pixel, which every program can read. That has no transparency,
 /// so the picture lies on white.
-fn dib_of_png(png: [u8]) -> Option<Vec<u8>> {
+pub fn dib_of_png(png: [u8]) -> Option<Vec<u8>> {
     let decoded: Option<image.Image> = try image.decode(png, image.Caps {})
     let picture = decoded?
     let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
