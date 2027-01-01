@@ -146,12 +146,13 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [rd
     // The server that sends the client on may vouch for the next one.
     let named: Option<str> = if to is .Some(from) { from.fingerprint.clone() } else { .None }
     let server = "$host:${args.port}"
+    let gate_place: Option<str> = gateway.clone().map({ move between => "${between.host}:${between.port}" })
     let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
     let started = std.time.Timer.start()
     // The gateway, if its certificate is the one that the user agreed to.
     let agreed: Option<str> = .None
     let arrival = rdp.client.Client.connect(host, args.port, gateway, options, rdp.link.Deadline.after(limit_ms)) { place, shown =>
-        if place != server {
+        if place != server || gate_place == .Some(place.clone()) {
             if args.replace_pin is .Some(pin) && pin == shown { agreed = .Some(place.clone()) }
             // Gateways are on the open internet, and Windows takes none that nobody vouches for.
             return judge(pinned(pins, place), args.replace_pin, shown, .IfVouched)
