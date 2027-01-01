@@ -26,13 +26,14 @@ pub struct Tracker {
     /// Where `next` goes on, so that a busy area cannot starve the rest.
     priv at: u64
     priv open: u64
+    priv matcher: Matcher
 }
 
 /// Tracks a picture of this size, of which the peer has nothing yet.
 pub fn Tracker.new(width: u64, height: u64) -> Tracker {
     let columns = (width + TILE - 1) / TILE
     let count = columns * ((height + TILE - 1) / TILE)
-    Tracker { shown: Image.new(width, height), states: Vec.filled(count, .Missing), columns, at: 0, open: count }
+    Tracker { shown: Image.new(width, height), states: Vec.filled(count, .Missing), columns, at: 0, open: count, matcher: Matcher.new() }
 }
 
 /// Forgets what the peer has, so everything is sent again.
@@ -95,8 +96,26 @@ pub fn Tracker.wanted(t: Tracker, limit: u64, mut areas: Vec<Rect>) {
     }
 }
 
-/// Looks at up to `limit` open tiles of `image` and returns the first that really changed. Lowers
-/// `limit` by the number of tiles it looked at.
+/// Finds what only moved up or down in `image` within `area`, and takes the copies as made: the peer
+/// has to make them in this order. `is_rough` tells where the peer only has something similar.
+pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, is_rough: Rect -> bool) -> Vec<Move> requires image.width == t.shown.width && image.height == t.shown.height {
+    let matcher = std.mem.replace(mut t.matcher, Matcher.new())
+    let moves = matcher.moves(t.shown, image, t.shown.clip(area)) { source => t.states[t.index(source)] != .Missing && !is_rough(source) }
+    t.matcher = matcher
+    for move_ in moves {
+        t.shown.shift(move_)
+        t.mark(move_.to)
+    }
+    moves
+}
+
+priv fn Tracker.index(t: Tracker, tile: Rect) -> u64 { tile.y / TILE * t.columns + tile.x / TILE }
+
+/// The whole tile that `part` belongs to.
+pub fn Tracker.tile_of(t: Tracker, part: Rect) -> Rect { t.bounds(t.index(part)) }
+
+/// Looks at up to `limit` open tiles of `image` and returns the part that really changed of the
+/// first that did. Lowers `limit` by the number of tiles it looked at.
 pub fn Tracker.next(mut t: Tracker, image: Image, mut limit: u64) -> Option<Rect> requires image.width == t.shown.width && image.height == t.shown.height {
     while limit > 0 && t.open > 0 {
         let i = t.at
@@ -107,21 +126,28 @@ pub fn Tracker.next(mut t: Tracker, image: Image, mut limit: u64) -> Option<Rect
         t.open -= 1
         limit -= 1
         let tile = t.bounds(i)
-        if state == .Missing || differs(t.shown, image, tile) {
-            copy_tile(mut t.shown, image, tile)
-            return .Some(tile)
-        }
+        let part = if state == .Missing { tile } else { difference(t.shown, image, tile) }
+        if part.is_empty() { continue }
+        copy_tile(mut t.shown, image, part)
+        return .Some(part)
     }
     .None
 }
 
-/// Both images have the same size.
-priv fn differs(a: Image, b: Image, tile: Rect) -> bool {
-    for y in tile.y..tile.y + tile.height {
-        let at = y * a.width + tile.x
-        if a.pixels.view_of()[at..at + tile.width] != b.pixels.view_of()[at..at + tile.width] { return true }
+/// The smallest part of `tile` that holds every difference. Both images have the same size.
+priv fn difference(a: Image, b: Image, tile: Rect) -> Rect {
+    let (left, right) = (tile.width, 0u64)
+    let (top, bottom) = (tile.height, 0u64)
+    for y in 0..tile.height {
+        let (old, new) = (a.row(tile.x, tile.y + y, tile.width), b.row(tile.x, tile.y + y, tile.width))
+        if old == new { continue }
+        top = std.num.min(top, y)
+        bottom = y + 1
+        for x in 0..left { if old[x] != new[x] { left = x; break } }
+        for x in right..tile.width { if old[x] != new[x] { right = x + 1 } }
     }
-    false
+    if bottom == 0 { return Rect { width: 0, height: 0, ..tile } }
+    Rect { x: tile.x + left, y: tile.y + top, width: right - left, height: bottom - top }
 }
 
 priv fn copy_tile(mut to: Image, from: Image, tile: Rect) {

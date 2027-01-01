@@ -91,3 +91,29 @@ pub fn Image.match_area(mut image: Image, area: Rect, source: Image) {
         line.copy_from(source.pixels.view_of()[y * source.width + r.x..y * source.width + r.x + r.width])
     }
 }
+
+/// Copies what moved within `image` to where it is now.
+pub fn Image.shift(mut image: Image, moved: Move) requires moved.to.x + moved.to.width <= image.width && moved.to.y + moved.to.height <= image.height && moved.y + moved.to.height <= image.height {
+    let to = moved.to
+    let line: Vec<u32> = Vec.filled(to.width, 0)
+    for i in 0..to.height {
+        // Rows that are still to be read must not be written first.
+        let row = if moved.y > to.y { i } else { to.height - 1 - i }
+        let held = line.slice_mut(0, to.width)
+        held.copy_from(image.row(to.x, moved.y + row, to.width))
+        let at = (to.y + row) * image.width + to.x
+        let target = image.pixels.slice_mut(at, at + to.width)
+        target.copy_from(line)
+    }
+}
+
+/// `width` pixels of row `y`, from `x` on.
+fn Image.row(image: Image, x: u64, y: u64, width: u64) -> [u32] { image.pixels.view_of()[y * image.width + x..y * image.width + x + width] }
+
+/// The color of `area` if it has only one.
+pub fn Image.plain(image: Image, area: Rect) -> Option<u32> {
+    if area.is_empty() { return .None }
+    let color = image.pixels[area.y * image.width + area.x]
+    for y in area.y..area.y + area.height { for c in image.row(area.x, y, area.width) { if c != color { return .None } } }
+    .Some(color)
+}

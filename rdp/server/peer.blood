@@ -13,6 +13,12 @@ const PATIENCE_MS: u64 = 1000
 const QUANTIZER: u8 = 26
 const VIDEO_THREADS: u32 = 4
 
+/// Fewest changed tiles among which to search for content that only moved.
+const MIN_SEARCHED: u64 = 4
+
+/// About what it takes to fill an area with one color.
+const PLAIN_SIZE: u64 = 16
+
 /// Fewest tiles looked at in one go.
 const MIN_REACH: u64 = 32
 
@@ -25,6 +31,10 @@ pub linear struct Peer {
     /// Tiles in the picture being sent, and how many of them are still to be looked at.
     priv taken: u64
     priv left: u64
+    /// Around those tiles.
+    priv span: rdp.codec.Rect
+    /// The picture has yet to be searched for content that only moved.
+    priv unsearched: bool
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
     priv clock: std.time.Timer
@@ -79,6 +89,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         reach: EVERYTHING
         taken: 0
         left: 0
+        span: rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
+        unsearched: false
         planar: rdp.codec.Planar.new()
         coded: []
         body: []
@@ -209,6 +221,9 @@ pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
     p.taken = std.num.min(p.reach, p.tracker.open_tiles())
     p.left = p.taken
     p.tracker.wanted(p.taken, mut areas)
+    p.span = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
+    for area in areas { p.span = p.span.union(area) }
+    p.unsearched = p.taken >= MIN_SEARCHED
 }
 
 /// Sends what changed in `image`, until all of it is sent or the network has enough for now.
@@ -220,21 +235,38 @@ pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net
 priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
     let now = p.clock.elapsed_ms()
-    while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(tile) {
-        if p.pipeline.h264 && p.motion.is_moving(tile, now) {
+    if p.unsearched && !p.pipeline.is_in_frame() {
+        for moved in find_moves(mut p.tracker, p.motion, image, p.span) { p.pipeline.copy_over(moved) }
+    }
+    p.unsearched = false
+    while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(changed) {
+        let tile = p.tracker.tile_of(changed)
+        // A tile that is rough in part is rough as a whole.
+        let area = if p.motion.is_rough(tile) { tile } else { changed }
+        let color = image.plain(area)
+        if color is .None && p.pipeline.h264 && p.motion.is_moving(tile, now) {
             p.planes.draw(image, tile)
-            p.moving.push(tile)
+            // It may be there from before the network was full. Clients refuse areas that overlap.
+            if !p.moving.contains(tile) { p.moving.push(tile) }
+            continue
+        }
+        // Video meant for this tile would be drawn last, over what is newer.
+        if p.moving.contains(tile) { p.moving = [other for other in p.moving if other != tile] }
+        if color is .Some(one) {
+            p.motion.sharp(tile, PLAIN_SIZE, now)
+            p.pipeline.fill(area, one)
             continue
         }
         p.coded.clear()
-        p.planar.encode(image, tile, .TopDown, mut p.coded)
+        p.planar.encode(image, area, .TopDown, mut p.coded)
         p.motion.sharp(tile, p.coded.len(), now)
-        p.pipeline.draw(.Planar, tile, p.coded, mut p.link.tx)
+        p.pipeline.draw(.Planar, area, p.coded, mut p.link.tx)
         if p.link.tx.len() >= PIECE {
             sent += p.link.tx.len()
             p.link.flush()?
         }
     }
+    p.pipeline.paint()
     if p.left == 0 || p.tracker.is_clean() {
         p.draw_moving(image)
         p.pipeline.show(now, mut p.link.tx)
@@ -242,6 +274,10 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
     sent += p.link.tx.len()
     p.link.flush()?
     sent
+}
+
+priv fn find_moves(mut tracker: rdp.codec.Tracker, motion: rdp.graphics.Motion, image: rdp.codec.Image, span: rdp.codec.Rect) -> Vec<rdp.codec.Move> {
+    tracker.scroll(image, span) { area => motion.is_rough(area) }
 }
 
 /// Puts the tiles that go to the video codec into the frame.
@@ -275,8 +311,8 @@ priv fn Peer.draw_bitmaps(mut p: Peer, image: rdp.codec.Image) -> u64 needs { st
     let sent: u64 = 0
     p.body.clear()
     rdp.begin_bitmaps(mut p.body)
-    while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(tile) {
-        p.push_tile(image, tile)
+    while !p.link.is_full() && p.tracker.next(image, mut p.left) is .Some(changed) {
+        p.push_tile(image, p.tracker.tile_of(changed))
         if p.link.tx.len() >= PIECE {
             sent += p.link.tx.len()
             p.link.flush()?

@@ -1,0 +1,148 @@
+/// Finds content that only moved up or down, so that a peer can copy what it already has.
+///
+/// Rows of one tile column are matched by key between the old and the new picture, and the distance
+/// most of them agree on is then checked against the pixels themselves, in every column.
+namespace rdp.codec
+
+/// Fewest rows worth a copy, and fewest changed rows it must save.
+const LEAST_ROWS: u64 = 16
+
+/// Fewest rows that must agree on a distance.
+const LEAST_VOTES: u32 = 8
+
+/// Marks a row in the table that is there more than once, and so says nothing about distances.
+const TWICE: u32 = 1 << 31
+
+/// How many columns are asked for a distance. Some may be empty, or not part of what scrolled.
+const PROBES: u64 = 4
+
+/// The content of `to` is at `y` in the older picture, in the same columns.
+@derive(Copy, Eq, Show)
+pub struct Move { pub to: Rect, pub y: u64 }
+
+/// Scratch tables, kept between pictures so that looking for moves does not allocate.
+struct Matcher {
+    /// Keys of the old rows, and a hash table from key to row, counted from 1. In both, 0 stands for none.
+    priv keys: Vec<u64>
+    priv table: Vec<u32>
+    /// Votes by distance.
+    priv votes: Vec<u32>
+}
+
+fn Matcher.new() -> Matcher { Matcher { keys: [], table: [], votes: [] } }
+
+/// What tells a row from others, or 0 if it has one color only and could be anywhere.
+priv fn row_key(row: [u32]) -> u64 {
+    let key: u64 = 0
+    let varied: u32 = 0
+    for c in row {
+        varied |= c ^ row[0]
+        key = (key.rotate_left(5) ^ c.to_u64()).wrapping_mul(0x517C_C1B7_2722_0A95)
+    }
+    if varied == 0 { 0 } else { (key ^ (key >> 32)) | 1 }
+}
+
+priv fn zero(mut v: Vec<u32>, len: u64) {
+    v.clear()
+    for _ in 0..len { v.push(0) }
+}
+
+/// The distance, down from the new rows to the old ones, that most of the changed rows in `area`
+/// agree on. `area` is one column.
+priv fn Matcher.distance(mut m: Matcher, old: Image, new: Image, area: Rect) -> Option<i64> {
+    let size: u64 = 64
+    while size < area.height * 2 { size *= 2 }
+    m.keys.clear()
+    zero(mut m.table, size)
+    zero(mut m.votes, area.height * 2)
+    for row in 0..area.height {
+        let key = row_key(old.row(area.x, area.y + row, area.width))
+        m.keys.push(key)
+        if key == 0 { continue }
+        let at = m.place(key)
+        if m.table[at] == 0 { m.table[at] = row.to_u32() + 1 } else { m.table[at] |= TWICE }
+    }
+    let best: u64 = area.height
+    for row in 0..area.height {
+        let key = row_key(new.row(area.x, area.y + row, area.width))
+        if key == 0 || key == m.keys[row] { continue }
+        let found = m.table[m.place(key)]
+        if found == 0 || found & TWICE != 0 { continue }
+        let vote = found.to_u64() - 1 + area.height - row
+        m.votes[vote] += 1
+        if m.votes[vote] > m.votes[best] { best = vote }
+    }
+    if m.votes[best] < LEAST_VOTES { return .None }
+    .Some(best.to_i64() - area.height.to_i64())
+}
+
+/// Where `key` is in the table, or would go.
+priv fn Matcher.place(m: Matcher, key: u64) -> u64 {
+    let mask = m.table.len() - 1
+    let at = key & mask
+    while m.table[at] != 0 && m.keys[((m.table[at] & (TWICE - 1)) - 1).to_u64()] != key { at = (at + 1) & mask }
+    at
+}
+
+/// Finds what moved up or down within `area`, which starts at a tile. Make the copies in the order
+/// given and look at the result again: where several distances mix, one may read what another wrote.
+/// `is_sound` tells whether the peer has exactly what `old` shows in an area.
+fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool) -> Vec<Move> {
+    let moves: Vec<Move> = []
+    let columns = (area.width + TILE - 1) / TILE
+    if area.height < LEAST_ROWS { return moves }
+    let asked: u64 = columns
+    for probe in 0..PROBES {
+        let column = (2 * probe + 1) * columns / (2 * PROBES)
+        if column == asked { continue }
+        asked = column
+        if m.distance(old, new, column_of(area, column)) is .Some(distance) {
+            for i in 0..columns { push_moves(mut moves, old, new, column_of(area, i), distance, is_sound) }
+            if moves.len() > 0 { return moves }
+        }
+    }
+    moves
+}
+
+priv fn column_of(area: Rect, i: u64) -> Rect { Rect { x: area.x + i * TILE, width: std.num.min(TILE, area.width - i * TILE), ..area } }
+
+/// Appends the parts of one column that are `distance` further down in `old`.
+priv fn push_moves(mut moves: Vec<Move>, old: Image, new: Image, column: Rect, distance: i64, is_sound: Rect -> bool) {
+    let end = column.y + column.height
+    let first = moves.len()
+    let run: u64 = 0
+    let gain: u64 = 0
+    // One step past the end, to finish the last run.
+    for y in column.y..end + 1 {
+        let from = y.to_i64() + distance
+        let fits = y < end && from >= 0 && from < old.height.to_i64() && {
+            let source = Rect { x: column.x, y: from.to_u64(), width: column.width, height: 1 }
+            new.row(column.x, y, column.width) == old.row(column.x, source.y, column.width) && is_sound(source)
+        }
+        if fits {
+            run += 1
+            if new.row(column.x, y, column.width) != old.row(column.x, y, column.width) { gain += 1 }
+            continue
+        }
+        if gain >= LEAST_ROWS {
+            let to = Rect { x: column.x, y: y - run, width: column.width, height: run }
+            add_move(mut moves, first, Move { to, y: ((y - run).to_i64() + distance).to_u64() }, distance)
+        }
+        run = 0
+        gain = 0
+    }
+}
+
+/// Adds `next` to a list in which the part of its own column starts at `first`.
+priv fn add_move(mut moves: Vec<Move>, first: u64, next: Move, distance: i64) {
+    // Neighbours that moved alike are one copy.
+    for i in 0..first {
+        let to = moves[i].to
+        if to.y == next.to.y && to.height == next.to.height && to.x + to.width == next.to.x {
+            moves[i].to.width += next.to.width
+            return
+        }
+    }
+    // Content that moves up is copied from the top down, and the other way round.
+    if distance > 0 { moves.push(next) } else { moves.insert(first, next) ?? () }
+}

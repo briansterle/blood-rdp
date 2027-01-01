@@ -15,7 +15,7 @@ test "a new tracker sends every tile once" {
     assert changed(mut t, image).len() == 0
 }
 
-test "only marked tiles that really changed are sent" {
+test "only what really changed in marked tiles is sent" {
     let image = Image.new(200, 100)
     let t = Tracker.new(200, 100)
     let _ = changed(mut t, image)
@@ -23,7 +23,8 @@ test "only marked tiles that really changed are sent" {
     assert changed(mut t, image).len() == 0
     t.mark(Rect { x: 0, y: 0, width: 200, height: 100 })
     assert !t.is_clean()
-    assert changed(mut t, image) == [Rect { x: 192, y: 64, width: 8, height: 36 }]
+    image.pixels[90 * 200 + 195] = 0xFFFF_FFFF
+    assert changed(mut t, image) == [Rect { x: 195, y: 90, width: 5, height: 10 }]
     assert t.is_clean()
 }
 

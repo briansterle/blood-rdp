@@ -1,0 +1,102 @@
+namespace rdp.codec
+
+/// A picture in which every row of every column looks different.
+priv fn page(width: u64, height: u64, seed: u64) -> Image {
+    let image = Image.new(width, height)
+    for y in 0..height {
+        for x in 0..width { image.pixels[y * width + x] = OPAQUE | (((x / 7 + 1) * (y + seed + 1) * 2654435761) >> 8 & 0xFF_FFFF).to_u32() }
+    }
+    image
+}
+
+/// `old` with the rows of `area` replaced by those `distance` further down in `source`.
+priv fn scrolled(old: Image, source: Image, area: Rect, distance: u64) -> Image {
+    let image = old.cut(Rect { x: 0, y: 0, width: old.width, height: old.height })
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width { image.pixels[y * image.width + x] = source.pixels[(y + distance) * source.width + x] }
+    }
+    image
+}
+
+priv fn whole(image: Image) -> Rect { Rect { x: 0, y: 0, width: image.width, height: image.height } }
+
+/// A tracker whose peer shows `image`.
+priv fn showing(image: Image) -> Tracker {
+    let t = Tracker.new(image.width, image.height)
+    let limit: u64 = 1000
+    while t.next(image, mut limit) is .Some(_) {}
+    t
+}
+
+/// Does what a peer is told, starting from `peer`, and returns how many pixels were sent anew.
+priv fn follow(mut peer: Image, mut t: Tracker, image: Image, rough: Rect -> bool) -> u64 {
+    t.mark(whole(image))
+    for moved in t.scroll(image, whole(image), rough) { peer.shift(moved) }
+    let sent: u64 = 0
+    let limit: u64 = 1000
+    while t.next(image, mut limit) is .Some(part) {
+        peer.match_area(part, image)
+        sent += part.width * part.height
+    }
+    sent
+}
+
+test "scrolled content is copied, and only the new rows are sent" {
+    let long = page(640, 1000, 1)
+    let area = Rect { x: 0, y: 0, width: 640, height: 480 }
+    let old = long.cut(area)
+    for distance in [1u64, 3, 40, 200] {
+        for down in [false, true] {
+            let new = long.cut(Rect { y: distance, ..area })
+            let (from, to) = if down { (new.cut(area), old.cut(area)) } else { (old.cut(area), new.cut(area)) }
+            let t = showing(from)
+            assert follow(mut from, mut t, to) { _ => false } == distance * 640
+            assert from.pixels == to.pixels
+        }
+    }
+}
+
+test "a part of the screen can scroll" {
+    let old = page(640, 480, 1)
+    let area = Rect { x: 100, y: 50, width: 400, height: 300 }
+    let new = scrolled(old, old, area, 30)
+    let t = showing(old)
+    let sent = follow(mut old, mut t, new) { _ => false }
+    assert old.pixels == new.pixels
+    assert sent < 400 * 300 / 2
+}
+
+test "what the peer has only roughly is not copied" {
+    let old = page(640, 480, 1)
+    let new = scrolled(old, page(640, 1000, 1), Rect { x: 0, y: 0, width: 640, height: 480 }, 64)
+    let t = showing(old)
+    t.mark(whole(new))
+    let moves = t.scroll(new, whole(new)) { source => source.x / 64 == 2 && source.y / 64 == 2 }
+    assert moves.len() > 0
+    for moved in moves {
+        let hit = moved.to.x < 192 && moved.to.x + moved.to.width > 128 && moved.y < 192 && moved.y + moved.to.height > 128
+        assert !hit
+    }
+}
+
+test "whatever changes, the peer ends with the same picture" {
+    for seed in 0u64..60 {
+        let old = page(330, 270, seed)
+        // Blank rows and repeated rows make distances ambiguous.
+        if seed % 3 == 0 { let _ = old.fill(Rect { x: 0, y: seed, width: 330, height: 40 }, OPAQUE) }
+        if seed % 4 == 1 { old = scrolled(old, old, Rect { x: 64, y: 20, width: 200, height: 60 }, 97) }
+        let new = scrolled(old, old, Rect { x: seed * 2, y: seed, width: 200, height: 150 }, seed % 50 + 1)
+        if seed % 2 == 0 { new = scrolled(new, old, Rect { x: 200, y: 10, width: 120, height: 100 }, 150 - seed) }
+        let t = showing(old)
+        let _ = follow(mut old, mut t, new) { area => seed % 5 == 0 && area.x / 64 == 1 }
+        assert old.pixels == new.pixels
+    }
+}
+
+test "an area of one color is recognized" {
+    let image = Image.new(20, 20)
+    assert image.plain(whole(image)) == .Some(OPAQUE)
+    image.pixels[19 * 20 + 19] = 0xFFFF_FFFF
+    assert image.plain(whole(image)) == .None
+    assert image.plain(Rect { x: 0, y: 0, width: 20, height: 19 }) == .Some(OPAQUE)
+}

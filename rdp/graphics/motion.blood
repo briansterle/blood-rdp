@@ -5,7 +5,7 @@
 namespace rdp.graphics
 
 /// Lossless bytes per millisecond one tile may cost for good.
-const ALLOWANCE: u64 = 16
+const ALLOWANCE: u64 = 32
 
 /// What a tile may cost beyond that. Opening a window must not count as motion.
 const BURST: u64 = 24 * 1024
@@ -54,6 +54,9 @@ pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64) -> bool {
     m.cells[i] = Cell { rough: true, ..c.owe(c.size, now) }
     true
 }
+
+/// Whether the client has the tile at the corner of `area` from the video codec.
+pub fn Motion.is_rough(m: Motion, area: rdp.codec.Rect) -> bool { m.cells[m.index(area)].rough }
 
 /// Notes that `tile` was sent without loss in `size` bytes.
 pub fn Motion.sharp(mut m: Motion, tile: rdp.codec.Rect, size: u64, now: u64) {
