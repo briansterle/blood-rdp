@@ -71,6 +71,14 @@ static int start(rh_encoder *e, int quantizer, int threads, bool compact) {
     layer->fFrameRate = 60;
     layer->iDLayerQp = quantizer;
     layer->iMaxSpatialBitrate = UNSPECIFIED_BIT_RATE;
+    /* `planes` holds BT.709 in the full range. A client that is not told takes dark colors for darker ones. */
+    layer->bVideoSignalTypePresent = true;
+    layer->uiVideoFormat = VF_UNDEF;
+    layer->bFullRange = true;
+    layer->bColorDescriptionPresent = true;
+    layer->uiColorPrimaries = CP_BT709;
+    layer->uiTransferCharacteristics = TRC_BT709;
+    layer->uiColorMatrix = CM_BT709;
     layer->sSliceArgument.uiSliceMode = threads > 1 ? SM_FIXEDSLCNUM_SLICE : SM_SINGLE_SLICE;
     layer->sSliceArgument.uiSliceNum = (unsigned)threads;
     if ((*e->encoder)->InitializeExt(e->encoder, &p) != 0) return -1;
