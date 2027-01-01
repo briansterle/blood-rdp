@@ -21,12 +21,16 @@ typedef struct rw_event {
 typedef struct rw_window {
     SDL_Window *window;
     /* Either the window's own surface, which shows changed pixels without touching the rest, or a
-     * renderer, which can scale. SDL allows one at a time. */
+     * renderer. SDL allows one at a time, and may replace the window to change to the other. */
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     bool direct;
     bool stale; /* the whole picture has to be drawn again */
     int width, height; /* of the desktop, in pixels */
+    SDL_Rect place;    /* where the desktop is on the surface, in pixels */
+    /* Lines scaled to the width of `place`, and for each pixel there what it is made of. */
+    uint32_t *lines;
+    struct source *columns;
     uint32_t socket_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
@@ -38,6 +42,38 @@ typedef struct rw_window {
 } rw_window;
 
 enum { WANT_DATA = 1, WANT_ROOM = 2, WANT_END = 4 };
+
+/* A pixel that lies between two others is `share` / 256 of the second one. */
+struct source { int32_t first, second; uint32_t share; };
+
+/* Where pixel `i` of `to` comes from if `from` pixels are spread over them. */
+static struct source source_of(int i, int from, int to) {
+    int64_t at = ((2 * (int64_t)i + 1) * from * 256 / to - 256) / 2; /* in 1/256 pixel */
+    if (at < 0) at = 0;
+    int32_t first = (int32_t)(at >> 8);
+    return (struct source){first, first + 1 < from ? first + 1 : first, (uint32_t)(at & 255)};
+}
+
+static inline uint32_t mix(uint32_t a, uint32_t b, uint32_t share) {
+    uint32_t rest = 256 - share;
+    return (((a & 0xFF00FF) * rest + (b & 0xFF00FF) * share) >> 8 & 0xFF00FF) |
+           (((a & 0xFF00) * rest + (b & 0xFF00) * share) >> 8 & 0xFF00);
+}
+
+/* Lets the compiler use wider registers where the processor has them. */
+#if defined(__x86_64__) && defined(__linux__)
+#define WIDE __attribute__((target_clones("avx2", "default")))
+#else
+#define WIDE
+#endif
+
+WIDE static void scale_line(uint32_t *to, const uint32_t *from, const struct source *columns, int n) {
+    for (int i = 0; i < n; i++) to[i] = mix(from[columns[i].first], from[columns[i].second], columns[i].share);
+}
+
+WIDE static void mix_lines(uint32_t *to, const uint32_t *a, const uint32_t *b, uint32_t share, int n) {
+    for (int i = 0; i < n; i++) to[i] = mix(a[i], b[i], share);
+}
 
 static int SDLCALL watch(void *data) {
     rw_window *w = data;
@@ -79,18 +115,37 @@ void rw_close(rw_window *w) {
     if (w->texture) SDL_DestroyTexture(w->texture);
     if (w->renderer) SDL_DestroyRenderer(w->renderer);
     if (w->window) SDL_DestroyWindow(w->window);
+    free(w->lines);
+    free(w->columns);
     SDL_free(w->clip);
     free(w);
     SDL_Quit();
 }
 
+/* Puts the desktop into the middle of a surface of this size, as large as it fits. */
+static bool put_in_place(rw_window *w, int width, int height) {
+    bool wide = (int64_t)width * w->height > (int64_t)height * w->width; /* wider than the desktop */
+    int64_t across = wide ? (int64_t)height * w->width / w->height : width;
+    int64_t down = wide ? height : (int64_t)width * w->height / w->width;
+    SDL_Rect r = {0, 0, across > 0 ? (int)across : 1, down > 0 ? (int)down : 1};
+    r.x = (width - r.w) / 2;
+    r.y = (height - r.h) / 2;
+    w->place = r;
+    if (r.w == w->width && r.h == w->height) return true;
+    uint32_t *lines = realloc(w->lines, (size_t)r.w * 3 * sizeof *lines);
+    if (lines) w->lines = lines;
+    struct source *columns = realloc(w->columns, (size_t)r.w * sizeof *columns);
+    if (columns) w->columns = columns;
+    if (!lines || !columns) return false;
+    for (int i = 0; i < r.w; i++) columns[i] = source_of(i, w->width, r.w);
+    return true;
+}
+
 /* Picks the way to draw that suits the window's size now. */
 static int prepare(rw_window *w) {
-    int width = 0, height = 0;
-    SDL_GetWindowSizeInPixels(w->window, &width, &height);
     const char *driver = SDL_GetCurrentVideoDriver();
     /* On X11 a surface is shared memory. Elsewhere SDL puts a texture behind it, which gains nothing. */
-    bool direct = driver && !strcmp(driver, "x11") && width == w->width && height == w->height;
+    bool direct = driver && !strcmp(driver, "x11");
     if (direct) {
         if (w->texture) SDL_DestroyTexture(w->texture);
         if (w->renderer) SDL_DestroyRenderer(w->renderer);
@@ -99,7 +154,7 @@ static int prepare(rw_window *w) {
         /* Without this, SDL draws the surface through OpenGL after all. */
         SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
         SDL_Surface *s = SDL_GetWindowSurface(w->window);
-        direct = s && SDL_BYTESPERPIXEL(s->format) == 4;
+        direct = s && SDL_BYTESPERPIXEL(s->format) == 4 && put_in_place(w, s->w, s->h);
     }
     if (!direct && !w->texture) {
         SDL_DestroyWindowSurface(w->window);
@@ -162,6 +217,49 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     return w;
 }
 
+static bool put_line(SDL_Surface *s, int x, int y, const uint32_t *from, int n) {
+    uint8_t *to = (uint8_t *)s->pixels + (size_t)y * (size_t)s->pitch + (size_t)x * 4;
+    if (s->format != SDL_PIXELFORMAT_XRGB8888)
+        return SDL_ConvertPixels(n, 1, SDL_PIXELFORMAT_XRGB8888, from, n * 4, s->format, to, s->pitch);
+    memcpy(to, from, (size_t)n * 4);
+    return true;
+}
+
+/* Draws all pixels of the surface that `r` has a share in, and makes `r` the rectangle with them. */
+static bool scale(rw_window *w, SDL_Surface *s, const uint32_t *pixels, SDL_Rect *r) {
+    const SDL_Rect *p = &w->place;
+    int left = (int)((int64_t)(r->x - 1) * p->w / w->width) - 1, right = (int)((int64_t)(r->x + r->w + 1) * p->w / w->width) + 2;
+    int top = (int)((int64_t)(r->y - 1) * p->h / w->height) - 1, bottom = (int)((int64_t)(r->y + r->h + 1) * p->h / w->height) + 2;
+    left = SDL_max(left, 0);
+    top = SDL_max(top, 0);
+    int n = SDL_min(right, p->w) - left;
+    bottom = SDL_min(bottom, p->h);
+    uint32_t *line[2] = {w->lines, w->lines + n}, *mixed = w->lines + 2 * n;
+    int have[2] = {-1, -1}; /* which lines of the desktop these are */
+    for (int y = top; y < bottom; y++) {
+        struct source from = source_of(y, w->height, p->h);
+        if (have[0] != from.first) {
+            /* Going down, the second line is often the next first one. */
+            uint32_t *other = line[0];
+            line[0] = line[1];
+            line[1] = other;
+            int known = have[0];
+            have[0] = have[1];
+            have[1] = known;
+        }
+        int need[2] = {from.first, from.second};
+        for (int i = 0; i < 2; i++) {
+            if (have[i] == need[i]) continue;
+            scale_line(line[i], pixels + (size_t)need[i] * (size_t)w->width, w->columns + left, n);
+            have[i] = need[i];
+        }
+        mix_lines(mixed, line[0], line[1], from.share, n);
+        if (!put_line(s, p->x + left, p->y + y, mixed, n)) return false;
+    }
+    *r = (SDL_Rect){p->x + left, p->y + top, n, bottom - top};
+    return true;
+}
+
 /* Shows the given rectangle of `pixels`, which is the whole desktop. */
 int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, uint32_t y, uint32_t width,
                 uint32_t height) {
@@ -170,6 +268,7 @@ int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, 
     if (w->stale) r = whole;
     if (!SDL_GetRectIntersection(&r, &whole, &r)) return 0;
     const uint32_t *from = pixels + (size_t)r.y * (size_t)w->width + r.x;
+    bool all = w->stale;
     w->stale = false;
     if (!w->direct) {
         if (!SDL_UpdateTexture(w->texture, &r, from, w->width * 4)) return -1;
@@ -178,14 +277,19 @@ int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, 
         return SDL_RenderPresent(w->renderer) ? 0 : -1;
     }
     SDL_Surface *s = SDL_GetWindowSurface(w->window);
-    if (!s || s->w < w->width || s->h < w->height) { w->stale = true; return 0; } /* a resize is on its way */
-    uint8_t *to = (uint8_t *)s->pixels + (size_t)r.y * (size_t)s->pitch + (size_t)r.x * 4;
-    /* Row by row: given several rows of equal pitch, SDL copies whole rows, past the rectangle's end. */
-    for (int row = 0; row < r.h; row++, from += w->width, to += s->pitch) {
-        if (s->format == SDL_PIXELFORMAT_XRGB8888) memcpy(to, from, (size_t)r.w * 4);
-        else if (!SDL_ConvertPixels(r.w, 1, SDL_PIXELFORMAT_XRGB8888, from, w->width * 4, s->format, to, s->pitch)) return -1;
+    const SDL_Rect *p = &w->place;
+    if (!s || s->w < p->x + p->w || s->h < p->y + p->h) { w->stale = true; return 0; } /* a resize is on its way */
+    if (all) SDL_FillSurfaceRect(s, NULL, 0); /* what is beside the desktop */
+    if (p->w != w->width || p->h != w->height) {
+        if (!scale(w, s, pixels, &r)) return -1;
+    } else {
+        for (int row = 0; row < r.h; row++, from += w->width) {
+            if (!put_line(s, p->x + r.x, p->y + r.y + row, from, r.w)) return -1;
+        }
+        r.x += p->x;
+        r.y += p->y;
     }
-    return SDL_UpdateWindowSurfaceRects(w->window, &r, 1) ? 0 : -1;
+    return (all ? SDL_UpdateWindowSurface(w->window) : SDL_UpdateWindowSurfaceRects(w->window, &r, 1)) ? 0 : -1;
 }
 
 /* Gives the pointer a shape of ARGB pixels, or the system's arrow if there are none. */
@@ -211,6 +315,19 @@ void rw_listen(rw_window *w, int32_t room) { want(w, room ? WANT_DATA | WANT_ROO
 
 static int32_t clamp(float v, int limit) { return v < 0 ? 0 : v >= (float)limit ? limit - 1 : (int32_t)v; }
 
+/* Turns a place in the window into one on the desktop. */
+static void locate(rw_window *w, float x, float y, rw_event *out) {
+    if (w->direct) {
+        float density = SDL_GetWindowPixelDensity(w->window);
+        x = (x * density - (float)w->place.x) * (float)w->width / (float)w->place.w;
+        y = (y * density - (float)w->place.y) * (float)w->height / (float)w->place.h;
+    } else {
+        SDL_RenderCoordinatesFromWindow(w->renderer, x, y, &x, &y);
+    }
+    out->x = clamp(x, w->width);
+    out->y = clamp(y, w->height);
+}
+
 static uint32_t locks(void) {
     SDL_Keymod m = SDL_GetModState();
     return ((m & SDL_KMOD_SCROLL) ? 1u : 0u) | ((m & SDL_KMOD_NUM) ? 2u : 0u) | ((m & SDL_KMOD_CAPS) ? 4u : 0u);
@@ -222,7 +339,6 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     SDL_zerop(out);
     if (!(timeout_ms < 0 ? SDL_WaitEvent(&e) : timeout_ms == 0 ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, timeout_ms)))
         return 0;
-    if (!w->direct) SDL_ConvertEventToRenderCoordinates(w->renderer, &e);
     if (e.type == w->socket_event) { out->kind = EV_SOCKET; return 1; }
     switch (e.type) {
     case SDL_EVENT_QUIT: out->kind = EV_QUIT; break;
@@ -234,16 +350,14 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         break;
     case SDL_EVENT_MOUSE_MOTION:
         out->kind = EV_MOVE;
-        out->x = clamp(e.motion.x, w->width);
-        out->y = clamp(e.motion.y, w->height);
+        locate(w, e.motion.x, e.motion.y, out);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         out->kind = EV_BUTTON;
         out->code = e.button.button;
         out->down = e.button.down;
-        out->x = clamp(e.button.x, w->width);
-        out->y = clamp(e.button.y, w->height);
+        locate(w, e.button.x, e.button.y, out);
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
         float sign = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
