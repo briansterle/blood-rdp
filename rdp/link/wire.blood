@@ -1,0 +1,186 @@
+/// The way to the other end: a TCP connection, or one to a gateway that passes the bytes on.
+namespace rdp.link
+
+/// Most bytes taken from the network in one read.
+const READ_SIZE: u64 = 256 * 1024
+
+/// How much unsent data the kernel may hold once the link no longer waits. Whatever lies there is
+/// already old when it leaves, so this trades a little CPU for always sending the newest picture.
+const MAX_UNSENT: i32 = 16 * 1024
+
+pub linear struct Wire {
+    priv fd: std.os.Fd
+    /// What the kernel has not taken yet, from `sent` on.
+    priv waiting: std.bytes.Bytes
+    priv sent: u64
+    /// The TLS that ends at the gateway, if there is one.
+    priv outer: Option<rdp.tls.Tls>
+    priv passage: Passage
+}
+
+/// What it takes to go through a gateway.
+priv struct Passage {
+    receiver: rdp.gateway.Receiver
+    /// Reused buffers, for what comes from the gateway and for what goes there.
+    sealed: std.bytes.Bytes
+    opened: Vec<u8>
+    outgoing: Vec<u8>
+    data: Vec<u8>
+    notices: Vec<str>
+}
+
+pub fn Wire.direct(move fd: std.os.Fd) -> Wire { Wire.over(move fd, .None) }
+
+fn Wire.over(move fd: std.os.Fd, move outer: Option<rdp.tls.Tls>) -> Wire {
+    let passage = Passage { receiver: rdp.gateway.Receiver.new(), sealed: std.bytes.Bytes.new(), opened: [], outgoing: [], data: [], notices: [] }
+    Wire { fd, waiting: std.bytes.Bytes.new(), sent: 0, outer, passage }
+}
+
+pub fn Wire.close(move wire: Wire) needs { std.sys.Net, rdp.tls.Sys } {
+    let Wire { fd, outer, .. } = move wire
+    if move outer is .Some(tls) { tls.close() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What the gateway has to say to the user.
+pub fn Wire.take_notices(mut wire: Wire) -> Vec<str> { std.mem.take(mut wire.passage.notices) }
+
+/// Sends `bytes`, or keeps what the network does not take.
+pub fn Wire.send(mut wire: Wire, bytes: [u8]) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    if wire.outer is .None {
+        wire.waiting.push_bytes(bytes)
+        return wire.flush()?
+    }
+    wire.passage.data.clear()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + rdp.gateway.MAX_DATA, bytes.len())
+        rdp.gateway.push_data(mut wire.passage.data, bytes[at..end], mask())
+        at = end
+    }
+    wire.send_framed()?
+}
+
+/// Sends the messages in `passage.data` to the gateway.
+priv fn Wire.send_framed(mut wire: Wire) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    if wire.outer is .Some(tls) {
+        if wire.passage.data.len() > 0 { tls.seal(wire.passage.data) catch { e => fail Error.Tls(e) } }
+        wire.passage.outgoing.clear()
+        tls.drain(mut wire.passage.outgoing)
+        wire.waiting.push_bytes(wire.passage.outgoing)
+    }
+    wire.flush()?
+}
+
+fn Wire.send_packet(mut wire: Wire, packet: rdp.gateway.Packet) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    wire.passage.data.clear()
+    rdp.gateway.push_packet(mut wire.passage.data, packet, mask())
+    wire.send_framed()?
+}
+
+priv fn mask() -> [u8; 4] needs { rdp.tls.Sys } {
+    let key: [u8; 4] = [0; 4]
+    rdp.tls.random(mut key)
+    key
+}
+
+priv fn Wire.flush(mut wire: Wire) needs { std.sys.Net } fails { Error } {
+    while wire.sent < wire.waiting.len() {
+        wire.sent += std.sys.Net.send_from(wire.fd, wire.waiting, wire.sent) catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return,
+            e => fail Error.Network(e),
+        }
+    }
+    wire.waiting.clear()
+    wire.sent = 0
+}
+
+/// Reads the socket once and appends what came from the other end to `into`. Returns whether there was
+/// anything to read. Waits for it, unless a poll said there is some or `stop_waiting` was called.
+pub fn Wire.receive(mut wire: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    if wire.outer is .None { return read_socket(wire.fd, mut into)? }
+    if !wire.hear_gateway()? { return false }
+    wire.passage.data.clear()
+    while next_packet(mut wire.passage)? is .Some(packet) { let _ = wire.obey(packet)? }
+    into.push_bytes(wire.passage.data)
+    true
+}
+
+priv fn read_socket(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { Error } {
+    let count = std.sys.Net.recv_upto(fd, mut into, READ_SIZE) catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return false,
+        e => fail Error.Network(e),
+    }
+    if count == 0 { fail Error.Closed }
+    true
+}
+
+/// Reads the socket once, and hands what the gateway said to the receiver.
+fn Wire.hear_gateway(mut wire: Wire) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    wire.passage.sealed.clear()
+    if !read_socket(wire.fd, mut wire.passage.sealed)? { return false }
+    wire.passage.opened.clear()
+    if wire.outer is .Some(tls) {
+        tls.feed(wire.passage.sealed.view_of()) catch { e => fail Error.Tls(e) }
+        let _ = open_all(tls, mut wire.passage.opened)?
+    }
+    let opened = std.mem.take(mut wire.passage.opened)
+    wire.take_in(opened)?
+    wire.passage.opened = opened
+    true
+}
+
+priv fn open_all(tls: rdp.tls.Tls, mut out: Vec<u8>) -> u64 needs { rdp.tls.Sys } fails { Error } {
+    tls.open(mut out, READ_SIZE) catch {
+        rdp.tls.TlsError.Closed => fail Error.Closed,
+        e => fail Error.Tls(e),
+    }
+}
+
+/// Unwraps `bytes` of the WebSocket, and answers where it wants an answer.
+fn Wire.take_in(mut wire: Wire, bytes: [u8]) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    wire.passage.data.clear()
+    let open = wire.passage.receiver.feed(bytes, mask(), mut wire.passage.data) catch { _ => fail Error.Gateway(.Garbled) }
+    if !open { fail Error.Closed }
+    if wire.passage.data.len() > 0 { wire.send_framed()? }
+}
+
+priv fn next_packet(mut passage: Passage) -> Option<rdp.gateway.Packet> fails { Error } {
+    passage.receiver.next(mut passage.data) catch { _ => fail Error.Gateway(.Garbled) }
+}
+
+/// Does what the gateway wants. Returns whether `packet` was an order.
+fn Wire.obey(mut wire: Wire, packet: rdp.gateway.Packet) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
+    let order = rdp.gateway.Order.of(packet) catch { _ => fail Error.Gateway(.Garbled) }
+    match order {
+        .Some(.Answer(answer)) => {
+            // What has arrived for the client stays where it is.
+            let data = std.mem.take(mut wire.passage.data)
+            wire.send_packet(answer)?
+            wire.passage.data = data
+        }
+        .Some(.Tell(text)) => wire.passage.notices.push(text),
+        .Some(.Close) => fail Error.Closed,
+        .None => return false,
+    }
+    true
+}
+
+/// Reads until `rx` starts with a whole TPKT, before TLS protects it, and returns its length.
+pub fn Wire.read_pdu(mut wire: Wire, mut rx: std.bytes.Bytes, deadline: Deadline) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error } {
+    while true {
+        match rdp.Frame.peek(rx.view_of())? {
+            .Slow { len } => return len,
+            .Fast { .. } => fail rdp.Error.Malformed { part: .Framing },
+            .Incomplete => {}
+        }
+        wire.await_data(deadline)?
+        let _ = wire.receive(mut rx)?
+    }
+    0
+}
+
+/// Waits until there is something to read.
+fn Wire.await_data(wire: Wire, deadline: Deadline) needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !wait_fd(wire.fd.borrow(), deadline.remaining_ns()?)? { fail Error.TimedOut }
+}

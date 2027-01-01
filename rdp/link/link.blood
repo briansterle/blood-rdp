@@ -1,21 +1,11 @@
 /// A TLS connection that carries whole RDP PDUs.
 namespace rdp.link
 
-/// Most plaintext taken from TLS in one read.
-const READ_SIZE: u64 = 256 * 1024
-
-/// How much unsent data the kernel may hold once the link no longer waits. Whatever lies there is
-/// already old when it leaves, so this trades a little CPU for always sending the newest picture.
-const MAX_UNSENT: i32 = 16 * 1024
-
 pub linear struct Link {
-    priv fd: std.os.Fd
+    priv wire: Wire
     priv tls: rdp.tls.Tls
     priv sealed: std.bytes.Bytes
     priv outgoing: Vec<u8>
-    /// Ciphertext the kernel has not taken yet, from `sent` on.
-    priv waiting: std.bytes.Bytes
-    priv sent: u64
     /// Received plaintext, from the first PDU not yet consumed.
     pub rx: Vec<u8>
     /// Plaintext to send with `flush`.
@@ -54,7 +44,7 @@ pub fn Deadline.within(d: Deadline, limit_ms: u64) -> Deadline needs { std.sys.C
     if d.timer.elapsed_ms() + limit_ms < d.limit_ms { Deadline.after(limit_ms) } else { d }
 }
 
-priv fn Deadline.remaining_ns(d: Deadline) -> u64 needs { std.sys.Clock } fails { Error } {
+fn Deadline.remaining_ns(d: Deadline) -> u64 needs { std.sys.Clock } fails { Error } {
     let spent = d.timer.elapsed_ms()
     if spent >= d.limit_ms { fail Error.TimedOut }
     (d.limit_ms - spent) * 1_000_000
@@ -69,24 +59,9 @@ priv fn wait_fd(fd: std.os.BorrowedFd, limit_ns: u64) -> bool needs { std.sys.Po
     count > 0
 }
 
-/// Reads plaintext until `rx` starts with a whole TPKT, and returns its length.
-pub fn read_plain_pdu(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: Deadline) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, rdp.Error } {
-    while true {
-        match rdp.Frame.peek(rx.view_of())? {
-            .Slow { len } => return len,
-            .Fast { .. } => fail rdp.Error.Malformed { part: .Framing },
-            .Incomplete => {}
-        }
-        if !wait_fd(fd.borrow(), deadline.remaining_ns()?)? { fail Error.TimedOut }
-        let count = std.sys.Net.recv(fd, mut rx) catch { e => fail Error.Network(e) }
-        if count == 0 { fail Error.Closed }
-    }
-    0
-}
-
-/// Runs the TLS handshake over `fd`, as either end.
-pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls, deadline: Deadline) -> Link needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
-    let link = Link { fd, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], waiting: std.bytes.Bytes.new(), sent: 0, rx: [], tx: [] }
+/// Runs the TLS handshake over `wire`, as either end.
+pub fn Link.secure(move wire: Wire, move tls: rdp.tls.Tls, deadline: Deadline) -> Link needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    let link = Link { wire, tls, sealed: std.bytes.Bytes.with_capacity(READ_SIZE), outgoing: [], rx: [], tx: [] }
     errdefer link.close()
     while true {
         let result = try link.tls.handshake()
@@ -94,7 +69,7 @@ pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls, deadline: Deadline
         match result {
             .Ok(true) => break,
             .Ok(false) => {
-                if !wait_fd(link.fd(), deadline.remaining_ns()?)? { fail Error.TimedOut }
+                link.wire.await_data(deadline)?
                 let _ = link.receive()?
             }
             .Err(e) => fail Error.Tls(e),
@@ -104,14 +79,35 @@ pub fn Link.secure(move fd: std.os.Fd, move tls: rdp.tls.Tls, deadline: Deadline
 }
 
 pub fn Link.close(move link: Link) needs { std.sys.Net, rdp.tls.Sys } {
-    let Link { fd, tls, .. } = move link
+    let Link { wire, tls, .. } = move link
     tls.close()
-    std.sys.Net.close_quiet(move fd)
+    wire.close()
 }
 
 pub fn Link.fingerprint(link: Link) -> [u8; 32] needs { rdp.tls.Sys } fails { Error } {
     link.tls.fingerprint() catch { e => fail Error.Tls(e) }
 }
+
+/// The certificate of the gateway in between, if there is one.
+pub fn Link.gateway_fingerprint(link: Link) -> Option<[u8; 32]> needs { rdp.tls.Sys } fails { Error } {
+    let .Some(tls) = link.wire.outer else { return .None }
+    .Some(tls.fingerprint() catch { e => fail Error.Tls(e) })
+}
+
+/// Fails unless `trust` holds for the certificate at the other end, which is meant to be `host`.
+pub fn Link.vet(link: Link, host: str, port: u16, trust: (str, str) -> Trust) needs { rdp.tls.Sys } fails { Error } {
+    let server = "$host:$port"
+    let fingerprint = std.enc.hex_str(link.fingerprint()?)
+    let trusted = match trust(server, fingerprint) {
+        .Yes => true,
+        .No => false,
+        .IfVouched => link.tls.is_vouched(host),
+    }
+    if !trusted { fail Error.Untrusted { server, fingerprint } }
+}
+
+/// What a gateway in between has to say to the user.
+pub fn Link.take_notices(mut link: Link) -> Vec<str> { link.wire.take_notices() }
 
 /// The public key in the server's certificate, which both ends see alike.
 pub fn Link.server_key(link: Link) -> Vec<u8> needs { rdp.tls.Sys } fails { Error } {
@@ -124,10 +120,10 @@ const MAX_SILENCE_S: i32 = 16
 /// Makes `receive` and `flush` return at once from now on, instead of waiting for the network. They
 /// fail if the network is gone.
 pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc, Sys } fails { Error } {
-    std.sys.Net.set_nonblocking(link.fd, true) catch { e => fail Error.Network(e) }
+    std.sys.Net.set_nonblocking(link.wire.fd, true) catch { e => fail Error.Network(e) }
     Sys.expect_answers(link.fd().raw_fd(), MAX_SILENCE_S)
     // Without this option everything still works, only later.
-    std.os.set_option(link.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
+    std.os.set_option(link.wire.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
 }
 
 /// What the system knows about a connection, from `way_shim.c`.
@@ -144,31 +140,19 @@ pub fn Link.way(link: Link) -> Option<rdp.Way> needs { Sys } {
 }
 
 /// Whether the network has yet to take data. Wait until the socket is writable, then `flush`.
-pub fn Link.is_full(link: Link) -> bool { link.waiting.len() > 0 }
+pub fn Link.is_full(link: Link) -> bool { link.wire.waiting.len() > 0 }
 
 priv fn Link.send_sealed(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.outgoing.clear()
     link.tls.drain(mut link.outgoing)
-    link.waiting.push_bytes(link.outgoing)
-    while link.sent < link.waiting.len() {
-        link.sent += std.sys.Net.send_from(link.fd, link.waiting, link.sent) catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return,
-            e => fail Error.Network(e),
-        }
-    }
-    link.waiting.clear()
-    link.sent = 0
+    link.wire.send(link.outgoing)?
 }
 
 /// Reads the socket once, and returns whether there was anything. Waits for data unless a poll said
 /// there is some or `stop_waiting` was called.
 pub fn Link.receive(mut link: Link) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.sealed.clear()
-    let count = std.sys.Net.recv_upto(link.fd, mut link.sealed, READ_SIZE) catch {
-        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return false,
-        e => fail Error.Network(e),
-    }
-    if count == 0 { fail Error.Closed }
+    if !link.wire.receive(mut link.sealed)? { return false }
     link.tls.feed(link.sealed.view_of()) catch { e => fail Error.Tls(e) }
     true
 }
@@ -190,22 +174,18 @@ pub fn Link.fill(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Erro
 /// Like `fill`, failing with `TimedOut` once `deadline` expires.
 pub fn Link.fill_within(mut link: Link, deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
     while !link.take_buffered()? {
-        if !wait_fd(link.fd(), deadline.remaining_ns()?)? { fail Error.TimedOut }
+        link.wire.await_data(deadline)?
         let _ = link.receive()?
     }
 }
 
 /// Appends plaintext that needs no further reads. Returns whether there was any.
 pub fn Link.take_buffered(mut link: Link) -> bool needs { rdp.tls.Sys } fails { Error } {
-    let count = link.tls.open(mut link.rx, READ_SIZE) catch {
-        rdp.tls.TlsError.Closed => fail Error.Closed,
-        e => fail Error.Tls(e),
-    }
-    count > 0
+    open_all(link.tls, mut link.rx)? > 0
 }
 
 /// The socket, to wait on before `fill`.
-pub fn Link.fd(link: Link) -> std.os.BorrowedFd { link.fd.borrow() }
+pub fn Link.fd(link: Link) -> std.os.BorrowedFd { link.wire.fd.borrow() }
 
 /// Waits up to `limit` for the socket to have something to read.
 pub fn Link.wait(link: Link, limit: std.time.Duration) -> bool needs { std.sys.Poll } fails { Error } { wait_fd(link.fd(), limit.ns.to_u64())? }

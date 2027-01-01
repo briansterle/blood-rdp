@@ -95,7 +95,7 @@ pub fn ServerLogin.step(move s: ServerLogin, bytes: [u8], lookup: (str, str) -> 
 }
 
 priv fn challenge_client(computer: str, nonce: [u8; 8], time: u64, move wrapping: Wrapping, negotiate: [u8], mut tx: Vec<u8>) -> ServerPhase fails { Error, rdp.Error } {
-    let flags = open_message(negotiate, 1, 12)?
+    let flags = open_message(negotiate, 1, 12, REQUIRED_FLAGS)?
     let challenge = challenge_message(flags, nonce, computer, time)
     let token = match wrapping {
         .Bare => challenge.clone(),

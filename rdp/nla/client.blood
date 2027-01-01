@@ -35,7 +35,8 @@ pub fn ClientLogin.step(move c: ClientLogin, bytes: [u8], mut tx: Vec<u8>) -> Cl
     if request.version < SAFE_VERSION { fail Error.Unsupported }
     match move phase {
         .Negotiating { negotiate } => {
-            let proof = prove(login, host, negotiate, request.token, seeds.nonce, seeds.session)?
+            let purpose = Purpose { target: "TERMSRV/$host", bindings: [0; 16], required: REQUIRED_FLAGS }
+            let proof = prove(login, purpose, negotiate, request.token, seeds.nonce, seeds.session)?
             let sending = seal_from(proof.session, .Client)
             let receiving = seal_from(proof.session, .Server)
             let bound = seal(mut sending, binding(.Client, seeds.binding, server_key))

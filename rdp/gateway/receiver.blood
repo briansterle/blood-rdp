@@ -1,0 +1,155 @@
+/// The two wrappers around what passes through a gateway: messages of a WebSocket (RFC 6455, 5.2), and in
+/// them the packets of the tunnel ([MS-TSGU] 2.2.10). Neither keeps to the borders of the other.
+namespace rdp.gateway
+
+const OP_CONTINUATION: u8 = 0
+const OP_BINARY: u8 = 2
+const OP_CLOSE: u8 = 8
+const OP_PING: u8 = 9
+const OP_PONG: u8 = 10
+
+const PACKET_DATA: u16 = 0x0A
+const PACKET_HEAD: u64 = 8
+
+/// Most bytes in one packet of data. That is also as much as TLS puts in one record.
+pub const MAX_DATA: u64 = 16 * 1024
+/// Longest packet to take. Data fills at most 64 KiB, and messages to people are short.
+const MAX_PACKET: u64 = 256 * 1024
+
+/// A packet that is for this end of the tunnel.
+@derive(Eq, Show)
+pub struct Packet { pub kind: u16, pub body: Vec<u8> }
+
+pub fn Packet.encode(packet: Packet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_head(mut out, packet.kind, packet.body.len())
+    out.push_bytes(packet.body)
+    out
+}
+
+priv fn push_head(mut out: Vec<u8>, kind: u16, body: u64) {
+    out.push_u16_le(kind)
+    out.push_u16_le(0)
+    out.push_u32_le((PACKET_HEAD + body).to_u32())
+}
+
+/// Appends one message with `payload`. `key` is random, so that no machine in between takes the message for
+/// something else.
+priv fn push_message(mut out: Vec<u8>, op: u8, payload: [u8], key: [u8; 4]) {
+    let size = payload.len()
+    out.push(0x80 | op)
+    if size < 126 {
+        out.push(0x80 | size.to_u8())
+    } else if size < 0x1_0000 {
+        out.push(0x80 | 126)
+        out.push_u16_be(size.to_u16())
+    } else {
+        out.push(0x80 | 127)
+        out.push_u64_be(size)
+    }
+    out.push_bytes(key)
+    let at = out.len()
+    out.push_bytes(payload)
+    for i in 0..size { out[at + i] = out[at + i] ^ key[i & 3] }
+}
+
+/// Appends a packet in a message of its own.
+pub fn push_packet(mut out: Vec<u8>, packet: Packet, key: [u8; 4]) { push_message(mut out, OP_BINARY, packet.encode(), key) }
+
+/// Appends up to `MAX_DATA` bytes for the server.
+pub fn push_data(mut out: Vec<u8>, data: [u8], key: [u8; 4]) {
+    let packet: Vec<u8> = Vec.with_capacity(PACKET_HEAD + 2 + data.len())
+    push_head(mut packet, PACKET_DATA, 2 + data.len())
+    packet.push_u16_le(data.len().to_u16())
+    packet.push_bytes(data)
+    push_message(mut out, OP_BINARY, packet, key)
+}
+
+/// Takes both wrappers off.
+pub struct Receiver {
+    /// Received, from `read` on not yet looked at.
+    priv raw: Vec<u8>
+    priv read: u64
+    /// Bytes still to come of the message that has begun.
+    priv message_left: u64
+    /// Parts of packets, from `taken` on not yet looked at.
+    priv packets: Vec<u8>
+    priv taken: u64
+}
+
+pub fn Receiver.new() -> Receiver { Receiver { raw: [], read: 0, message_left: 0, packets: [], taken: 0 } }
+
+/// Takes bytes as they come from the gateway, and appends what the WebSocket has to answer. `key` is random.
+/// Returns false when the gateway closes the WebSocket.
+pub fn Receiver.feed(mut r: Receiver, bytes: [u8], key: [u8; 4], mut answers: Vec<u8>) -> bool fails { rdp.Error } {
+    r.raw.consume(r.read)
+    r.read = 0
+    r.packets.consume(r.taken)
+    r.taken = 0
+    r.raw.push_bytes(bytes)
+    while true {
+        let rest = r.raw.view_of()[r.read..]
+        if r.message_left > 0 {
+            let part = std.num.min(rest.len(), r.message_left)
+            r.packets.push_bytes(rest[0..part])
+            r.read += part
+            r.message_left -= part
+            if r.message_left > 0 { return true }
+            continue
+        }
+        let .Some(head) = MessageHead.decode(rest)? else { return true }
+        match head.op {
+            OP_CONTINUATION | OP_BINARY => {
+                r.message_left = head.size
+                r.read += head.len
+            }
+            OP_CLOSE => return false,
+            OP_PING | OP_PONG => {
+                if rest.len() < head.len + head.size { return true }
+                if head.op == OP_PING { push_message(mut answers, OP_PONG, rest[head.len..head.len + head.size], key) }
+                r.read += head.len + head.size
+            }
+            _ => fail malformed(),
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct MessageHead { op: u8, size: u64, len: u64 }
+
+priv fn MessageHead.decode(bytes: [u8]) -> Option<MessageHead> fails { rdp.Error } {
+    if bytes.len() < 2 { return .None }
+    // Servers do not mask, and nothing was agreed on that would use the other bits.
+    if bytes[0] & 0x70 != 0 || bytes[1] & 0x80 != 0 { fail malformed() }
+    let op = bytes[0] & 15
+    let short = (bytes[1] & 0x7F).to_u64()
+    if op >= 8 && short > 125 { fail malformed() }
+    let wide: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if bytes.len() < 2 + wide { return .None }
+    let r = rdp.Reader.new(bytes[2..])
+    let size = if wide == 2 { r.u16_be()?.to_u64() } else if wide == 8 { r.u64_be()? } else { short }
+    if size > 0x7FFF_FFFF { fail malformed() }
+    .Some(MessageHead { op, size, len: 2 + wide })
+}
+
+/// Appends what the server has sent to `data`, up to the next packet for this end, which it returns.
+pub fn Receiver.next(mut r: Receiver, mut data: Vec<u8>) -> Option<Packet> fails { rdp.Error } {
+    while true {
+        let rest = r.packets.view_of()[r.taken..]
+        if rest.len() < PACKET_HEAD { return .None }
+        let head = rdp.Reader.new(rest)
+        let kind = head.u16_le()?
+        head.skip(2)?
+        let len = head.u32_le()?.to_u64()
+        if len < PACKET_HEAD || len > MAX_PACKET { fail malformed() }
+        if rest.len() < len { return .None }
+        let body = rest[PACKET_HEAD..len]
+        r.taken += len
+        if kind != PACKET_DATA { return .Some(Packet { kind, body: body.to_vec() }) }
+        let inner = rdp.Reader.new(body)
+        let size = inner.u16_le()?.to_u64()
+        data.push_bytes(inner.take(size)?)
+    }
+    .None
+}

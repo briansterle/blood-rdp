@@ -1,0 +1,26 @@
+/// NTLM in the headers of HTTP (RFC 4559), where gateways ask for it.
+namespace rdp.nla
+
+const SCHEME: str = "NTLM"
+
+/// The first value for `Authorization`. The server answers with a challenge.
+pub fn http_opening() -> str { "$SCHEME ${std.enc.base64_str(negotiate_message(), .Standard)}" }
+
+/// The second value, which answers `challenge` from `host`. `certificate` is the hash of the server's
+/// certificate, so that nobody in between can use the answer. `time` counts 100 ns steps since 1601. Never use
+/// the seeds twice.
+pub fn http_proof(login: Login, host: str, challenge: str, certificate: [u8], time: u64, seeds: ClientSeeds) -> str fails { Error, rdp.Error } {
+    let asked = std.enc.base64_decode_vec(challenge, .Standard) catch { _ => fail Error.Tampered }
+    let purpose = Purpose { target: "HTTP/$host", bindings: channel_bindings(certificate), required: PLAIN_FLAGS, time: .Some(time) }
+    let proof = prove(login, purpose, negotiate_message(), asked, seeds.nonce, seeds.session)?
+    "$SCHEME ${std.enc.base64_str(proof.message, .Standard)}"
+}
+
+/// The digest that stands for a TLS connection (RFC 2744, 3.11; RFC 5929, 4).
+priv fn channel_bindings(certificate: [u8]) -> [u8; 16] {
+    let text = joined([b"tls-server-end-point:", certificate])
+    let whole: Vec<u8> = Vec.filled(16, 0) // no addresses
+    whole.push_u32_le(text.len().to_u32())
+    whole.push_bytes(text)
+    std.crypto.md5(whole)
+}

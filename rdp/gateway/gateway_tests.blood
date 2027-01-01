@@ -1,0 +1,197 @@
+namespace rdp.gateway
+
+const MASK: [u8; 4] = [1, 2, 3, 4]
+
+/// What a gateway sends: a message that nobody masks.
+priv fn message(op: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [op]
+    if payload.len() < 126 { out.push(payload.len().to_u8()) } else {
+        out.push(126)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+priv fn data_packet(data: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(data.len().to_u16())
+    body.push_bytes(data)
+    Packet { kind: PACKET_DATA, body }.encode()
+}
+
+test "a request asks for a WebSocket" {
+    let out: Vec<u8> = []
+    Request { method: .OutData, host: "gate", key: [0xAB; 16], authorization: .Some("NTLM x") }.encode(mut out)
+    let text = std.text.from_utf8_lossy(out)
+    assert text.starts_with("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gate\r\n")
+    assert text.contains("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+    assert text.contains("\r\nRDG-Connection-Id: {abababab-abab-abab-abab-abababababab}\r\n")
+    assert text.contains("\r\nAuthorization: NTLM x\r\n")
+    assert !text.contains("PAA")
+    assert text.ends_with("\r\n\r\n")
+    assert basic_login("ann", "päss") == "Basic YW5uOnDDpHNz"
+}
+
+test "an answer counts once it is whole" {
+    let text = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nwww-authenticate:  NTLM TlRM==\r\nContent-Length: 3\r\n\r\nno!HTTP"
+    for n in 0..text.len() - 4 { assert Response.decode(text[0..n])? is .None }
+    let .Some(answer) = Response.decode(text)? else { fail malformed() }
+    assert answer.status == 401
+    assert answer.len == text.len() - 4
+    assert answer.challenge("ntlm") == .Some("TlRM==")
+    assert answer.challenge("Negotiate") == .Some("")
+    assert answer.challenge("Basic") is .None
+}
+
+test "a body in chunks is skipped to its end" {
+    let text = b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nA;x=y\r\n0123456789\r\n0\r\n\r\nmore"
+    for n in 0..text.len() - 4 { assert Response.decode(text[0..n])? is .None }
+    assert Response.decode(text)?.map { move r => r.len } == .Some(text.len() - 4)
+}
+
+test "after a switch of protocols the rest is not the answer's" {
+    let text = b"HTTP/1.1 101 Switching Protocols\r\nContent-Length: 9\r\n\r\n\x82\x00"
+    assert Response.decode(text)?.map { move r => r.len } == .Some(text.len() - 2)
+}
+
+test "data leaves in a masked message" {
+    let out: Vec<u8> = []
+    push_data(mut out, b"hi", MASK)
+    // FIN and binary; masked, 12 bytes; the key; then type, length, and the data after its size.
+    let plain = b"\x0A\0\0\0\x0C\0\0\0\x02\0hi"
+    assert out[0..6] == b"\x82\x8C\x01\x02\x03\x04"
+    for i in 0..plain.len() { assert out[6 + i] ^ MASK[i & 3] == plain[i] }
+    let long: Vec<u8> = []
+    let sevens: Vec<u8> = Vec.filled(MAX_DATA, 7)
+    push_data(mut long, sevens, MASK)
+    assert long[0..4] == [0x82, 0xFE, 0x40, 0x0A]
+    assert long.len() == 2 + 2 + 4 + 10 + MAX_DATA
+}
+
+/// Everything that one connection may bring: split packets, several in one message, a ping and an order.
+priv fn stream() -> Vec<u8> {
+    let packets = data_packet(b"first")
+    let nines: Vec<u8> = Vec.filled(300, 9)
+    packets.push_bytes(data_packet(nines))
+    packets.push_bytes(Packet { kind: KIND_KEEP_ALIVE, body: [] }.encode())
+    packets.push_bytes(data_packet(b"last"))
+    let out = message(0x02, packets[0..9]) // not the end of its message
+    out.push_bytes(message(0x89, b"ping"))
+    out.push_bytes(message(0x80, packets[9..200]))
+    out.push_bytes(message(0x82, packets[200..]))
+    out
+}
+
+test "data comes out whole, however the network cuts it" (seed: u64, mut tape: std.Tape) {
+    let bytes = stream()
+    let (r, data, answers, orders): (Receiver, Vec<u8>, Vec<u8>, u64) = (Receiver.new(), [], [], 0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1 + tape.pick(if tape.pick(2) == 0 { 4 } else { 400 }), bytes.len())
+        assert r.feed(bytes[at..end], MASK, mut answers)?
+        while r.next(mut data)? is .Some(packet) {
+            assert Order.of(packet)? == .Some(.Answer(Packet { kind: KIND_KEEP_ALIVE, body: [] }))
+            assert data.len() == 305
+            orders += 1
+        }
+        at = end
+    }
+    let expected = b"first".to_vec()
+    expected.resize_u8(305, 9)
+    expected.push_bytes(b"last")
+    assert data == expected
+    assert orders == 1
+    assert answers[0..2] == [0x8A, 0x84]
+}
+
+test "the gateway may close at any time" {
+    let (r, answers): (Receiver, Vec<u8>) = (Receiver.new(), [])
+    assert !r.feed(message(0x88, b"\x03\xE8"), MASK, mut answers)?
+    assert Order.of(Packet { kind: KIND_CLOSE, body: [0, 0, 0, 0] })? == .Some(.Close)
+}
+
+priv fn target(token: str) -> Target { Target { host: "desk", port: 3390, computer: "me", token: token.clone() } }
+
+/// Takes a tunnel through its steps, and returns what the client sent.
+priv fn open_with(token: str, answers: [Packet], mut notices: Vec<str>) -> Vec<Packet> fails { Error, rdp.Error } {
+    let (tunnel, greeting) = Tunnel.start(target(token))
+    let sent: Vec<Packet> = [greeting]
+    for answer in answers {
+        match tunnel.step(answer, mut notices)? {
+            .Continue { tunnel: next, send } => {
+                tunnel = next
+                sent.push(send)
+            }
+            .Open => return sent,
+        }
+    }
+    fail malformed()
+}
+
+priv fn answers() -> Vec<Packet> {
+    [
+        Packet { kind: 2, body: b"\0\0\0\0\x01\0\0\0\x02\0".to_vec() }
+        Packet { kind: 5, body: b"\0\0\0\0\0\0\x13\0\0\0\x0A\0\0\0\x08\0\0\0\x06\0B\0e\0!\0".to_vec() }
+        Packet { kind: 7, body: b"\0\0\0\0\x03\0\0\0\0\0\0\x80\0\0\0\0".to_vec() }
+        Packet { kind: 9, body: b"\0\0\0\0\x01\0\0\0\x01\0\0\0".to_vec() }
+    ]
+}
+
+test "a tunnel opens in four steps" {
+    let notices: Vec<str> = []
+    let sent = open_with("", answers(), mut notices)?
+    assert [p.kind for p in sent] == [1, 4, 6, 8]
+    assert sent[0].body == b"\x01\0\0\0\0\0".to_vec()
+    assert sent[1].body == b"\x0C\0\0\0\0\0\0\0".to_vec()
+    assert sent[2].body == b"\0\0\x06\0m\0e\0\0\0".to_vec()
+    assert sent[3].body == b"\x01\0\x3E\x0D\x03\0\x0A\0d\0e\0s\0k\0\0\0".to_vec()
+    assert notices == ["Be!"]
+    let shown = open_with("T", answers(), mut notices)?
+    assert shown[0].body == b"\x01\0\0\0\x02\0".to_vec()
+    assert shown[1].body == b"\x0C\0\0\0\x01\0\0\0\x04\0T\0\0\0".to_vec()
+}
+
+priv fn refusal(code: u32) -> Option<Error> fails { rdp.Error } {
+    let all = answers()
+    let body: Vec<u8> = []
+    body.push_u32_le(code)
+    body.push_u32_le(0)
+    all[3] = Packet { kind: 9, body }
+    let notices: Vec<str> = []
+    let _ = open_with("", all, mut notices) catch {
+        rdp.Error.Malformed { part } => fail rdp.Error.Malformed { part },
+        rdp.Error.Truncated { at } => fail rdp.Error.Truncated { at },
+        rdp.Error.Unsupported { .. } | rdp.Error.Refused(_) | rdp.Error.Unlicensed { .. } => fail malformed(),
+        e => return .Some(e),
+    }
+    .None
+}
+
+test "a gateway says why it refuses" {
+    assert refusal(0)? == .None
+    assert refusal(0x8007_59DA)? == .Some(.ServerForbidden)
+    assert refusal(0x59DD)? == .Some(.ServerUnreachable)
+    assert refusal(0x8007_0005)? == .Some(.Forbidden)
+    assert refusal(0x8000_4005)? == .Some(.Other { code: 0x8000_4005 })
+}
+
+test "nothing that a gateway sends traps" (seed: u64, mut tape: std.Tape) {
+    let bytes = if tape.pick(3) == 0 { b"HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec() } else { stream() }
+    for _ in 0..tape.pick(4) + 1 { bytes[tape.pick(bytes.len())] = tape.pick(256).to_u8() }
+    let _: Option<Option<Response>> = try Response.decode(bytes)
+    let (r, data, out): (Receiver, Vec<u8>, Vec<u8>) = (Receiver.new(), [], [])
+    let fed: Option<bool> = try r.feed(bytes, MASK, mut out)
+    if fed is .Some(_) {
+        while true {
+            let next: Option<Option<Packet>> = try r.next(mut data)
+            if !(next is .Some(.Some(_))) { break }
+        }
+    }
+    let all = answers()
+    let which = tape.pick(4)
+    if all[which].body.len() > 0 { all[which].body[tape.pick(all[which].body.len())] = tape.pick(256).to_u8() }
+    all[which].body.truncate(tape.pick(all[which].body.len() + 1))
+    let notices: Vec<str> = []
+    let _: Option<Vec<Packet>> = try open_with("", all, mut notices)
+}

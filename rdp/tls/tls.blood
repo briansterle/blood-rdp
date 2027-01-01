@@ -1,7 +1,7 @@
 /// TLS 1.2/1.3 over `tls_shim.c`.
 ///
-/// The chain is not verified: callers must check `Tls.fingerprint` against a pin before sending
-/// credentials.
+/// The chain is not verified on its own: callers must check `Tls.fingerprint` against a pin, or ask
+/// `Tls.is_vouched`, before sending credentials.
 namespace rdp.tls
 
 @derive(Copy)
@@ -20,6 +20,8 @@ pub shareable extern service Sys {
     priv fn drain(c: ConnHandle, mut out: [u8]) -> u64 = "rt_drain"
     priv fn server_key(c: ConnHandle, mut out: [u8]) -> i64 = "rt_server_key"
     priv fn fingerprint(c: ConnHandle, mut out: [u8]) -> i32 = "rt_peer_fingerprint"
+    priv fn binding_hash(c: ConnHandle, mut out: [u8]) -> i64 = "rt_binding_hash"
+    priv fn vouched(c: ConnHandle, host: [u8]) -> i32 = "rt_vouched"
     priv fn selfsigned(cn: [u8], mut cert: [u8], mut key: [u8], mut cert_len: u64, mut key_len: u64) -> i32 = "rt_selfsigned"
     priv fn random_raw(mut out: [u8]) = "rt_random"
 }
@@ -99,6 +101,18 @@ pub fn Tls.fingerprint(t: Tls) -> [u8; 32] needs { Sys } fails { TlsError } {
     if Sys.fingerprint(t.h, mut out) != 0 { fail .Broken }
     out
 }
+
+/// The hash of the server's certificate that a login can be tied to.
+pub fn Tls.binding_hash(t: Tls) -> Vec<u8> needs { Sys } fails { TlsError } {
+    let out: Vec<u8> = Vec.filled(64, 0)
+    let r = Sys.binding_hash(t.h, mut out)
+    if r < 0 { fail .Broken }
+    out.truncate(r.to_u64())
+    out
+}
+
+/// Whether an authority that this computer trusts vouches that the server is `host`. This reads a large file.
+pub fn Tls.is_vouched(t: Tls, host: str) -> bool needs { Sys } { Sys.vouched(t.h, std.bytes.of_str(host)) == 1 }
 
 pub struct Identity { pub cert: Vec<u8>, pub key: Vec<u8> }
 

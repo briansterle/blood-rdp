@@ -199,6 +199,7 @@ priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u
         rdp.desktop.Failed { reason } => gave_up(reason),
         rdp.link.Error.Network(e) => gave_up("network: $e"),
         rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
+        rdp.link.Error.Gateway(_) => {} // only clients go through one
         rdp.link.Error.TimedOut => gave_up("no login in time"),
         rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
         rdp.nla.Error.Denied(denial) => gave_up("login refused: $denial"),

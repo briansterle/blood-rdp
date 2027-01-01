@@ -28,6 +28,10 @@ pub fn Reader.u16_be(mut r: Reader) -> u16 fails { Error } {
     let .Some(v) = r.inner.u16_be() else { fail Error.Truncated { at: r.pos() } }
     v
 }
+pub fn Reader.u64_be(mut r: Reader) -> u64 fails { Error } {
+    let .Some(v) = r.inner.u64_be() else { fail Error.Truncated { at: r.pos() } }
+    v
+}
 pub fn Reader.skip(mut r: Reader, count: u64) fails { Error } {
     let .Some(_) = r.inner.skip(count) else { fail Error.Truncated { at: r.pos() } }
 }

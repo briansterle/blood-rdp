@@ -2,8 +2,8 @@
  *
  * RDP needs three things `tls.awslc` deliberately refuses: TLS 1.2 (Windows Server 2012-2019),
  * self-signed server certificates, and the peer's public key (CredSSP binds to it). So the chain
- * is NOT verified here. The caller must compare the SHA-256 fingerprint against its pin store
- * before sending credentials. */
+ * is NOT verified on its own. The caller must compare the SHA-256 fingerprint against its pin store,
+ * or ask `rt_vouched`, before sending credentials. */
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -21,6 +21,7 @@
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
 enum { RT_ERR = -1, RT_CLOSED = -2, RT_SPACE = -3 };
 
@@ -171,6 +172,53 @@ int32_t rt_peer_fingerprint(rt_conn *c, uint8_t *p, size_t n) {
     int ok = X509_digest(x, EVP_sha256(), p, &len);
     X509_free(x);
     return ok ? 0 : RT_ERR;
+}
+
+/* The hash that stands for the server's certificate in a login (RFC 5929, 4.1), at most 64 bytes. */
+int64_t rt_binding_hash(rt_conn *c, uint8_t *p, size_t n) {
+    X509 *x = SSL_get_peer_certificate(c->ssl);
+    if (!x) return RT_ERR;
+    int digest = NID_undef, key = NID_undef;
+    OBJ_find_sigid_algs(X509_get_signature_nid(x), &digest, &key);
+    const EVP_MD *md = digest == NID_sha384 ? EVP_sha384() : digest == NID_sha512 ? EVP_sha512() : EVP_sha256();
+    unsigned len = (unsigned)EVP_MD_size(md);
+    int64_t r = n < len ? RT_SPACE : X509_digest(x, md, p, &len) ? (int64_t)len : RT_ERR;
+    X509_free(x);
+    return r;
+}
+
+/* Where systems keep the certificates of the authorities they trust. */
+static const char *const AUTHORITIES[] = {
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* Fedora */
+    "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Arch */
+    "/etc/ssl/ca-bundle.pem",                            /* SUSE */
+    "/etc/ssl/cert.pem",                                 /* Alpine, BSD, macOS */
+};
+
+/* Whether an authority that this computer trusts vouches that the server is `host`. */
+int32_t rt_vouched(rt_conn *c, const uint8_t *host, size_t hn) {
+    char name[256];
+    if (hn == 0 || hn >= sizeof name || memchr(host, 0, hn)) return 0;
+    memcpy(name, host, hn);
+    name[hn] = 0;
+    X509 *x = SSL_get_peer_certificate(c->ssl);
+    X509_STORE *store = X509_STORE_new();
+    X509_STORE_CTX *v = X509_STORE_CTX_new();
+    const char *own = getenv("SSL_CERT_FILE");
+    int ok = 0, loaded = own && store && X509_STORE_load_locations(store, own, NULL) == 1;
+    for (size_t i = 0; store && !loaded && i < sizeof AUTHORITIES / sizeof *AUTHORITIES; i++)
+        loaded = X509_STORE_load_locations(store, AUTHORITIES[i], NULL) == 1;
+    if (x && v && loaded && X509_STORE_CTX_init(v, store, x, SSL_get_peer_cert_chain(c->ssl)) == 1 &&
+        X509_STORE_CTX_set_default(v, "ssl_server") == 1) {
+        X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(v);
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, name) == 1 || X509_VERIFY_PARAM_set1_host(param, name, hn) == 1)
+            ok = X509_verify_cert(v) == 1;
+    }
+    ERR_clear_error();
+    X509_STORE_CTX_free(v);
+    X509_STORE_free(store);
+    X509_free(x);
+    return ok;
 }
 
 static int64_t bio_take(BIO *b, uint8_t *p, size_t n) {

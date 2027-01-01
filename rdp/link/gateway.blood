@@ -1,0 +1,127 @@
+/// Going through a Remote Desktop Gateway: HTTPS with a login, then a WebSocket, then a tunnel in it.
+namespace rdp.link
+
+/// A gateway to go through, and how to log in there.
+@derive(Eq)
+pub struct Gateway {
+    pub host: str
+    pub port: u16 = 443
+    pub login: rdp.nla.Login
+    /// From a web page that has checked the user. It replaces the login.
+    pub token: str = ""
+}
+
+/// What to think of a certificate.
+@derive(Copy, Eq, Show)
+pub enum Trust {
+    Yes,
+    No,
+    /// Only if an authority that this computer trusts vouches for it.
+    IfVouched,
+}
+
+/// Opens a way to `target` through `gateway`. `trust` sees `host:port` and the SHA-256 of the certificate there,
+/// in hexadecimal, before anything secret is sent.
+pub fn Wire.through(gateway: Gateway, move target: rdp.gateway.Target, deadline: Deadline, trust: (str, str) -> Trust) -> Wire needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    let link = upgraded(gateway, .OutData, deadline, trust) catch {
+        // Some proxies let only the methods pass that everybody knows.
+        Error.Gateway(.Status { code }) if code == 405 || code == 501 => upgraded(gateway, .Get, deadline, trust)?,
+        e => fail e,
+    }
+    let Link { wire, tls, rx, .. } = move link
+    let Wire { fd, outer, .. } = move wire
+    if move outer is .Some(other) { other.close() } // there is none
+    let tunneled = Wire.over(move fd, .Some(move tls))
+    errdefer tunneled.close()
+    tunneled.take_in(rx)?
+    tunneled.ask_for(target, deadline)?
+    tunneled
+}
+
+/// Connects to the gateway and turns the connection into a WebSocket.
+priv fn upgraded(gateway: Gateway, method: rdp.gateway.Method, deadline: Deadline, trust: (str, str) -> Trust) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    let Gateway { host, port, login, token } = gateway.clone()
+    let link = Link.secure(Wire.direct(dial(host, port, deadline)?), rdp.tls.Tls.client(host) catch { e => fail Error.Tls(e) }, deadline)?
+    errdefer link.close()
+    link.vet(host, port, trust)?
+    let with_token = !token.is_empty()
+    // The first request only asks what the gateway wants: some do not understand one with the wrong login.
+    let authorization: Option<str> = .None
+    // At most that, then an opening, and then a proof.
+    for _ in 0..3u64 {
+        let key: [u8; 16] = [0; 16]
+        rdp.tls.random(mut key)
+        rdp.gateway.Request { method, host: host.clone(), key, authorization: authorization.clone(), with_token }.encode(mut link.tx)
+        link.flush()?
+        let response = link.read_response(deadline)?
+        match response.status {
+            101 => return link,
+            401 if !with_token => authorization = .Some(link.answer(response, login, host, authorization)?),
+            401 => fail Error.Gateway(.LoginUnsupported),
+            403 => fail Error.Gateway(.Forbidden),
+            200 => fail Error.Gateway(.TooOld),
+            code => fail Error.Gateway(.Status { code }),
+        }
+    }
+    fail Error.Gateway(.WrongLogin)
+}
+
+priv fn Link.read_response(mut link: Link, deadline: Deadline) -> rdp.gateway.Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    while true {
+        let arrived = rdp.gateway.Response.decode(link.rx) catch { _ => fail Error.Gateway(.Garbled) }
+        if arrived is .Some(response) {
+            link.rx.consume(response.len)
+            return response
+        }
+        link.fill_within(deadline) catch {
+            Error.Closed => fail Error.Gateway(.HungUp),
+            e => fail e,
+        }
+    }
+    fail Error.Closed
+}
+
+/// What to say to a gateway that wants a login. `said` is the login that it has just heard.
+priv fn Link.answer(link: Link, response: rdp.gateway.Response, login: rdp.nla.Login, host: str, said: Option<str>) -> str needs { std.sys.Clock, rdp.tls.Sys } fails { Error } {
+    if response.challenge("NTLM") is .Some(challenge) {
+        if challenge.is_empty() {
+            if said is .Some(_) { fail Error.Gateway(.WrongLogin) }
+            return rdp.nla.http_opening()
+        }
+        let seeds = rdp.nla.ClientSeeds { nonce: [0; 8], session: [0; 16], binding: [0; 32] }
+        rdp.tls.random(mut seeds.nonce)
+        rdp.tls.random(mut seeds.session)
+        let certificate = link.tls.binding_hash() catch { e => fail Error.Tls(e) }
+        return rdp.nla.http_proof(login, host, challenge, certificate, windows_time(), seeds) catch { _ => fail Error.Gateway(.LoginUnsupported) }
+    }
+    if response.challenge("Basic") is .None { fail Error.Gateway(.LoginUnsupported) }
+    let user = if login.domain.is_empty() { login.user.clone() } else { "${login.domain}\\${login.user}" }
+    let basic = rdp.gateway.basic_login(user, login.password)
+    if said == .Some(basic.clone()) { fail Error.Gateway(.WrongLogin) }
+    basic
+}
+
+/// Asks the gateway for a way to `target`.
+priv fn Wire.ask_for(mut wire: Wire, move target: rdp.gateway.Target, deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    let (tunnel, greeting) = rdp.gateway.Tunnel.start(target)
+    wire.send_packet(greeting)?
+    while true {
+        let .Some(packet) = next_packet(mut wire.passage)? else {
+            wire.await_data(deadline)?
+            let _ = wire.hear_gateway()?
+            continue
+        }
+        if wire.obey(packet)? { continue }
+        let step = tunnel.step(packet, mut wire.passage.notices) catch {
+            rdp.Error.Truncated { .. } | rdp.Error.Malformed { .. } | rdp.Error.Unsupported { .. } | rdp.Error.Refused(_) | rdp.Error.Unlicensed { .. } => fail Error.Gateway(.Garbled),
+            e => fail Error.Gateway(e),
+        }
+        match move step {
+            .Continue { tunnel: next, send } => {
+                tunnel = next
+                wire.send_packet(send)?
+            }
+            .Open => return,
+        }
+    }
+}

@@ -59,36 +59,41 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, d
     fail rdp.link.Error.Closed
 }
 
-/// Connects to `host` before the `deadline`. `trust` sees the certificate's SHA-256 before anything
-/// secret is sent. `.Err` means that this server knows a better one: connect there with the options that
+/// Connects to `host` before the `deadline`, through a gateway if there is one. `trust` sees `host:port` and the
+/// certificate's SHA-256 in hexadecimal, of each of the two, before anything secret is sent. `.Err` means that this server knows a better one: connect there with the options that
 /// `rdp.ClientOptions.redirected` makes.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: [u8; 32] -> bool) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: (str, str) -> rdp.link.Trust) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let computer = options.data.name.clone()
     let (handover, prepared) = (options.handover.clone(), info.sealed_password.clone())
     let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
-    let fd = rdp.link.dial(host, port, deadline)?
+    let wire = match gateway {
+        .Some(between) => {
+            let target = rdp.gateway.Target { host: host.clone(), port, computer: computer.clone(), token: between.token.clone() }
+            rdp.link.Wire.through(between, target, deadline, trust)?
+        }
+        .None => rdp.link.Wire.direct(rdp.link.dial(host, port, deadline)?),
+    }
     let hello: Vec<u8> = []
     let seeds = rdp.LicenseSeeds { random: [0; 32], secret: [0; 48] }
     rdp.tls.random(mut seeds.random)
     rdp.tls.random(mut seeds.secret)
     let handshake = rdp.ClientHandshake.start(options, seeds, mut hello)
-    let (secured, security) = negotiate(fd, move handshake, hello, deadline) catch {
+    let (secured, security) = negotiate(mut wire, move handshake, hello, deadline) catch {
         e => {
-            std.sys.Net.close_quiet(move fd)
+            wire.close()
             fail e
         }
     }
     let tls = rdp.tls.Tls.client(host) catch {
         e => {
-            std.sys.Net.close_quiet(move fd)
+            wire.close()
             fail rdp.link.Error.Tls(e)
         }
     }
-    let link = rdp.link.Link.secure(move fd, move tls, deadline)?
+    let link = rdp.link.Link.secure(move wire, move tls, deadline)?
     errdefer link.close()
-    let fingerprint = link.fingerprint()?
-    if !trust(fingerprint) { fail rdp.link.Error.Untrusted { fingerprint: std.enc.hex_str(fingerprint) } }
+    link.vet(host, port, trust)?
     match security {
         .Nla => link.log_in(login, host, deadline)?,
         .Handover => link.take_over(login, handover, prepared, deadline)?,
@@ -128,10 +133,10 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
     })
 }
 
-priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8], deadline: rdp.link.Deadline) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { rdp.link.Error, rdp.Error } {
-    std.sys.Net.send(fd, hello) catch { e => fail rdp.link.Error.Network(e) }
+priv fn negotiate(mut wire: rdp.link.Wire, move handshake: rdp.ClientHandshake, hello: [u8], deadline: rdp.link.Deadline) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+    wire.send(hello)?
     let rx = std.bytes.Bytes.new()
-    let len = rdp.link.read_plain_pdu(fd, mut rx, deadline)?
+    let len = wire.read_pdu(mut rx, deadline)?
     // Nothing may follow the confirm in plaintext: it would be read as if it came after TLS.
     if len != rx.len() { fail rdp.Error.Malformed { part: .Negotiation } }
     let unused: Vec<u8> = []
@@ -380,4 +385,10 @@ pub fn Client.was_dismissed(mut c: Client) -> bool needs { std.sys.Net, rdp.tls.
 }
 
 /// SHA-256 of the server's certificate.
+/// What the gateway has to say to the user.
+pub fn Client.take_notices(mut c: Client) -> Vec<str> { c.link.take_notices() }
+
+/// The certificate of the gateway, if there is one.
+pub fn Client.gateway_fingerprint(c: Client) -> Option<[u8; 32]> needs { rdp.tls.Sys } fails { rdp.link.Error } { c.link.gateway_fingerprint()? }
+
 pub fn Client.fingerprint(c: Client) -> [u8; 32] needs { rdp.tls.Sys } fails { rdp.link.Error } { c.link.fingerprint()? }

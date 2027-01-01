@@ -1,0 +1,7 @@
+/// `rdp.profile`: the `.rdp` files in which companies hand out connections.
+Package {
+    name: "rdp.profile"
+    caps: []
+    deps: [Dep { name: "rdp" }]
+    test_caps: []
+}

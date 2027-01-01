@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "rdp" },
         Dep { name: "rdp.nla" },
+        Dep { name: "rdp.gateway" },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
     ]
     ffi: Ffi {

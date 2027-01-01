@@ -1,0 +1,126 @@
+/// What the user asks for: on the command line, and in an `.rdp` file if one is named there.
+namespace blood_rdp
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "HOST", help: "server to connect to, or an .rdp file that names one") pub host: str
+    @cli.Command(last_wins: true, value_name: "PORT", help: "server port [default: 3389]") pub port: Option<u16>
+    @cli.Command(short: "u", last_wins: true, default: "", value_name: "NAME", help: "user to log on as, may be DOMAIN\\NAME") pub user: str
+    @cli.Command(short: "d", last_wins: true, default: "", value_name: "DOMAIN", help: "the user's domain") pub domain: str
+    @cli.Command(last_wins: true, value_name: "HOST[:PORT]", help: "Remote Desktop Gateway to go through") pub gateway: Option<str>
+    @cli.Command(last_wins: true, value_name: "NAME", help: "user to log on to the gateway as, if it is another one") pub gateway_user: Option<str>
+    @cli.Command(last_wins: true, value_name: "WxH", help: "desktop size [default: 1280x720]") pub size: Option<str>
+    @cli.Command(help: "fill the screen; Ctrl+Alt+Enter leaves it and comes back") pub full_screen: bool
+    @cli.Command(last_wins: true, value_name: "TEXT", help: "what to call the window") pub title: Option<str>
+    @cli.Command(last_wins: true, value_name: "FILE", help: "save the screen as PNG and exit") pub screenshot: Option<str>
+    @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") pub settle_ms: u64
+    @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") pub timeout: u64
+    @cli.Command(last_wins: true, value_name: "SHA256", help: "accept this certificate instead of the one seen before") pub replace_pin: Option<str>
+    @cli.Command(help: "disable sound playback") pub no_sound: bool
+    @cli.Command(help: "keep the clipboards of both computers apart") pub no_clipboard: bool
+    @cli.Command(value_name: "NAME=FOLDER", help: "share a folder with the server; may be given again") pub drive: Vec<str>
+    @cli.Command(help: "let the server only read the shared folders") pub drive_read_only: bool
+    @cli.Command(help: "report in JSON on stdout, and come to the front for each line on stdin") pub managed: bool
+}
+
+/// A gateway to go through, and who to be there if not the one that logs on to the server.
+@derive(Eq, Show)
+pub struct Between { pub host: str, pub port: u16, pub user: Option<(str, str)>, pub token: str }
+
+pub struct Plan {
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub domain: str
+    pub gateway: Option<Between>
+    /// What to say first, so that a farm of servers knows where to send the client.
+    pub routing: str
+    pub size: rdp.Desktop
+    pub full_screen: bool
+    pub title: str
+    pub screenshot: Option<str>
+    pub settle_ms: u64
+    /// How long connecting may take.
+    pub limit_ms: u64
+    pub replace_pin: Option<str>
+    pub sound: bool
+    pub clipboard: bool
+    pub drive: Vec<str>
+    pub drive_read_only: bool
+    pub managed: bool
+}
+
+const RDP_PORT: u16 = 3389
+const HTTPS_PORT: u16 = 443
+
+/// Puts both together. What the command line says counts, and then what `file` says. Fails with what is wrong.
+pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
+    if file.trouble is .Some(trouble) { fail Stop { message: trouble.clone() } }
+    let from_file = is_file(cli.host)
+    let (host, port) = parse_place(if from_file { file.address } else { cli.host }, file.port ?? RDP_PORT)?
+    let (user, domain) = if cli.user.is_empty() { parse_user(file.user, file.domain) } else { parse_user(cli.user, "") }
+    let size = match cli.size {
+        .Some(text) => parse_size(text)?,
+        .None => file.size ?? rdp.Desktop { width: 1280, height: 720 },
+    }
+    let between: Option<Between> = .None
+    let place = cli.gateway ?? file.gateway
+    if !place.is_empty() {
+        let (gate, gate_port) = parse_place(place, HTTPS_PORT)?
+        let other: Option<(str, str)> = if cli.gateway_user is .Some(name) { .Some(parse_user(name, "")) } else { .None }
+        // The token is good for the gateway that the file names, and for no other to see.
+        between = .Some(Between { host: gate, port: gate_port, user: other, token: if cli.gateway is .None { file.gateway_token.clone() } else { "" } })
+    }
+    Plan {
+        title: cli.title.clone() ?? host.clone()
+        host
+        port: cli.port ?? port
+        user
+        domain: if cli.domain.is_empty() { domain } else { cli.domain.clone() }
+        gateway: between
+        routing: file.routing.clone()
+        size
+        full_screen: cli.full_screen || (file.full_screen && cli.size is .None)
+        screenshot: cli.screenshot.clone()
+        settle_ms: cli.settle_ms
+        limit_ms: cli.timeout.saturating_mul(1000)
+        replace_pin: cli.replace_pin.clone()
+        sound: file.sound && !cli.no_sound
+        clipboard: file.clipboard && !cli.no_clipboard
+        drive: cli.drive.clone()
+        drive_read_only: cli.drive_read_only
+        managed: cli.managed
+    }
+}
+
+/// Whether the user named a file and not a server.
+pub fn is_file(host: str) -> bool { host.lower().ends_with(".rdp") }
+
+/// The host and the port in `HOST`, `HOST:PORT`, `ADDRESS` of IPv6, `[ADDRESS]` or `[ADDRESS]:PORT`.
+pub fn parse_place(text: str, usual: u16) -> (str, u16) fails { Stop } {
+    let (host, port): (str, str) = match try text.rsplit_once(":") {
+        .Ok(std.text.Pair { before, after }) if !after.contains("]") && (!before.contains(":") || before.ends_with("]")) => (before.clone(), after.clone()),
+        _ => (text.clone(), ""),
+    }
+    let number = if port.is_empty() { usual.to_u64() } else { std.num.parse_u64(port) ?? 0 }
+    let name = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+    if name.is_empty() || number == 0 || number > 65535 { fail Stop { message: "\"$text\" is no HOST or HOST:PORT" } }
+    (name, number.to_u16())
+}
+
+/// The name and the domain in `DOMAIN\NAME`, or the name and `domain`.
+pub fn parse_user(text: str, domain: str) -> (str, str) {
+    match try text.split_once("\\") {
+        .Ok(std.text.Pair { before, after }) => (after.clone(), before.clone()),
+        .Err(_) => (text.clone(), domain.clone()),
+    }
+}
+
+pub fn parse_size(text: str) -> rdp.Desktop fails { Stop } {
+    let parts = text.split("x")
+    let sides = [(std.num.parse_u64(part) ?? 0).to_u32() for part in parts]
+    if sides.len() != 2 || sides[0] < 200 || sides[1] < 200 || sides[0] > 8192 || sides[1] > 8192 {
+        fail Stop { message: "--size must be WIDTHxHEIGHT, each 200 to 8192" }
+    }
+    rdp.Desktop { width: sides[0].to_u16(), height: sides[1].to_u16() }
+}

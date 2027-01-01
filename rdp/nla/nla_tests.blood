@@ -6,6 +6,8 @@ priv fn seeds() -> ClientSeeds { ClientSeeds { nonce: [0xAA; 8], session: [0x55;
 priv fn ann() -> Login { Login { user: "ann", domain: "HOME", password: "pässword" } }
 priv fn accounts(user: str, _domain: str) -> Option<NtHash> { if user == "ann" { .Some(NtHash.of("pässword")) } else { .None } }
 
+priv fn desk() -> Purpose { Purpose { target: "TERMSRV/desk", bindings: [0; 16], required: REQUIRED_FLAGS } }
+
 /// Runs a login between both halves. The client connects to a server that owns `client_sees`.
 priv fn log_in(login: Login, client_sees: [u8]) -> Login fails { Error, rdp.Error } {
     let up: Vec<u8> = []
@@ -118,7 +120,7 @@ test "servers without the 2018 CredSSP fix are refused before anything secret is
 test "a changed message breaks the proof" {
     let negotiate = negotiate_message()
     let challenge = challenge_message(CLIENT_FLAGS, [9; 8], "DESK", 1)
-    let proof = prove(ann(), "desk", negotiate, challenge, [1; 8], [2; 16])?
+    let proof = prove(ann(), desk(), negotiate, challenge, [1; 8], [2; 16])?
     let claim = decode_proof(proof.message)?
     let hash = NtHash.of("pässword")
     assert verify(claim, hash, negotiate, challenge, [9; 8], proof.message)? == [2; 16]
@@ -152,7 +154,7 @@ test "requests survive a round trip" {
 test "no login step traps on a damaged message" (seed: u64, mut tape: std.Tape) {
     let negotiate = negotiate_message()
     let challenge = challenge_message(CLIENT_FLAGS, [9; 8], "DESK", 1)
-    let proof = prove(ann(), "desk", negotiate, challenge, [1; 8], [2; 16])?.message
+    let proof = prove(ann(), desk(), negotiate, challenge, [1; 8], [2; 16])?.message
     let request: Vec<u8> = []
     encode_request(Request { token: negotiate.clone(), binding: [1, 2, 3], nonce: [4] }, mut request)
     let login = encode_login(ann())
@@ -163,7 +165,7 @@ test "no login step traps on a damaged message" (seed: u64, mut tape: std.Tape) 
         let tx: Vec<u8> = []
         let _: Option<Request> = try decode_request(damaged)
         let _: Option<Login> = try decode_login(damaged)
-        let _: Option<Challenge> = try decode_challenge(damaged)
+        let _: Option<Challenge> = try decode_challenge(damaged, REQUIRED_FLAGS)
         let _: Option<Token> = try decode_token(damaged)
         let claim: Option<Claim> = try decode_proof(damaged)
         if claim is .Some(claim) { let _: Option<[u8; 16]> = try verify(claim, NtHash.of(""), negotiate, challenge, [9; 8], damaged) }

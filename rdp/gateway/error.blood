@@ -1,0 +1,43 @@
+namespace rdp.gateway
+
+/// Why a gateway does not let the client through.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    WrongLogin,
+    /// It wants a login that only a certain program can make, such as Kerberos or a token from a web page.
+    LoginUnsupported,
+    /// The token was wrong or is too old.
+    TokenRefused,
+    /// This user or computer may not use the gateway.
+    Forbidden,
+    /// This user may not go to that server from here.
+    ServerForbidden,
+    ServerUnreachable,
+    Full,
+    /// It does not speak WebSocket, or something in between does not.
+    TooOld,
+    /// It ended the connection without a reason.
+    HungUp,
+    /// It broke the protocol.
+    Garbled,
+    /// Any other HTTP status.
+    Status { code: u16 },
+    /// Any other HRESULT or Windows error.
+    Other { code: u32 },
+}
+
+/// The error behind the code in an answer, or `.None` for success.
+priv fn error_from(code: u32) -> Option<Error> {
+    if code & 0xFFFF_0000 == 0x8007_0000 { return error_from(code & 0xFFFF) }
+    match code {
+        0 => .None,
+        0x0005 | 0x59DB | 0x59ED => .Some(.Forbidden),
+        0x59DA => .Some(.ServerForbidden),
+        0x59DD => .Some(.ServerUnreachable),
+        0x59E6 => .Some(.Full),
+        0x59E9 | 0x59F9 => .Some(.LoginUnsupported),
+        0x59F7 | 0x59F8 => .Some(.TokenRefused),
+        0x8009_030C => .Some(.WrongLogin),
+        _ => .Some(.Other { code }),
+    }
+}

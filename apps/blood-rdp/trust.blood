@@ -11,6 +11,16 @@ pub fn pinned(text: str, server: str) -> Option<str> {
     .None
 }
 
+/// What to think of a server that now has the certificate `shown`. `accepted` is one that the user agreed to. A
+/// new one is no surprise where an authority vouches for it, as those last only weeks.
+pub fn judge(pin: Option<str>, accepted: Option<str>, shown: str) -> rdp.link.Trust {
+    if accepted is .Some(agreed) && agreed == shown { return .Yes }
+    match pin {
+        .Some(known) => if known == shown { .Yes } else { .IfVouched },
+        .None => if accepted is .None { .Yes } else { .IfVouched },
+    }
+}
+
 /// Where the pins live, or `.None` if the user has no home folder.
 pub fn pins_folder() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(config) { return .Some("$config/blood-rdp") }

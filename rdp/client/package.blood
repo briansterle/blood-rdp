@@ -8,6 +8,7 @@ Package {
         Dep { name: "rdp.graphics" },
         Dep { name: "rdp.h264", allow_ffi: true },
         Dep { name: "rdp.nla" },
+        Dep { name: "rdp.gateway" },
         Dep { name: "rdp.link", allow_ffi: true, caps: [.Net, .Random] },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
     ]

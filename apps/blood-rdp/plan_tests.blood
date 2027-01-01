@@ -1,0 +1,53 @@
+namespace blood_rdp
+
+const FILE: str = "full address:s:desk:3390\nusername:s:CORP\\ann\ngatewayhostname:s:gate\ngatewayusagemethod:i:1\ngatewayaccesstoken:s:T\ndesktopwidth:i:1600\ndesktopheight:i:900\nscreen mode id:i:2\naudiomode:i:2\nloadbalanceinfo:s:farm\ndomain:s:IGNORED\n"
+
+priv fn plan(words: [str]) -> Plan fails { Stop } {
+    let args: Cli = cli.parse_versioned<Cli>("blood-rdp", "", words.to_vec()) catch { _ => fail Stop { message: "usage" } }
+    Plan.of(args, rdp.profile.Profile.parse(std.bytes.of_str(if is_file(args.host) { FILE } else { "" })))?
+}
+
+test "a name alone is enough" {
+    let p = plan(["desk"])?
+    assert (p.host, p.port, p.title) == ("desk", 3389, "desk")
+    assert p.size == rdp.Desktop { width: 1280, height: 720 }
+    assert p.sound && p.clipboard && !p.full_screen
+    assert p.gateway == .None
+}
+
+test "a file fills in what the command line leaves open" {
+    let p = plan(["work.RDP"])?
+    assert (p.host, p.port) == ("desk", 3390)
+    assert (p.user, p.domain) == ("ann", "CORP")
+    assert p.gateway == .Some(Between { host: "gate", port: 443, user: .None, token: "T" })
+    assert p.routing == "farm"
+    assert p.size == rdp.Desktop { width: 1600, height: 900 }
+    assert p.full_screen && !p.sound && p.clipboard
+}
+
+test "the command line wins over the file" {
+    let p = plan(["work.rdp", "-u", "bob", "--port", "1", "--size", "800x600", "--gateway", "other:8443", "--gateway-user", "G\\eve", "--no-clipboard"])?
+    assert (p.user, p.domain) == ("bob", "")
+    assert p.port == 1
+    assert p.size == rdp.Desktop { width: 800, height: 600 }
+    assert !p.full_screen && !p.clipboard
+    // The token stays with the gateway it was made for.
+    assert p.gateway == .Some(Between { host: "other", port: 8443, user: .Some(("eve", "G")), token: "" })
+}
+
+test "places may hold IPv6 addresses" {
+    assert parse_place("desk", 5)? == ("desk", 5)
+    assert parse_place("desk:33", 5)? == ("desk", 33)
+    assert parse_place("fe80::1", 5)? == ("fe80::1", 5)
+    assert parse_place("[fe80::1]", 5)? == ("fe80::1", 5)
+    assert parse_place("[fe80::1]:33", 5)? == ("fe80::1", 33)
+    for wrong in ["", ":33", "desk:0", "desk:x", "desk:70000"] { assert (try parse_place(wrong, 5)) is .Err(_) }
+}
+
+test "a new certificate needs a reason" {
+    assert judge(.None, .None, "a") == .Yes
+    assert judge(.Some("a"), .None, "a") == .Yes
+    assert judge(.Some("a"), .None, "b") == .IfVouched
+    assert judge(.Some("a"), .Some("b"), "b") == .Yes
+    assert judge(.None, .Some("b"), "a") == .IfVouched
+}

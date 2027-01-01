@@ -8,6 +8,9 @@ const SIGNATURE: [u8; 8] = [0x4E, 0x54, 0x4C, 0x4D, 0x53, 0x53, 0x50, 0]
 const CLIENT_FLAGS: u32 = 0xE208_8235
 /// What neither side may leave out.
 const REQUIRED_FLAGS: u32 = 0x6008_0231
+/// The same where NTLM protects nothing that follows: Unicode, NTLM, extended session security.
+const PLAIN_FLAGS: u32 = 0x0008_0201
+const KEY_EXCHANGE: u32 = 0x4000_0000
 const TARGET_INFO: u32 = 0x0080_0000
 const TARGET_IS_SERVER: u32 = 0x0002_0000
 
@@ -83,12 +86,12 @@ priv fn find_pair(info: [u8], id: u16) -> Option<Vec<u8>> fails { rdp.Error } {
 }
 
 /// Checks the header of a message and returns its flags, which sit at `flags_at`.
-priv fn open_message(message: [u8], kind: u32, flags_at: u64) -> u32 fails { Error, rdp.Error } {
+priv fn open_message(message: [u8], kind: u32, flags_at: u64, required: u32) -> u32 fails { Error, rdp.Error } {
     let r = rdp.Reader.new(message)
     if r.take(8)? != SIGNATURE || r.u32_le()? != kind { fail Error.Tampered }
     r.skip(flags_at - 12)?
     let flags = r.u32_le()?
-    if flags & REQUIRED_FLAGS != REQUIRED_FLAGS { fail Error.Unsupported }
+    if flags & required != required { fail Error.Unsupported }
     flags
 }
 
@@ -106,8 +109,8 @@ priv fn negotiate_message() -> Vec<u8> {
 /// What the server sends to be proven against.
 priv struct Challenge { flags: u32, nonce: Vec<u8>, info: Vec<u8> }
 
-priv fn decode_challenge(message: [u8]) -> Challenge fails { Error, rdp.Error } {
-    let flags = open_message(message, 2, 20)?
+priv fn decode_challenge(message: [u8], required: u32) -> Challenge fails { Error, rdp.Error } {
+    let flags = open_message(message, 2, 20, required)?
     let r = rdp.Reader.new(message)
     r.skip(24)?
     let nonce = r.take(8)?.to_vec()
@@ -148,12 +151,29 @@ priv struct Proof { message: Vec<u8>, session: [u8; 16] }
 const PROOF_HEAD: u64 = 88
 const MIC_AT: u64 = 72
 
+/// What a proof is good for.
+priv struct Purpose {
+    /// The service and the host, such as `TERMSRV/desk`.
+    target: str
+    /// Ties the proof to one TLS connection, or is zero.
+    bindings: [u8; 16]
+    /// Flags that the server must have.
+    required: u32
+    /// This computer's time, in 100 ns steps since 1601, to use if the server does not tell its own.
+    time: Option<u64> = .None
+}
+
 /// Answers `challenge`. `negotiate` and `challenge` are the earlier messages as they were sent.
-priv fn prove(login: Login, host: str, negotiate: [u8], challenge: [u8], client_nonce: [u8; 8], session: [u8; 16]) -> Proof fails { Error, rdp.Error } {
-    let server = decode_challenge(challenge)?
-    // Every server since Vista sends its time. Without it, nothing would protect this message.
-    let .Some(time) = find_pair(server.info, PAIR_TIME)? else { fail Error.Unsupported }
-    let info = answer_info(server.info, host)?
+priv fn prove(login: Login, purpose: Purpose, negotiate: [u8], challenge: [u8], client_nonce: [u8; 8], random: [u8; 16]) -> Proof fails { Error, rdp.Error } {
+    let server = decode_challenge(challenge, purpose.required)?
+    let told = find_pair(server.info, PAIR_TIME)?
+    let time: Vec<u8> = []
+    if told is .Some(stamp) { time.push_bytes(stamp) } else {
+        // Every server since Vista sends its time. Without it, nothing would protect this message.
+        let .Some(own) = purpose.time else { fail Error.Unsupported }
+        time.push_u64_le(own)
+    }
+    let info = answer_info(server.info, purpose)?
     let blob: Vec<u8> = []
     blob.push_bytes([1, 1, 0, 0, 0, 0, 0, 0])
     blob.push_bytes(time)
@@ -164,8 +184,11 @@ priv fn prove(login: Login, host: str, negotiate: [u8], challenge: [u8], client_
     let key = user_key(NtHash.of(login.password), login.user, login.domain)
     let signature = hmac_md5(key, joined([server.nonce, blob]))
     let response = joined([signature, blob])
-    let wrapped = session.to_vec()
-    let stream = rdp.Rc4.new(hmac_md5(key, signature))
+    let base = hmac_md5(key, signature)
+    let exchange = server.flags & KEY_EXCHANGE != 0
+    let session = if exchange { random } else { base }
+    let wrapped = if exchange { random.to_vec() } else { [] }
+    let stream = rdp.Rc4.new(base)
     stream.apply(mut wrapped)
 
     let domain: Vec<u8> = []
@@ -191,7 +214,7 @@ priv fn prove(login: Login, host: str, negotiate: [u8], challenge: [u8], client_
 }
 
 /// The server's target information, with what the client adds to it.
-priv fn answer_info(info: [u8], host: str) -> Vec<u8> fails { rdp.Error } {
+priv fn answer_info(info: [u8], purpose: Purpose) -> Vec<u8> fails { rdp.Error } {
     let out: Vec<u8> = []
     let r = rdp.Reader.new(info)
     while true {
@@ -202,9 +225,9 @@ priv fn answer_info(info: [u8], host: str) -> Vec<u8> fails { rdp.Error } {
         if id != PAIR_FLAGS && id != PAIR_TARGET && id != PAIR_BINDINGS { push_pair(mut out, id, value) }
     }
     push_pair(mut out, PAIR_FLAGS, [2, 0, 0, 0]) // the proof carries a check over all three messages
-    push_pair(mut out, PAIR_BINDINGS, [0; 16])
+    push_pair(mut out, PAIR_BINDINGS, purpose.bindings)
     let target: Vec<u8> = []
-    rdp.push_utf16(mut target, "TERMSRV/$host")
+    rdp.push_utf16(mut target, purpose.target)
     push_pair(mut out, PAIR_TARGET, target)
     push_pair(mut out, PAIR_END, [])
     out
@@ -214,7 +237,7 @@ priv fn answer_info(info: [u8], host: str) -> Vec<u8> fails { rdp.Error } {
 priv struct Claim { user: str, domain: str, response: Vec<u8>, wrapped: Vec<u8>, check: Vec<u8> }
 
 priv fn decode_proof(message: [u8]) -> Claim fails { Error, rdp.Error } {
-    let _ = open_message(message, 3, 60)?
+    let _ = open_message(message, 3, 60, REQUIRED_FLAGS)?
     if message.len() < PROOF_HEAD { fail Error.Unsupported }
     Claim {
         user: rdp.utf16_to_str(field(message, 36)?)

@@ -1,0 +1,43 @@
+namespace rdp.profile
+
+const TEXT: str = "screen mode id:i:1\r\nfull address:s:desk.corp.example\r\nserver port:i:3390\r\nusername:s:CORP\\ann\r\ngatewayhostname:s:gate.corp.example:8443\r\ngatewayusagemethod:i:1\r\ngatewayaccesstoken:s:abc.def:g\r\nloadbalanceinfo:s:tsv://MS Terminal Services Plugin.1.Farm\r\ndesktopwidth:i:1600\r\ndesktopheight:i:900\r\naudiomode:i:2\r\nredirectclipboard:i:0\r\ndrivestoredirect:s:*\r\nnonsense\r\nhalf:x\r\n"
+
+test "a file says where to go and how" {
+    let p = Profile.parse(std.bytes.of_str(TEXT))
+    assert p.address == "desk.corp.example"
+    assert p.port == .Some(3390)
+    assert p.user == "CORP\\ann"
+    assert p.gateway == "gate.corp.example:8443"
+    assert p.gateway_token == "abc.def:g"
+    assert p.routing == "tsv://MS Terminal Services Plugin.1.Farm"
+    assert p.size == .Some(rdp.Desktop { width: 1600, height: 900 })
+    assert !p.full_screen && !p.sound && !p.clipboard
+    assert p.trouble == .None
+}
+
+test "the encodings of Windows and of others are read alike" {
+    let wide: Vec<u8> = [0xFF, 0xFE]
+    rdp.push_utf16(mut wide, TEXT)
+    let marked: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    marked.push_str(TEXT)
+    let expected = Profile.parse(std.bytes.of_str(TEXT))
+    assert Profile.parse(wide) == expected
+    assert Profile.parse(wide.view_of()[2..]) == expected
+    assert Profile.parse(marked) == expected
+}
+
+test "a gateway that the file does not use is left out" {
+    let p = Profile.parse(b"full address:s:a\nalternate full address:s:b:3391\ngatewayhostname:s:g\ngatewayaccesstoken:s:t\ngatewayusagemethod:i:4\nscreen mode id:i:2\nremoteapplicationmode:i:1")
+    assert p.address == "b:3391"
+    assert p.gateway == ""
+    assert p.gateway_token == ""
+    assert p.full_screen && p.sound && p.clipboard
+    assert p.trouble is .Some(_)
+}
+
+test "no file traps" (seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = std.bytes.of_str(TEXT)
+    for _ in 0..tape.pick(20) + 1 { bytes[tape.pick(bytes.len())] = tape.pick(256).to_u8() }
+    bytes.truncate(tape.pick(bytes.len()))
+    let _ = Profile.parse(bytes)
+}

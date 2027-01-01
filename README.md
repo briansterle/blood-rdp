@@ -37,14 +37,26 @@ Client
 ------
 
     blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
-              [--no-sound]
+              [--no-sound] [--no-clipboard]
+    blood-rdp FILE.rdp
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
 password it logs in with network level authentication, without one over plain TLS,
 where some servers ask on their own screen. It remembers the certificate of each
 server on the first connection and refuses to connect if it changes, unless
---replace-pin names the new one. The certificates are kept in
-~/.config/blood-rdp/known_hosts.
+--replace-pin names the new one or an authority that your computer trusts vouches
+for it. The certificates are kept in ~/.config/blood-rdp/known_hosts.
+
+An .rdp file may name the server, the user, a gateway and the size. Options on the
+command line count more. Folders are never shared because a file says so.
+
+    blood-rdp HOST -u NAME --gateway HOST[:PORT] [--gateway-user NAME]
+
+goes through a Remote Desktop Gateway, with the same login or with another one, for
+which it asks or takes the password from BLOOD_RDP_GATEWAY_PASSWORD. The gateway has
+to support WebSocket, and NTLM, Basic or a token from its web page, which comes in an
+.rdp file or in BLOOD_RDP_GATEWAY_TOKEN. This has been tried with rdpgw, not yet with
+the gateway of Windows.
 
 Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
 server, also those that your own desktop would act on, such as Alt+Tab.

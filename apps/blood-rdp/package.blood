@@ -10,6 +10,8 @@ Package {
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
         Dep { name: "rdp.nla" },
         Dep { name: "rdp.link", allow_ffi: true, caps: [.Net, .Random] },
+        Dep { name: "rdp.gateway" },
+        Dep { name: "rdp.profile" },
         Dep { name: "rdp.report" },
         Dep { name: "rdp.client", allow_ffi: true, caps: [.Net, .Random] },
         Dep { name: "rdp.drive", allow_ffi: true },

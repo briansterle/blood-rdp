@@ -1,0 +1,143 @@
+/// How a client asks a gateway for a way to a server ([MS-TSGU] 3.3.5.2): it greets, opens a tunnel, says who it
+/// is and names the server.
+namespace rdp.gateway
+
+/// Where to go, and for whom.
+@derive(Eq, Show)
+pub struct Target {
+    pub host: str
+    pub port: u16
+    /// This computer's name.
+    pub computer: str
+    /// From a web page that has checked the user, or empty after a login over HTTP.
+    pub token: str = ""
+}
+
+@derive(Copy)
+priv enum TunnelPhase { Greeting, Opening, Authorizing, Connecting }
+
+pub struct Tunnel { priv target: Target, priv phase: TunnelPhase }
+
+pub enum TunnelStep {
+    Continue { tunnel: Tunnel, send: Packet },
+    /// From now on, data goes to the server and comes from it.
+    Open,
+}
+
+const KIND_HANDSHAKE: u16 = 1
+const KIND_TUNNEL: u16 = 4
+const KIND_AUTHORIZATION: u16 = 6
+const KIND_CHANNEL: u16 = 8
+const KIND_SERVICE_MESSAGE: u16 = 0x0B
+const KIND_KEEP_ALIVE: u16 = 0x0D
+const KIND_CLOSE: u16 = 0x10
+
+const WITH_TOKEN: u16 = 2
+/// The client can show a message that the user is to agree to, and messages later on.
+const CAPABILITIES: u32 = 4 | 8
+
+/// Starts to ask for a way to `target`. Send the packet.
+pub fn Tunnel.start(move target: Target) -> (Tunnel, Packet) {
+    let body: Vec<u8> = []
+    body.push(1) // version 1.0
+    body.push(0)
+    body.push_u16_le(0)
+    body.push_u16_le(if target.token.is_empty() { 0 } else { WITH_TOKEN })
+    (Tunnel { target, phase: .Greeting }, Packet { kind: KIND_HANDSHAKE, body })
+}
+
+/// Consumes one packet that is no `Order`. Messages for the user are appended to `notices`.
+pub fn Tunnel.step(move t: Tunnel, packet: Packet, mut notices: Vec<str>) -> TunnelStep fails { Error, rdp.Error } {
+    let Tunnel { target, phase } = move t
+    let r = rdp.Reader.new(packet.body)
+    let body: Vec<u8> = []
+    match move phase {
+        .Greeting => {
+            expect(packet, KIND_HANDSHAKE)?
+            refuse(r.u32_le()?)?
+            body.push_u32_le(CAPABILITIES)
+            body.push_u16_le(if target.token.is_empty() { 0 } else { 1 })
+            body.push_u16_le(0)
+            if !target.token.is_empty() { push_text(mut body, target.token) }
+            .Continue { tunnel: Tunnel { target, phase: .Opening }, send: Packet { kind: KIND_TUNNEL, body } }
+        }
+        .Opening => {
+            expect(packet, KIND_TUNNEL)?
+            r.skip(2)?
+            refuse(r.u32_le()?)?
+            let fields = r.u16_le()?
+            r.skip(2)?
+            if fields & 0x01 != 0 { r.skip(4)? } // the tunnel's number
+            if fields & 0x02 != 0 { r.skip(4)? } // what the gateway can do
+            if fields & 0x04 != 0 {
+                // It would like to know how healthy this computer is. Nothing obliges the client to tell.
+                r.skip(20)?
+                let _ = read_text(mut r)?
+            }
+            if fields & 0x10 != 0 { notices.push(read_text(mut r)?) }
+            body.push_u16_le(0)
+            push_text(mut body, target.computer)
+            .Continue { tunnel: Tunnel { target, phase: .Authorizing }, send: Packet { kind: KIND_AUTHORIZATION, body } }
+        }
+        .Authorizing => {
+            expect(packet, KIND_AUTHORIZATION)?
+            refuse(r.u32_le()?)?
+            for field in [1u8, 0] { body.push(field) } // one name, no others to try
+            body.push_u16_le(target.port)
+            body.push_u16_le(3) // RDP
+            push_text(mut body, target.host)
+            .Continue { tunnel: Tunnel { target, phase: .Connecting }, send: Packet { kind: KIND_CHANNEL, body } }
+        }
+        .Connecting => {
+            expect(packet, KIND_CHANNEL)?
+            refuse(r.u32_le()?)?
+            .Open
+        }
+    }
+}
+
+/// An answer's kind follows that of its question.
+priv fn expect(packet: Packet, question: u16) fails { rdp.Error } {
+    if packet.kind != question + 1 { fail malformed() }
+}
+
+priv fn refuse(code: u32) fails { Error } {
+    if error_from(code) is .Some(error) { fail error }
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    let wide: Vec<u8> = []
+    rdp.push_utf16(mut wide, text)
+    wide.push_u16_le(0)
+    out.push_u16_le(wide.len().to_u16())
+    out.push_bytes(wide)
+}
+
+priv fn read_text(mut r: rdp.Reader) -> str fails { rdp.Error } {
+    let size = r.u16_le()?.to_u64()
+    rdp.utf16_to_str(r.take(size)?)
+}
+
+/// What a gateway may want at any time.
+@derive(Eq, Show)
+pub enum Order {
+    /// Send this back.
+    Answer(Packet),
+    /// Something for the user to read.
+    Tell(str),
+    /// The gateway ends the connection.
+    Close,
+}
+
+/// The order in `packet`, or `.None` if it is something else.
+pub fn Order.of(packet: Packet) -> Option<Order> fails { rdp.Error } {
+    .Some(match packet.kind {
+        KIND_KEEP_ALIVE => .Answer(Packet { kind: KIND_KEEP_ALIVE, body: [] }),
+        KIND_SERVICE_MESSAGE => {
+            let r = rdp.Reader.new(packet.body)
+            .Tell(read_text(mut r)?)
+        }
+        KIND_CLOSE => .Close,
+        _ => return .None,
+    })
+}

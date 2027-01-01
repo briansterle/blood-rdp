@@ -17,6 +17,7 @@ pub enum Part {
     Update,
     Channel,
     Redirection,
+    Gateway,
 }
 
 /// Why a server turned down the offered security protocols ([MS-RDPBCGR] 2.2.1.2.2).

@@ -1,0 +1,9 @@
+/// `rdp.gateway`: the client's side of a Remote Desktop Gateway ([MS-TSGU]), which passes RDP on over HTTPS.
+///
+/// It is all without I/O. Randomness is an argument.
+Package {
+    name: "rdp.gateway"
+    caps: []
+    deps: [Dep { name: "rdp" }]
+    test_caps: []
+}

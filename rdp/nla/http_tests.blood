@@ -1,0 +1,28 @@
+namespace rdp.nla
+
+priv fn proof_for(certificate: [u8]) -> Vec<u8> fails { Error, rdp.Error } {
+    // As some gateways send it: without the server's time.
+    let nonce: [u8; 8] = [9; 8]
+    let whole = challenge_message(CLIENT_FLAGS, nonce, "GATE", 1)
+    let info: Vec<u8> = []
+    push_pair(mut info, PAIR_DNS_COMPUTER, b"G\0")
+    push_pair(mut info, PAIR_END, [])
+    let challenge = whole[0..40].to_vec()
+    push_field(mut challenge, info.len(), 48)
+    challenge.push_bytes(info)
+    let text = http_proof(Login { user: "ann", domain: "", password: "pw" }, "gate", std.enc.base64_str(challenge, .Standard), certificate, 77, ClientSeeds { nonce: [1; 8], session: [2; 16], binding: [0; 32] })?
+    let .Ok(std.text.Pair { before, after }) = try text.split_once(" ") else { fail Error.Tampered }
+    assert before == "NTLM"
+    std.enc.base64_decode_vec(after, .Standard) catch { _ => fail Error.Tampered }
+}
+
+test "a proof over HTTP names the gateway, its certificate and the time" {
+    let claim = decode_proof(proof_for(b"hash")?)?
+    assert claim.user == "ann"
+    let blob = claim.response.view_of()[16..]
+    assert blob[8..16] == [77, 0, 0, 0, 0, 0, 0, 0]
+    let .Some(name) = find_pair(blob[28..], PAIR_TARGET)? else { fail Error.Tampered }
+    assert rdp.utf16_to_str(name) == "HTTP/gate"
+    assert find_pair(blob[28..], PAIR_BINDINGS)? == .Some(channel_bindings(b"hash").to_vec())
+    assert channel_bindings(b"hash") != channel_bindings(b"hasH")
+}

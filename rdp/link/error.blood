@@ -8,8 +8,10 @@ pub enum Error {
     Closed,
     Network(std.sys.IoError),
     Tls(rdp.tls.TlsError),
-    /// The peer's certificate is not the one pinned for it.
-    Untrusted { fingerprint: str },
+    /// The certificate of `server`, which is `host:port`, is not one to trust.
+    Untrusted { server: str, fingerprint: str },
+    /// The gateway on the way does not let the client through.
+    Gateway(rdp.gateway.Error),
     /// Connecting or completing the handshake took too long.
     TimedOut,
 }
