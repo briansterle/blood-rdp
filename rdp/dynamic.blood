@@ -110,6 +110,12 @@ pub fn push_dynamic_open(mut out: Vec<u8>, channel: u32, name: str) {
     out.push_byte(0)
 }
 
+/// Appends a request to close `channel`.
+pub fn push_dynamic_close(mut out: Vec<u8>, channel: u32) {
+    out.push_byte(0x40 | size_code(channel))
+    push_sized(mut out, channel)
+}
+
 /// Appends whole PDUs that carry `message` on the dynamic `channel` inside the static channel `via`.
 pub fn push_dynamic(mut out: Vec<u8>, from: Sender, via: ChannelId, channel: u32, message: [u8]) {
     let total = message.len()

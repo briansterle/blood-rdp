@@ -1,0 +1,40 @@
+namespace rdp.sound
+
+@derive(Copy)
+@repr(transparent)
+priv struct MicHandle { priv raw: u64 }
+
+pub shareable extern service MicSys {
+    priv fn open(owner: [u8], rate: u32, channels: u32) -> Option<MicHandle> = "rmic_open"
+    priv fn close(m: MicHandle) = "rmic_close"
+    priv fn fd(m: MicHandle) -> i32 = "rmic_fd"
+    priv fn failed(m: MicHandle) -> i32 = "rmic_failed"
+    priv fn recording(m: MicHandle) -> i32 = "rmic_recording"
+    priv fn write(m: MicHandle, pcm: [u8]) = "rmic_write"
+}
+
+/// A microphone that the programs here can record from. It has no sound of its own.
+pub linear struct VirtualMic { priv handle: MicHandle }
+
+/// Adds the microphone of `owner`, which programs see a moment later. `layout` is the sampling rate and the
+/// number of channels of what you will `write`.
+pub fn VirtualMic.open(owner: str, layout: (u32, u16)) -> Option<VirtualMic> needs { MicSys } {
+    .Some(VirtualMic { handle: MicSys.open(std.bytes.of_str(owner), layout.0, layout.1.to_u32())? })
+}
+
+pub fn VirtualMic.close(move m: VirtualMic) needs { MicSys } {
+    let VirtualMic { handle } = move m
+    MicSys.close(handle)
+}
+
+/// Can be read when one of the next two has changed.
+pub fn VirtualMic.fd(m: VirtualMic) -> i32 needs { MicSys } { MicSys.fd(m.handle) }
+
+/// Whether there is no such microphone after all.
+pub fn VirtualMic.has_failed(m: VirtualMic) -> bool needs { MicSys } { MicSys.failed(m.handle) != 0 }
+
+/// Whether a program records now.
+pub fn VirtualMic.is_recording(m: VirtualMic) -> bool needs { MicSys } { MicSys.recording(m.handle) != 0 }
+
+/// Plays 16-bit samples, or drops them if too many wait already.
+pub fn VirtualMic.write(m: VirtualMic, pcm: [u8]) needs { MicSys } { MicSys.write(m.handle, pcm) }

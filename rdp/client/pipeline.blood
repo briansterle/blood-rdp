@@ -31,6 +31,12 @@ linear struct Pipeline {
     priv sound_channel: Option<u32>
     priv sound_parts: Vec<u8>
     priv sound_expected: u64
+    /// The channel of the microphone, which the user has to enable.
+    mic_enabled: bool
+    priv mic_channel: Option<u32>
+    priv mic_parts: Vec<u8>
+    priv mic_expected: u64
+    priv mic_closed: bool
 }
 
 fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
@@ -59,6 +65,11 @@ fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
         sound_channel: .None
         sound_parts: []
         sound_expected: 0
+        mic_enabled: false
+        mic_channel: .None
+        mic_parts: []
+        mic_expected: 0
+        mic_closed: false
     }
 }
 
@@ -70,8 +81,8 @@ fn Pipeline.close(move p: Pipeline) needs { rdp.h264.Sys } {
 fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.via == .Some(channel) }
 
 /// Takes what the server sent on the static channel, and draws what it says on `screen`.
-/// Any complete `AUDIO_PLAYBACK_DVC` messages are appended to `sound_out`.
-fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Vec<u8>, mut sound_out: Vec<Vec<u8>>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+/// Messages about sound and about the microphone are appended to `sound_out` and `mic_out`.
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Vec<u8>, mut sound_out: Vec<Vec<u8>>, mut mic_out: Vec<Vec<u8>>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     let .Some(message) = p.chunks.take(chunk)? else { return }
     match rdp.DynamicRequest.decode(message)? {
         .Capabilities { version } => {
@@ -84,8 +95,9 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
             let is_graphics = name == std.bytes.of_str(rdp.graphics.CHANNEL)
             let is_display = name == std.bytes.of_str(rdp.DISPLAY_CHANNEL)
             let is_sound = p.sound_enabled && name == std.bytes.of_str(rdp.SOUND_DVC_CHANNEL)
+            let is_mic = p.mic_enabled && name == std.bytes.of_str(rdp.MIC_DVC_CHANNEL)
             let answer: Vec<u8> = []
-            rdp.push_dynamic_answer(mut answer, channel, is_graphics || is_display || is_sound)
+            rdp.push_dynamic_answer(mut answer, channel, is_graphics || is_display || is_sound || is_mic)
             p.answer(answer, mut tx)
             if is_graphics {
                 p.channel = .Some(channel)
@@ -100,6 +112,10 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
                 p.sound_channel = .Some(channel)
                 p.sound_parts.clear()
                 p.sound_expected = 0
+            } else if is_mic {
+                p.mic_channel = .Some(channel)
+                p.mic_parts.clear()
+                p.mic_expected = 0
             }
         }
         .Close { channel } => {
@@ -115,6 +131,12 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
                 p.sound_channel = .None
                 p.sound_parts.clear()
                 p.sound_expected = 0
+            }
+            if p.mic_channel == .Some(channel) {
+                p.mic_channel = .None
+                p.mic_parts.clear()
+                p.mic_expected = 0
+                p.mic_closed = true
             }
         }
         .First { channel, total, data } if p.channel == .Some(channel) => {
@@ -165,6 +187,28 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
                 p.sound_expected = 0
             }
         }
+        .First { channel, total, data } if p.mic_channel == .Some(channel) => {
+            if total > rdp.MAX_MIC_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
+            p.mic_parts.clear()
+            p.mic_parts.push_bytes(data)
+            p.mic_expected = total
+            if p.mic_parts.len() == total {
+                mic_out.push(std.mem.take(mut p.mic_parts))
+                p.mic_expected = 0
+            }
+        }
+        .Data { channel, data } if p.mic_channel == .Some(channel) => {
+            if p.mic_expected == 0 {
+                mic_out.push(data.to_vec())
+                return
+            }
+            if p.mic_parts.len() + data.len() > p.mic_expected { fail rdp.Error.Malformed { part: .Channel } }
+            p.mic_parts.push_bytes(data)
+            if p.mic_parts.len() == p.mic_expected {
+                mic_out.push(std.mem.take(mut p.mic_parts))
+                p.mic_expected = 0
+            }
+        }
         .First { .. } | .Data { .. } => {} // a channel that was turned down
     }
 }
@@ -174,6 +218,18 @@ fn Pipeline.send_sound(p: Pipeline, message: [u8], mut tx: Vec<u8>) {
     if p.via is .Some(via) && p.sound_channel is .Some(channel) {
         rdp.push_dynamic(mut tx, p.from, via, channel, message)
     }
+}
+
+fn Pipeline.send_mic(p: Pipeline, message: [u8], mut tx: Vec<u8>) {
+    if p.via is .Some(via) && p.mic_channel is .Some(channel) {
+        rdp.push_dynamic(mut tx, p.from, via, channel, message)
+    }
+}
+
+fn Pipeline.take_mic_closed(mut p: Pipeline) -> bool {
+    let was = p.mic_closed
+    p.mic_closed = false
+    was
 }
 
 /// Asks the server to resize the desktop over DisplayControl, or remembers it until caps arrive.

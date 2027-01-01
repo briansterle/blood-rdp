@@ -1,6 +1,6 @@
 namespace blood_rdp
 
-const FILE: str = "full address:s:desk:3390\nusername:s:CORP\\ann\ngatewayhostname:s:gate\ngatewayusagemethod:i:1\ngatewayaccesstoken:s:T\ndesktopwidth:i:1600\ndesktopheight:i:900\nscreen mode id:i:2\naudiomode:i:2\nloadbalanceinfo:s:farm\ndomain:s:IGNORED\n"
+const FILE: str = "full address:s:desk:3390\nusername:s:CORP\\ann\ngatewayhostname:s:gate\ngatewayusagemethod:i:1\ngatewayaccesstoken:s:T\ndesktopwidth:i:1600\ndesktopheight:i:900\nscreen mode id:i:2\naudiomode:i:2\naudiocapturemode:i:1\nloadbalanceinfo:s:farm\ndomain:s:IGNORED\n"
 
 priv fn plan(words: [str]) -> Plan fails { Stop } {
     let args: Cli = cli.parse_versioned<Cli>("blood-rdp", "", words.to_vec()) catch { _ => fail Stop { message: "usage" } }
@@ -11,7 +11,7 @@ test "a name alone is enough" {
     let p = plan(["desk"])?
     assert (p.host, p.port, p.title) == ("desk", 3389, "desk")
     assert p.size == rdp.Desktop { width: 1280, height: 720 }
-    assert p.sound && p.clipboard && !p.full_screen
+    assert p.sound && !p.microphone && p.clipboard && !p.full_screen
     assert p.gateway == .None
 }
 
@@ -22,7 +22,7 @@ test "a file fills in what the command line leaves open" {
     assert p.gateway == .Some(Between { host: "gate", port: 443, user: .None, token: "T" })
     assert p.routing == "farm"
     assert p.size == rdp.Desktop { width: 1600, height: 900 }
-    assert p.full_screen && !p.sound && p.clipboard
+    assert p.full_screen && !p.sound && p.microphone && p.clipboard
 }
 
 test "the command line wins over the file" {

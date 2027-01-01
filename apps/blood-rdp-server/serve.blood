@@ -10,6 +10,7 @@ const CLIENT: std.sys.Token = std.sys.Token { raw: 1 }
 const CLIPBOARD: std.sys.Token = std.sys.Token { raw: 2 }
 const SOUND: std.sys.Token = std.sys.Token { raw: 3 }
 const FILES: std.sys.Token = std.sys.Token { raw: 4 }
+const MIC: std.sys.Token = std.sys.Token { raw: 5 }
 
 /// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
 const SOUND_CHUNK_BYTES: u64 = 3528
@@ -73,7 +74,7 @@ priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it. A screen of our `own` takes the size the client asks for.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.mount.Sys, rdp.sound.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -98,12 +99,21 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
     let begun = std.time.Timer.start()
     let sizes = rdp.desktop.Sizes.new()
     let clock = std.time.Timer.start()
+    let microphone = Microphone.new()
+    defer microphone.close()
     while true {
         events.clear()
         peer.listen(mut events)?
         if sound_hub is .Some(hub) {
-            if hub.is_ready() { peer.start_sound()? }
+            if hub.is_ready() {
+                peer.start_sound()?
+                peer.enable_mic()?
+            }
         }
+        if microphone.appear(peer) is .Some(fd) {
+            std.sys.Poll.register(mut poller, fd, MIC, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        }
+        microphone.listen(mut peer)?
         if sound_listener is .Some(sl) {
             // Drain at most two chunks per turn so neither sound nor a large picture starves the other.
             for _ in 0..2 {

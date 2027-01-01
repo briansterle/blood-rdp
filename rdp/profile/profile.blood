@@ -22,6 +22,7 @@ pub struct Profile {
     pub size: Option<rdp.Desktop> = .None
     pub full_screen: bool = false
     pub sound: bool = true
+    pub microphone: bool = false
     pub clipboard: bool = true
     pub trouble: Option<str> = .None
 }
@@ -52,6 +53,7 @@ pub fn Profile.parse(bytes: [u8]) -> Profile {
             "desktopheight" => height = number,
             "screen mode id" => p.full_screen = number == 2,
             "audiomode" => p.sound = number == 0,
+            "audiocapturemode" => p.microphone = number != 0,
             "redirectclipboard" => p.clipboard = number != 0,
             "remoteapplicationmode" => if number != 0 { p.trouble = .Some("The file wants a single program. This client shows the whole desktop.") },
             _ => {}

@@ -1,0 +1,37 @@
+namespace blood_rdp_server
+
+/// The microphone of one client. The client records only while a program here listens.
+linear struct Microphone {
+    priv device: Option<rdp.sound.VirtualMic>
+    priv has_failed: bool
+    priv is_recording: bool
+}
+
+fn Microphone.new() -> Microphone { Microphone { device: .None, has_failed: false, is_recording: false } }
+
+fn Microphone.close(move m: Microphone) needs { rdp.sound.MicSys } {
+    let Microphone { device, .. } = move m
+    if move device is .Some(one) { one.close() }
+}
+
+/// Adds the microphone once the client offers one. Returns what to wait on for it, only then.
+fn Microphone.appear(mut m: Microphone, peer: rdp.server.Peer) -> Option<i32> needs { rdp.sound.MicSys } {
+    if m.has_failed || m.device is .Some(_) { return .None }
+    let layout = peer.mic_layout()?
+    let device = rdp.sound.VirtualMic.open(peer.computer(), layout)
+    let fd: Option<i32> = if device is .Some(one) { .Some(one.fd()) } else { .None }
+    m.has_failed = fd is .None
+    if std.mem.replace(mut m.device, move device) is .Some(old) { old.close() }
+    fd
+}
+
+/// Hands on what the client recorded, and tells it when to begin and to end.
+fn Microphone.listen(mut m: Microphone, mut peer: rdp.server.Peer) needs { std.sys.Net, rdp.tls.Sys, rdp.sound.MicSys } fails { rdp.link.Error } {
+    let heard = peer.take_mic()
+    let .Some(device) = m.device else { return }
+    let is_wanted = device.is_recording() && !device.has_failed()
+    if m.is_recording { for pcm in heard { device.write(pcm) } }
+    if is_wanted == m.is_recording { return }
+    m.is_recording = is_wanted
+    if is_wanted { peer.open_mic()? } else { peer.close_mic()? }
+}

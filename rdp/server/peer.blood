@@ -79,6 +79,12 @@ pub linear struct Peer {
     priv sound_started: bool
     priv sound_compressed: bool
     priv sound_plenty_since: u64
+    priv mic: rdp.Microphone
+    /// Stays the same for the whole session, as the programs here see only one microphone.
+    priv mic_layout: Option<(u32, u16)>
+    priv mic_wanted: bool
+    priv mic_pcm: Vec<Vec<u8>>
+    priv computer: str
     /// True after Deactivate All while waiting for a non-pipeline client to reactivate.
     priv reactivating: bool
     pub session: rdp.Session
@@ -157,6 +163,11 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         sound_started: false
         sound_compressed: false
         sound_plenty_since: 0
+        mic: rdp.Microphone.new(.Server)
+        mic_layout: .None
+        mic_wanted: false
+        mic_pcm: []
+        computer: client.name.clone()
         reactivating: false
         session
         info
@@ -287,6 +298,60 @@ pub fn Peer.close_audio(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { 
     p.sound.close_stream(mut out)
     for msg in out { rdp.push_message(mut p.link.tx, p.session.sender, channel, msg) }
     if out.len() > 0 { p.link.flush()? }
+}
+
+/// Asks the client for its microphone, if it has not been asked. It agrees if its user wants to share it.
+pub fn Peer.enable_mic(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if p.pipeline.enable_mic(mut p.link.tx) { p.link.flush()? }
+}
+
+/// The sampling rate and the number of channels of the client's microphone, once it shares one.
+pub fn Peer.mic_layout(p: Peer) -> Option<(u32, u16)> { p.mic_layout }
+
+/// What the client's computer calls itself.
+pub fn Peer.computer(p: Peer) -> str { p.computer.clone() }
+
+/// Has the client record until `close_mic`.
+pub fn Peer.open_mic(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    p.mic_wanted = true
+    if p.pipeline.mic_is_open() { p.record() } else { p.pipeline.reopen_mic(mut p.link.tx) }
+    p.link.flush()?
+}
+
+/// Closes the channel, as only then a client lets go of its microphone.
+pub fn Peer.close_mic(mut p: Peer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    p.mic_wanted = false
+    p.mic.close_stream()
+    p.pipeline.close_mic(mut p.link.tx)
+    p.link.flush()?
+}
+
+/// Takes what the client has recorded, in 16-bit samples with the `mic_layout`.
+pub fn Peer.take_mic(mut p: Peer) -> Vec<Vec<u8>> { std.mem.take(mut p.mic_pcm) }
+
+/// Asks for a recording if one is wanted, once the formats are settled.
+priv fn Peer.record(mut p: Peer) {
+    let .Some(layout) = p.mic_layout else { return }
+    if !p.mic_wanted || p.mic.is_open() { return }
+    let out: Vec<Vec<u8>> = []
+    if p.mic.open_stream(layout, p.sound_compressed, mut out) {
+        for msg in out { p.pipeline.send_mic(msg, mut p.link.tx) }
+    }
+}
+
+priv fn Peer.on_mic_message(mut p: Peer, message: [u8]) {
+    let out: Vec<Vec<u8>> = []
+    // A message that makes no sense is not worth the session.
+    let event = p.mic.receive(message, mut out) catch { _ => .None }
+    for msg in out { p.pipeline.send_mic(msg, mut p.link.tx) }
+    match event {
+        .Some(.Ready) => {
+            if p.mic_layout is .None { p.mic_layout = p.mic.layout() }
+            p.record()
+        }
+        .Some(.Data { format, pcm }) => if p.mic_wanted && p.mic_layout == .Some((format.sample_rate, format.channels)) { p.mic_pcm.push(pcm) },
+        _ => {}
+    }
 }
 
 /// Changes what the client's pointer looks like.
@@ -639,7 +704,16 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
             }
         }
         .Data { channel, payload } if p.pipeline.carries(channel) => {
-            if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx)? { p.tracker.reset() }
+            let mic_msgs: Vec<Vec<u8>> = []
+            let mic_opened = false
+            if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx, mut mic_msgs, mut mic_opened)? { p.tracker.reset() }
+            if mic_opened {
+                p.mic = rdp.Microphone.new(.Server)
+                let out: Vec<Vec<u8>> = []
+                p.mic.start(mut out)
+                for msg in out { p.pipeline.send_mic(msg, mut p.link.tx) }
+            }
+            for msg in mic_msgs { p.on_mic_message(msg) }
         }
         .Data { channel, payload } if p.clipboard.carries(channel) => p.clipboard.receive(payload),
         .Data { channel, payload } if p.sound_channel == .Some(channel) => {

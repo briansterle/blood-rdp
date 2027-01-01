@@ -13,7 +13,7 @@ Building
 Blood 0.0.30 is required. On Fedora, everything else comes from
 
     sudo dnf install make clang lld SDL3-devel libxcb-devel openh264-devel \
-                     pulseaudio-libs-devel
+                     pulseaudio-libs-devel pipewire-devel
 
 Then:
 
@@ -37,7 +37,7 @@ Client
 ------
 
     blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
-              [--no-sound] [--no-clipboard]
+              [--no-sound] [--microphone] [--no-clipboard]
     blood-rdp FILE.rdp
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
@@ -135,8 +135,10 @@ What is in files moves while you paste them. The side where you do that needs
 Linux and fusermount3, from the package fuse3. xrdp leaves out folders. The client
 hears what the server's default output plays, if PulseAudio or PipeWire runs there.
 The client shares folders, but blood-rdp-server does not show the folders of its
-clients. Shared folders have been tried with xrdp, not yet with Windows. There is
-no microphone and no printer sharing.
+clients. Shared folders have been tried with xrdp, not yet with Windows. The
+client's microphone is shared only with --microphone, and is on only while a
+program on the server records, which needs PipeWire there. There is no printer
+sharing.
 
 
 License

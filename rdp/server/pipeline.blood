@@ -21,14 +21,30 @@ priv enum Stage {
     Ready,
 }
 
+@derive(Copy, Eq)
+priv enum MicStage {
+    Inactive,
+    Asked,
+    Opening,
+    Open,
+    Closed,
+    Refused,
+}
+
 struct Pipeline {
     priv stage: Stage
     /// Whether the client has dynamic channels, and whether it has said so.
     priv dynamic: bool
+    priv has_via: bool
     priv greeted: bool
     /// Whether the client may ask for another desktop, and the one it asked for last.
     priv resizable: bool
     priv wanted: Option<rdp.Desktop>
+    /// The channel of the microphone.
+    priv mic_stage: MicStage
+    priv mic_channel: u32
+    priv mic_parts: Vec<u8>
+    priv mic_expected: u64
     priv from: rdp.Sender
     priv via: rdp.ChannelId
     priv size: rdp.Desktop
@@ -62,9 +78,14 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, resizable: bool,
     let p = Pipeline {
         stage: if known { .Asked } else { .Absent }
         dynamic: via is .Some(_) && (known || resizable)
+        has_via: via is .Some(_)
         greeted: false
         resizable
         wanted: .None
+        mic_stage: .Inactive
+        mic_channel: 3
+        mic_parts: []
+        mic_expected: 0
         from: session.sender
         via: via ?? rdp.IO_CHANNEL
         size: session.desktop
@@ -102,9 +123,61 @@ fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.dynamic && 
 /// The desktop the client asked for, if it did since the last call.
 fn Pipeline.take_wanted(mut p: Pipeline) -> Option<rdp.Desktop> { std.mem.take(mut p.wanted) }
 
+/// Asks for the channel of the microphone, unless the client has been asked or knows no dynamic channels.
+/// Returns whether it did.
+fn Pipeline.enable_mic(mut p: Pipeline, mut tx: Vec<u8>) -> bool {
+    if p.mic_stage != .Inactive || !p.has_via { return false }
+    if !p.dynamic {
+        p.dynamic = true
+        let hello: Vec<u8> = []
+        rdp.push_dynamic_capabilities(mut hello)
+        rdp.push_message(mut tx, p.from, p.via, hello)
+    }
+    if p.greeted {
+        p.open_mic_channel(mut tx)
+    } else {
+        p.mic_stage = .Asked
+    }
+    true
+}
+
+/// Asks for the channel again after `close_mic`, with a new number, as answers to the old one may be on the way.
+fn Pipeline.reopen_mic(mut p: Pipeline, mut tx: Vec<u8>) {
+    if p.mic_stage != .Closed || !p.has_via || !p.greeted { return }
+    p.mic_channel = p.mic_channel.wrapping_add(1)
+    if p.mic_channel < 3 { p.mic_channel = 3 }
+    p.open_mic_channel(mut tx)
+}
+
+fn Pipeline.close_mic(mut p: Pipeline, mut tx: Vec<u8>) {
+    if p.mic_stage != .Open && p.mic_stage != .Opening { return }
+    let request: Vec<u8> = []
+    rdp.push_dynamic_close(mut request, p.mic_channel)
+    rdp.push_message(mut tx, p.from, p.via, request)
+    p.mic_stage = .Closed
+    p.mic_parts.clear()
+    p.mic_expected = 0
+}
+
+fn Pipeline.send_mic(p: Pipeline, message: [u8], mut tx: Vec<u8>) {
+    if p.mic_stage == .Open && p.has_via {
+        rdp.push_dynamic(mut tx, p.from, p.via, p.mic_channel, message)
+    }
+}
+
+fn Pipeline.mic_is_open(p: Pipeline) -> bool { p.mic_stage == .Open }
+
+priv fn Pipeline.open_mic_channel(mut p: Pipeline, mut tx: Vec<u8>) {
+    p.open(p.mic_channel, rdp.MIC_DVC_CHANNEL, mut tx)
+    p.mic_stage = .Opening
+    p.mic_parts.clear()
+    p.mic_expected = 0
+}
+
 /// Takes what the client sent on the static channel. Returns whether the client starts afresh, with
-/// an empty surface.
-fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
+/// an empty surface. What it says about its microphone is appended to `mic_out`, and `mic_opened` is set when
+/// it accepts the channel for that.
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>, mut tx: Vec<u8>, mut mic_out: Vec<Vec<u8>>, mut mic_opened: bool) -> bool fails { rdp.Error } {
     let .Some(message) = p.chunks.take(chunk)? else { return false }
     match rdp.DynamicReply.decode(message)? {
         .Capabilities { .. } => if !p.greeted {
@@ -115,12 +188,26 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>
                 p.asked = now
             }
             if p.resizable { p.open(DISPLAY, rdp.DISPLAY_CHANNEL, mut tx) }
+            if p.mic_stage == .Asked { p.open_mic_channel(mut tx) }
         },
         .Opened { channel: GRAPHICS, status } => if p.stage == .Opening { p.stage = if status < 0 { .Absent } else { .Choosing } },
         .Opened { channel: DISPLAY, status } => if p.resizable && status >= 0 {
             let caps: Vec<u8> = []
             rdp.DisplayCaps.offered().encode(mut caps)
             rdp.push_dynamic(mut tx, p.from, p.via, DISPLAY, caps)
+        },
+        .Opened { channel, status } if channel == p.mic_channel && p.mic_stage == .Opening => {
+            if status < 0 {
+                p.mic_stage = .Refused
+            } else {
+                p.mic_stage = .Open
+                mic_opened = true
+            }
+        },
+        .Closed { channel } if channel == p.mic_channel && (p.mic_stage == .Open || p.mic_stage == .Opening) => {
+            p.mic_stage = .Closed
+            p.mic_parts.clear()
+            p.mic_expected = 0
         },
         // A layout always fits into one part, and one that makes no sense is not worth the session.
         .Data { channel: DISPLAY, data } => if p.resizable && (try rdp.decode_monitor_layout(data)) is .Ok(monitors) {
@@ -140,6 +227,28 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, way: Option<rdp.Way>
             if p.parts.len() + data.len() > p.expected { fail rdp.Error.Malformed { part: .Channel } }
             p.parts.push_bytes(data)
             if p.parts.len() == p.expected { return p.finish_parts(now, way, mut tx)? }
+        }
+        .First { channel, total, data } if channel == p.mic_channel && p.mic_stage == .Open => {
+            if total > rdp.MAX_MIC_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
+            p.mic_parts.clear()
+            p.mic_parts.push_bytes(data)
+            p.mic_expected = total
+            if p.mic_parts.len() == total {
+                mic_out.push(std.mem.take(mut p.mic_parts))
+                p.mic_expected = 0
+            }
+        }
+        .Data { channel, data } if channel == p.mic_channel && p.mic_stage == .Open => {
+            if p.mic_expected == 0 {
+                mic_out.push(data.to_vec())
+                return false
+            }
+            if p.mic_parts.len() + data.len() > p.mic_expected { fail rdp.Error.Malformed { part: .Channel } }
+            p.mic_parts.push_bytes(data)
+            if p.mic_parts.len() == p.mic_expected {
+                mic_out.push(std.mem.take(mut p.mic_parts))
+                p.mic_expected = 0
+            }
         }
         _ => {} // a channel that was never asked for
     }

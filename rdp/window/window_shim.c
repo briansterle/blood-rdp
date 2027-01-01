@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED, EV_WATCHED };
+enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED, EV_WATCHED, EV_MIC };
 
 typedef struct rw_event {
     uint32_t kind;
@@ -31,7 +31,7 @@ typedef struct rw_window {
     /* Lines scaled to the width of `place`, and for each pixel there what it is made of. */
     uint32_t *lines;
     struct source *columns;
-    uint32_t socket_event, raise_event, watched_event;
+    uint32_t socket_event, raise_event, watched_event, mic_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
@@ -265,9 +265,10 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
     if (full_screen) rw_toggle_full_screen(w);
-    w->socket_event = SDL_RegisterEvents(3);
+    w->socket_event = SDL_RegisterEvents(4);
     w->raise_event = w->socket_event + 1;
     w->watched_event = w->socket_event + 2;
+    w->mic_event = w->socket_event + 3;
     if (pipe(w->wake) != 0) { rw_close(w); return NULL; }
     for (int i = 0; i < 2; i++) {
         fcntl(w->wake[i], F_SETFL, O_NONBLOCK);
@@ -436,6 +437,7 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         return 0;
     if (e.type == w->socket_event) { out->kind = EV_SOCKET; return 1; }
     if (e.type == w->watched_event) { out->kind = EV_WATCHED; return 1; }
+    if (e.type == w->mic_event) { out->kind = EV_MIC; return 1; }
     if (e.type == w->raise_event) {
         if (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(w->window);
         SDL_RaiseWindow(w->window);
@@ -565,3 +567,5 @@ void rw_set_clipboard(rw_window *w, uint32_t kind, const uint8_t *data, size_t n
 }
 
 int32_t rw_has_focus(rw_window *w) { return (SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS) != 0; }
+
+uint32_t rw_mic_event(rw_window *w) { return w ? w->mic_event : 0; }

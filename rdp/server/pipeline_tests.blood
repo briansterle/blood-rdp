@@ -16,7 +16,9 @@ priv fn say(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) -> bool {
     chunk.push_u32_le(message.len().to_u32())
     chunk.push_u32_le(3) // the first part and the last
     chunk.push_bytes(message)
-    (try p.receive(chunk, 0, .None, mut tx)) is .Ok(_)
+    let mic_out: Vec<Vec<u8>> = []
+    let mic_opened = false
+    (try p.receive(chunk, 0, .None, mut tx, mut mic_out, mut mic_opened)) is .Ok(_)
 }
 
 /// A dynamic message with data for the channel of the sizes.

@@ -6,14 +6,14 @@ Package {
     caps: [.Env]
     deps: []
     ffi: Ffi {
-        symbols: ["rp_*"]
+        symbols: ["rp_*", "rmic_*"]
         linux: Link {
-            c_sources: ["sound_shim.c"]
-            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2"]
-            libs: ["pulse"]
+            c_sources: ["sound_shim.c", "mic_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-O2", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
+            libs: ["pulse", "pipewire-0.3"]
         }
         macos: Link {
-            c_sources: ["no_sound_shim.c"]
+            c_sources: ["no_sound_shim.c", "no_mic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
     }

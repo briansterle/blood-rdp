@@ -1,0 +1,440 @@
+/// The microphone of the client, on the dynamic channel of [MS-RDPEAI]: 16-bit samples or IMA ADPCM, at 44.1 or
+/// 48 kHz, with one channel or two.
+namespace rdp
+
+pub const MIC_DVC_CHANNEL: str = "AUDIO_INPUT"
+
+/// Longest message to accept.
+pub const MAX_MIC_MESSAGE: u64 = 65539
+
+const MAX_MIC_FORMATS: u64 = 128
+
+const MSG_SNDIN_VERSION: u8 = 0x01
+const MSG_SNDIN_FORMATS: u8 = 0x02
+const MSG_SNDIN_OPEN: u8 = 0x03
+const MSG_SNDIN_OPEN_REPLY: u8 = 0x04
+const MSG_SNDIN_DATA_INCOMING: u8 = 0x05
+const MSG_SNDIN_DATA: u8 = 0x06
+const MSG_SNDIN_FORMATCHANGE: u8 = 0x07
+
+pub const MIC_VERSION: u32 = 2
+
+/// What the client answers if it cannot record.
+const E_FAIL: u32 = 0x8000_4005
+
+/// IMA ADPCM in blocks of 505 frames, or about 11 ms, as longer ones would delay what is said.
+pub fn AudioFormat.mic_ima_adpcm(sample_rate: u32, channels: u16) -> AudioFormat {
+    let block_align: u16 = if channels == 1 { 256 } else { 512 }
+    let fpb = ima_frames_per_block(channels, block_align)
+    let avg = if fpb > 0 { (sample_rate.to_u64() * block_align.to_u64() / fpb).to_u32() } else { sample_rate / 2 }
+    let extra: Vec<u8> = []
+    extra.push_u16_le(fpb.to_u16())
+    AudioFormat {
+        tag: WAVE_FORMAT_DVI_ADPCM
+        channels
+        sample_rate
+        avg_bytes_per_sec: avg
+        block_align
+        bits_per_sample: 4
+        extra
+    }
+}
+
+/// All that the server takes.
+pub fn server_mic_formats() -> Vec<AudioFormat> {
+    [
+        AudioFormat.pcm(44100, 2),
+        AudioFormat.pcm(44100, 1),
+        AudioFormat.pcm(48000, 2),
+        AudioFormat.pcm(48000, 1),
+        AudioFormat.mic_ima_adpcm(44100, 2),
+        AudioFormat.mic_ima_adpcm(44100, 1),
+        AudioFormat.mic_ima_adpcm(48000, 2),
+        AudioFormat.mic_ima_adpcm(48000, 1),
+    ]
+}
+
+/// Whether `Microphone` can send and receive `f`.
+pub fn mic_supports_format(f: AudioFormat) -> bool {
+    let ok_rate = f.sample_rate == 44100 || f.sample_rate == 48000
+    let ok_ch = f.channels == 1 || f.channels == 2
+    if !ok_rate || !ok_ch { return false }
+    if f.tag == WAVE_FORMAT_PCM {
+        return f.bits_per_sample == 16 && f.block_align == f.channels * 2
+    }
+    if f.tag == WAVE_FORMAT_DVI_ADPCM {
+        return f.bits_per_sample == 4 && ima_frames_per_block(f.channels, f.block_align) > 0
+    }
+    false
+}
+
+/// What a message from the peer comes to.
+pub enum MicEvent {
+    /// Both sides know the formats of the other.
+    Ready,
+    /// The server wants to hear something. Answer with `reply_open`.
+    Open { format: AudioFormat, frames_per_packet: u32 },
+    /// The sound goes on in another format.
+    FormatChange { format: AudioFormat },
+    /// What the client recorded, in 16-bit samples.
+    Data { format: AudioFormat, pcm: Vec<u8> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum MicRole { Client, Server }
+
+/// One side of the channel.
+pub struct Microphone {
+    priv role: MicRole
+    priv ready: bool
+    priv open: bool
+    priv formats: Vec<AudioFormat>
+    priv active_index: Option<u32>
+    priv frames_per_packet: u32
+    /// IMA ADPCM encoder state for consecutive blocks on the client.
+    priv ima_l: ImaState
+    priv ima_r: ImaState
+    /// Samples waiting for the rest of a block (ADPCM) or packet (PCM).
+    priv held: Vec<u8>
+}
+
+pub fn Microphone.new(role: MicRole) -> Microphone {
+    Microphone {
+        role
+        ready: false
+        open: false
+        formats: []
+        active_index: .None
+        frames_per_packet: 0
+        ima_l: ImaState.new()
+        ima_r: ImaState.new()
+        held: []
+    }
+}
+
+pub fn Microphone.is_ready(m: Microphone) -> bool { m.ready }
+
+pub fn Microphone.is_open(m: Microphone) -> bool { m.open }
+
+pub fn Microphone.frames_per_packet(m: Microphone) -> u32 { m.frames_per_packet }
+
+/// Ends the recording, as when the channel closes or nobody listens any more.
+pub fn Microphone.close_stream(mut m: Microphone) {
+    m.open = false
+    m.active_index = .None
+    m.frames_per_packet = 0
+    m.ima_l = ImaState.new()
+    m.ima_r = ImaState.new()
+    m.held.clear()
+}
+
+/// Says hello from the server.
+pub fn Microphone.start(m: Microphone, mut out: Vec<Vec<u8>>) {
+    if m.role != .Server { return }
+    out.push(encode_mic_version(MIC_VERSION))
+}
+
+/// The best sampling rate and number of channels that the client can record with.
+pub fn Microphone.layout(m: Microphone) -> Option<(u32, u16)> {
+    let best_first: Vec<(u32, u16)> = [(44100, 2), (48000, 2), (44100, 1), (48000, 1)]
+    for layout in best_first {
+        if m.find(layout, false) is .Some(_) { return .Some(layout) }
+    }
+    .None
+}
+
+/// The format with this `layout`, `compressed` or not if there is a choice.
+priv fn Microphone.find(m: Microphone, layout: (u32, u16), compressed: bool) -> Option<u32> {
+    let wanted = if compressed { WAVE_FORMAT_DVI_ADPCM } else { WAVE_FORMAT_PCM }
+    let best = m.formats.find_index({ f => f.has_layout(layout) && f.tag == wanted })
+    .Some((best ?? m.formats.find_index({ f => f.has_layout(layout) })?).to_u32())
+}
+
+priv fn AudioFormat.has_layout(f: AudioFormat, layout: (u32, u16)) -> bool { (f.sample_rate, f.channels) == layout }
+
+priv fn default_frames(f: AudioFormat) -> u32 {
+    if f.tag == WAVE_FORMAT_DVI_ADPCM {
+        let fpb = ima_frames_per_block(f.channels, f.block_align)
+        if fpb > 0 { return fpb.to_u32() }
+    }
+    // 10 ms packets keep microphone delay low.
+    std.num.max(f.sample_rate / 100, 1)
+}
+
+/// Server: asks for a recording with this `layout`. Returns whether the client has such a format.
+pub fn Microphone.open_stream(mut m: Microphone, layout: (u32, u16), compressed: bool, mut out: Vec<Vec<u8>>) -> bool {
+    if m.role != .Server || !m.ready { return false }
+    let .Some(idx) = m.find(layout, compressed) else { return false }
+    let fmt = m.formats[idx.to_u64()]
+    let frames = default_frames(fmt)
+    m.active_index = .Some(idx)
+    m.frames_per_packet = frames
+    m.open = true
+    m.ima_l = ImaState.new()
+    m.ima_r = ImaState.new()
+    m.held.clear()
+    out.push(encode_mic_open(frames, idx, fmt))
+    true
+}
+
+/// Client: answers `MicEvent.Open`, `ok` if the recording has begun.
+pub fn Microphone.reply_open(mut m: Microphone, ok: bool, mut out: Vec<Vec<u8>>) {
+    if m.role != .Client { return }
+    if ok {
+        if m.active_index is .Some(idx) {
+            m.open = true
+            out.push(encode_mic_format_change(idx))
+            out.push(encode_mic_open_reply(0))
+            return
+        }
+    }
+    m.close_stream()
+    out.push(encode_mic_open_reply(E_FAIL))
+}
+
+/// Client: appends messages with `pcm`, which are 16-bit samples with the layout of the format in use.
+pub fn Microphone.send_pcm(mut m: Microphone, pcm: [u8], mut out: Vec<Vec<u8>>) -> bool {
+    if m.role != .Client || !m.open || pcm.len() == 0 { return false }
+    let .Some(idx) = m.active_index else { return false }
+    let i = idx.to_u64()
+    if i >= m.formats.len() { return false }
+    let fmt = m.formats[i]
+    let sent = false
+    if fmt.tag == WAVE_FORMAT_PCM {
+        let frame_bytes = fmt.block_align.to_u64()
+        if frame_bytes == 0 { return false }
+        let usable = pcm.len() - (pcm.len() % frame_bytes)
+        if usable == 0 { return false }
+        // Send packets of ~10-20 ms; never exceed the channel message limit.
+        let pkt_frames = std.num.clamp(m.frames_per_packet.to_u64(), 1, fmt.sample_rate.to_u64() / 50)
+        let max_pkt = std.num.min(pkt_frames * frame_bytes, MAX_MIC_MESSAGE - 1)
+        let step = if max_pkt >= frame_bytes { max_pkt - (max_pkt % frame_bytes) } else { frame_bytes }
+        let pos: u64 = 0
+        while pos < usable {
+            let take = std.num.min(usable - pos, step)
+            out.push(encode_mic_incoming_data())
+            out.push(encode_mic_data(pcm[pos..pos + take]))
+            pos += take
+            sent = true
+        }
+    } else if fmt.tag == WAVE_FORMAT_DVI_ADPCM {
+        let fpb = ima_frames_per_block(fmt.channels, fmt.block_align)
+        let block_pcm = fpb * fmt.channels.to_u64() * 2
+        if block_pcm == 0 { return false }
+        m.held.push_bytes(pcm)
+        let whole = (m.held.len() / block_pcm) * block_pcm
+        if whole == 0 { return false }
+        let encoded: Vec<u8> = []
+        ima_encode(m.held[0..whole], fmt.channels, fmt.block_align, mut m.ima_l, mut m.ima_r, mut encoded)
+        m.held = m.held[whole..].to_vec()
+        let align = fmt.block_align.to_u64()
+        let max_payload = MAX_MIC_MESSAGE - 1
+        let max_bytes = (max_payload / align) * align
+        if max_bytes == 0 { return false }
+        let pos: u64 = 0
+        while pos < encoded.len() {
+            let take = std.num.min(encoded.len() - pos, max_bytes)
+            out.push(encode_mic_incoming_data())
+            out.push(encode_mic_data(encoded[pos..pos + take]))
+            pos += take
+            sent = true
+        }
+    }
+    sent
+}
+
+/// Takes a whole message, and appends what to answer to `out`.
+pub fn Microphone.receive(mut m: Microphone, message: [u8], mut out: Vec<Vec<u8>>) -> Option<MicEvent> fails { Error } {
+    let r = Reader.new(message)
+    let msg_id = r.u8()?
+    match msg_id {
+        MSG_SNDIN_VERSION => m.on_version(mut r, mut out)?,
+        MSG_SNDIN_FORMATS => return m.on_formats(mut r, mut out)?,
+        MSG_SNDIN_OPEN if m.role == .Client => return m.on_open(mut r)?,
+        MSG_SNDIN_OPEN_REPLY if m.role == .Server => if r.u32_le()? != 0 { m.open = false },
+        MSG_SNDIN_DATA if m.role == .Server => return m.on_data(r.rest()),
+        MSG_SNDIN_FORMATCHANGE => return m.on_format_change(mut r, mut out)?,
+        _ => {} // such as MSG_SNDIN_DATA_INCOMING, which only announces the next one
+    }
+    .None
+}
+
+priv fn Microphone.on_version(mut m: Microphone, mut r: Reader, mut out: Vec<Vec<u8>>) fails { Error } {
+    let version = r.u32_le()?
+    if version == 0 { fail Error.Malformed { part: .Channel } }
+    if m.role == .Client {
+        // FreeRDP ignores server versions greater than what the client speaks.
+        if version > MIC_VERSION { return }
+        out.push(encode_mic_version(MIC_VERSION))
+    } else {
+        out.push(encode_mic_formats(server_mic_formats()))
+    }
+}
+
+priv fn Microphone.on_formats(mut m: Microphone, mut r: Reader, mut out: Vec<Vec<u8>>) -> Option<MicEvent> fails { Error } {
+    let count = r.u32_le()?.to_u64()
+    let _cb_size = r.u32_le()? // xrdp sends 0 here, so rely on Reader bounds instead
+    if count > MAX_MIC_FORMATS { fail Error.Malformed { part: .Channel } }
+    let parsed: Vec<AudioFormat> = []
+    for _ in 0..count {
+        let tag = r.u16_le()?
+        let channels = r.u16_le()?
+        let sample_rate = r.u32_le()?
+        let avg_bytes_per_sec = r.u32_le()?
+        let block_align = r.u16_le()?
+        let bits_per_sample = r.u16_le()?
+        let cb_size = r.u16_le()?.to_u64()
+        let extra = r.take(cb_size)?.to_vec()
+        if channels == 0 || block_align == 0 || sample_rate == 0 { continue }
+        parsed.push(AudioFormat { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, extra })
+    }
+
+    m.close_stream()
+    let kept: Vec<AudioFormat> = []
+    for f in parsed {
+        if mic_supports_format(f) { kept.push(f.duplicate()) }
+    }
+    m.formats = kept
+    m.ready = m.formats.len() > 0
+
+    if m.role == .Client {
+        // Always announce and reply, matching FreeRDP's audin client.
+        out.push(encode_mic_incoming_data())
+        out.push(encode_mic_formats(m.formats))
+    }
+    if m.ready { .Some(.Ready) } else { .None }
+}
+
+priv fn Microphone.on_open(mut m: Microphone, mut r: Reader) -> Option<MicEvent> fails { Error } {
+    let frames = r.u32_le()?
+    let initial = r.u32_le()?
+    if initial.to_u64() >= m.formats.len() || frames >= 0x7FFF_FFFF {
+        fail Error.Malformed { part: .Channel }
+    }
+    // captureFormat follows; skip it safely even if a peer omits trailing extra bytes.
+    let fmt = m.formats[initial.to_u64()]
+    let clamped_frames = if frames == 0 { default_frames(fmt) } else { std.num.min(frames, fmt.sample_rate) }
+    m.active_index = .Some(initial)
+    m.frames_per_packet = clamped_frames
+    m.ima_l = ImaState.new()
+    m.ima_r = ImaState.new()
+    m.held.clear()
+    .Some(.Open { format: fmt.duplicate(), frames_per_packet: clamped_frames })
+}
+
+priv fn Microphone.on_format_change(mut m: Microphone, mut r: Reader, mut out: Vec<Vec<u8>>) -> Option<MicEvent> fails { Error } {
+    let new_idx = r.u32_le()?
+    if new_idx.to_u64() >= m.formats.len() { fail Error.Malformed { part: .Channel } }
+    let next = m.formats[new_idx.to_u64()]
+    if m.role == .Client {
+        let same = match m.active_index {
+            .Some(old_idx) if old_idx.to_u64() < m.formats.len() => same_mic_stream(m.formats[old_idx.to_u64()], next),
+            _ => false,
+        }
+        m.active_index = .Some(new_idx)
+        out.push(encode_mic_format_change(new_idx))
+        if !same {
+            m.ima_l = ImaState.new()
+            m.ima_r = ImaState.new()
+            m.held.clear()
+            m.frames_per_packet = default_frames(next)
+            return .Some(.FormatChange { format: next.duplicate() })
+        }
+        return .None
+    }
+    m.active_index = .Some(new_idx)
+    .Some(.FormatChange { format: next.duplicate() })
+}
+
+priv fn Microphone.on_data(m: Microphone, data: [u8]) -> Option<MicEvent> {
+    if data.len() == 0 { return .None }
+    let .Some(idx) = m.active_index else { return .None }
+    let i = idx.to_u64()
+    if i >= m.formats.len() { return .None }
+    let fmt = m.formats[i]
+    let pcm: Vec<u8> = []
+    if fmt.tag == WAVE_FORMAT_PCM {
+        let align = fmt.block_align.to_u64()
+        if align == 0 { return .None }
+        let usable = data.len() - (data.len() % align)
+        if usable == 0 { return .None }
+        pcm.push_bytes(data[0..usable])
+    } else if fmt.tag == WAVE_FORMAT_DVI_ADPCM {
+        ima_decode(data, fmt.channels, fmt.block_align, mut pcm)
+        if pcm.len() == 0 { return .None }
+    } else {
+        return .None
+    }
+    .Some(.Data { format: AudioFormat.pcm(fmt.sample_rate, fmt.channels), pcm })
+}
+
+priv fn same_mic_stream(a: AudioFormat, b: AudioFormat) -> bool {
+    a.tag == b.tag &&
+    a.channels == b.channels &&
+    a.sample_rate == b.sample_rate &&
+    a.block_align == b.block_align &&
+    a.bits_per_sample == b.bits_per_sample &&
+    a.extra == b.extra
+}
+
+priv fn encode_mic_version(version: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5)
+    out.push_byte(MSG_SNDIN_VERSION)
+    out.push_u32_le(version)
+    out
+}
+
+priv fn encode_mic_incoming_data() -> Vec<u8> {
+    [MSG_SNDIN_DATA_INCOMING]
+}
+
+priv fn encode_mic_data(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1 + data.len())
+    out.push_byte(MSG_SNDIN_DATA)
+    out.push_bytes(data)
+    out
+}
+
+priv fn encode_mic_format_change(idx: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5)
+    out.push_byte(MSG_SNDIN_FORMATCHANGE)
+    out.push_u32_le(idx)
+    out
+}
+
+priv fn encode_mic_open_reply(result: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5)
+    out.push_byte(MSG_SNDIN_OPEN_REPLY)
+    out.push_u32_le(result)
+    out
+}
+
+priv fn push_mic_audio_format(mut out: Vec<u8>, f: AudioFormat) {
+    out.push_u16_le(f.tag)
+    out.push_u16_le(f.channels)
+    out.push_u32_le(f.sample_rate)
+    out.push_u32_le(f.avg_bytes_per_sec)
+    out.push_u16_le(f.block_align)
+    out.push_u16_le(f.bits_per_sample)
+    out.push_u16_le(f.extra.len().to_u16())
+    out.push_bytes(f.extra)
+}
+
+priv fn encode_mic_formats(formats: [AudioFormat]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(MSG_SNDIN_FORMATS)
+    out.push_u32_le(formats.len().to_u32())
+    out.push_u32_le(0) // cbSizeFormatsPacket, patched below
+    for f in formats { push_mic_audio_format(mut out, f) }
+    out.put_u32_le(5, out.len().to_u32())
+    out
+}
+
+priv fn encode_mic_open(frames_per_packet: u32, initial_format: u32, capture: AudioFormat) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(MSG_SNDIN_OPEN)
+    out.push_u32_le(frames_per_packet)
+    out.push_u32_le(initial_format)
+    push_mic_audio_format(mut out, capture)
+    out
+}

@@ -11,7 +11,7 @@ test "a file says where to go and how" {
     assert p.gateway_token == "abc.def:g"
     assert p.routing == "tsv://MS Terminal Services Plugin.1.Farm"
     assert p.size == .Some(rdp.Desktop { width: 1600, height: 900 })
-    assert !p.full_screen && !p.sound && !p.clipboard
+    assert !p.full_screen && !p.sound && !p.microphone && !p.clipboard
     assert p.trouble == .None
 }
 
@@ -27,11 +27,11 @@ test "the encodings of Windows and of others are read alike" {
 }
 
 test "a gateway that the file does not use is left out" {
-    let p = Profile.parse(b"full address:s:a\nalternate full address:s:b:3391\ngatewayhostname:s:g\ngatewayaccesstoken:s:t\ngatewayusagemethod:i:4\nscreen mode id:i:2\nremoteapplicationmode:i:1")
+    let p = Profile.parse(b"full address:s:a\nalternate full address:s:b:3391\ngatewayhostname:s:g\ngatewayaccesstoken:s:t\ngatewayusagemethod:i:4\nscreen mode id:i:2\naudiocapturemode:i:1\nremoteapplicationmode:i:1")
     assert p.address == "b:3391"
     assert p.gateway == ""
     assert p.gateway_token == ""
-    assert p.full_screen && p.sound && p.clipboard
+    assert p.full_screen && p.sound && p.microphone && p.clipboard
     assert p.trouble is .Some(_)
 }
 

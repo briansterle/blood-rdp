@@ -17,6 +17,7 @@ pub struct Cli {
     @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") pub timeout: u64
     @cli.Command(last_wins: true, value_name: "SHA256", help: "accept this certificate instead of the one seen before") pub replace_pin: Option<str>
     @cli.Command(help: "disable sound playback") pub no_sound: bool
+    @cli.Command(help: "share the microphone with the server") pub microphone: bool
     @cli.Command(help: "keep the clipboards of both computers apart") pub no_clipboard: bool
     @cli.Command(value_name: "NAME=FOLDER", help: "share a folder with the server; may be given again") pub drive: Vec<str>
     @cli.Command(help: "let the server only read the shared folders") pub drive_read_only: bool
@@ -44,6 +45,7 @@ pub struct Plan {
     pub limit_ms: u64
     pub replace_pin: Option<str>
     pub sound: bool
+    pub microphone: bool
     pub clipboard: bool
     pub drive: Vec<str>
     pub drive_read_only: bool
@@ -86,6 +88,7 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
         limit_ms: cli.timeout.saturating_mul(1000)
         replace_pin: cli.replace_pin.clone()
         sound: file.sound && !cli.no_sound
+        microphone: cli.microphone || file.microphone
         clipboard: file.clipboard && !cli.no_clipboard
         drive: cli.drive.clone()
         drive_read_only: cli.drive_read_only

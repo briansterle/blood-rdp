@@ -17,6 +17,9 @@ pub linear struct Client {
     priv sound: rdp.Sound
     priv sound_via_dvc: bool
     priv sound_events: Vec<rdp.SoundEvent>
+    priv mic: rdp.Microphone
+    priv mic_events: Vec<rdp.MicEvent>
+    priv mic_closed: bool
     priv sharing: Sharing
     /// What this computer calls itself.
     priv computer: str
@@ -128,6 +131,9 @@ pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, m
         sound: rdp.Sound.new(.Client)
         sound_via_dvc: false
         sound_events: []
+        mic: rdp.Microphone.new(.Client)
+        mic_events: []
+        mic_closed: false
         sharing: Sharing.new(.None, [], "")
         computer
         session
@@ -271,6 +277,44 @@ priv fn Client.on_sound_message(mut c: Client, message: [u8], via_dvc: bool) {
     for msg in out { c.send_sound_message(msg, via_dvc) }
 }
 
+/// Lets the server hear the microphone.
+pub fn Client.enable_mic(mut c: Client) { c.pipeline.mic_enabled = true }
+
+/// What the server wants of the microphone, and whether it has stopped listening since the last call.
+pub fn Client.take_mic(mut c: Client) -> (Vec<rdp.MicEvent>, bool) {
+    let closed = c.mic_closed
+    c.mic_closed = false
+    (std.mem.take(mut c.mic_events), closed)
+}
+
+pub fn Client.mic_frames_per_packet(c: Client) -> u32 { c.mic.frames_per_packet() }
+
+/// Answers `rdp.MicEvent.Open`, `ok` if the recording has begun.
+pub fn Client.reply_mic_open(mut c: Client, ok: bool) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    let out: Vec<Vec<u8>> = []
+    c.mic.reply_open(ok, mut out)
+    for msg in out { c.pipeline.send_mic(msg, mut c.link.tx) }
+    if out.len() > 0 { c.link.flush()? }
+}
+
+/// Sends what was recorded, in 16-bit samples. If the network cannot keep up, it is dropped, as it would only
+/// arrive later and later.
+pub fn Client.send_mic_pcm(mut c: Client, pcm: [u8]) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if c.link.is_full() { return }
+    let out: Vec<Vec<u8>> = []
+    if !c.mic.send_pcm(pcm, mut out) { return }
+    for msg in out { c.pipeline.send_mic(msg, mut c.link.tx) }
+    if out.len() > 0 { c.link.flush()? }
+}
+
+priv fn Client.on_mic_message(mut c: Client, message: [u8]) {
+    let out: Vec<Vec<u8>> = []
+    if (try c.mic.receive(message, mut out)) is .Ok(.Some(event)) {
+        c.mic_events.push(event)
+    }
+    for msg in out { c.pipeline.send_mic(msg, mut c.link.tx) }
+}
+
 /// Tells the server what was copied on this side.
 pub fn Client.set_clipboard(mut c: Client, move clip: rdp.Clip) needs { std.sys.Net, rdp.tls.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error } {
     c.clipboard.set(clip)
@@ -338,8 +382,14 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
         }
         .Data { channel, payload } if c.pipeline.carries(channel) => {
             let sound_msgs: Vec<Vec<u8>> = []
-            c.pipeline.receive(payload, mut c.screen, mut c.link.tx, mut sound_msgs)?
+            let mic_msgs: Vec<Vec<u8>> = []
+            c.pipeline.receive(payload, mut c.screen, mut c.link.tx, mut sound_msgs, mut mic_msgs)?
             for msg in sound_msgs { c.on_sound_message(msg, true) }
+            for msg in mic_msgs { c.on_mic_message(msg) }
+            if c.pipeline.take_mic_closed() {
+                c.mic.close_stream()
+                c.mic_closed = true
+            }
             c.session.desktop = rdp.Desktop { width: c.screen.image.width.to_u16(), height: c.screen.image.height.to_u16() }
         }
         .Data { channel, payload } if c.clipboard.carries(channel) => c.clipboard.receive(payload),

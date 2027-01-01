@@ -1,0 +1,236 @@
+namespace rdp
+
+priv fn mic_wave_pcm(frames: u64, freq_hz: u64, rate: u64, channels: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(frames * channels.to_u64() * 2)
+    let period = rate / freq_hz
+    let quarter = std.num.max(period / 4, 1)
+    for i in 0..frames {
+        let p = i % period
+        let amp: i32 = if p < quarter {
+            (p.to_i32() * 16000) / quarter.to_i32()
+        } else if p < quarter * 3 {
+            16000 - ((p - quarter).to_i32() * 16000) / quarter.to_i32()
+        } else {
+            -16000 + ((p - quarter * 3).to_i32() * 16000) / quarter.to_i32()
+        }
+        let u = if amp < 0 { (amp + 65536).to_u16() } else { amp.to_u16() }
+        for _ in 0..channels.to_u64() { out.push_u16_le(u) }
+    }
+    out
+}
+
+priv fn mic_read_i16(bytes: [u8], at: u64) -> i32 {
+    let raw = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+    if raw >= 0x8000 { raw.to_i32() - 65536 } else { raw.to_i32() }
+}
+
+priv fn exchange_mic(mut client: Microphone, mut server: Microphone, mut to_server: Vec<Vec<u8>>, mut to_client: Vec<Vec<u8>>) -> (Vec<MicEvent>, Vec<MicEvent>) fails { Error } {
+    let client_events: Vec<MicEvent> = []
+    let server_events: Vec<MicEvent> = []
+    let steps: u64 = 0
+    while to_server.len() > 0 || to_client.len() > 0 {
+        steps += 1
+        assert steps < 32
+        if to_client.len() > 0 {
+            let batch = std.mem.take(mut to_client)
+            for msg in batch {
+                if client.receive(msg, mut to_server)? is .Some(ev) { client_events.push(ev) }
+            }
+        }
+        if to_server.len() > 0 {
+            let batch = std.mem.take(mut to_server)
+            for msg in batch {
+                if server.receive(msg, mut to_client)? is .Some(ev) { server_events.push(ev) }
+            }
+        }
+    }
+    (client_events, server_events)
+}
+
+test "client and server negotiate AUDIO_INPUT and exchange PCM" {
+    let client = Microphone.new(.Client)
+    let server = Microphone.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    server.start(mut to_client)
+    let (cev, sev) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    assert client.is_ready()
+    assert server.is_ready()
+    assert cev.len() == 1 && cev[0] is .Ready
+    assert sev.len() == 1 && sev[0] is .Ready
+    assert server.layout() == .Some((44100, 2))
+
+    assert server.open_stream((44100, 2), false, mut to_client)
+    let (open_ev, _) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    assert open_ev.len() == 1
+    let .Open { format, frames_per_packet } = open_ev[0] else { assert false }
+    assert format.tag == WAVE_FORMAT_PCM
+    assert format.sample_rate == 44100
+    assert format.channels == 2
+    assert frames_per_packet == 441
+
+    client.reply_open(true, mut to_server)
+    let (_, srv_open) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    assert client.is_open()
+    assert server.is_open()
+    assert srv_open.len() == 1 && srv_open[0] is .FormatChange { .. }
+
+    let pcm = mic_wave_pcm(882, 441, 44100, 2)
+    assert client.send_pcm(pcm, mut to_server)
+    let (_, data_ev) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    let got: Vec<u8> = []
+    for ev in data_ev {
+        if ev is .Data { pcm: part, .. } { got.push_bytes(part) }
+    }
+    assert got == pcm
+}
+
+test "microphone exchanges PCM and IMA ADPCM in every supported rate and channel layout" {
+    let cases = [
+        AudioFormat.pcm(44100, 1),
+        AudioFormat.pcm(44100, 2),
+        AudioFormat.pcm(48000, 1),
+        AudioFormat.pcm(48000, 2),
+        AudioFormat.mic_ima_adpcm(44100, 1),
+        AudioFormat.mic_ima_adpcm(44100, 2),
+        AudioFormat.mic_ima_adpcm(48000, 1),
+        AudioFormat.mic_ima_adpcm(48000, 2),
+    ]
+    for fmt in cases {
+        let client = Microphone.new(.Client)
+        let server = Microphone.new(.Server)
+        let to_client: Vec<Vec<u8>> = []
+        let to_server: Vec<Vec<u8>> = []
+        // Simulate server offering only this format so both roles must negotiate and use it.
+        let _ = client.receive(encode_mic_version(2), mut to_server)?
+        let ver_reply = to_server.pop()?
+        let _ = server.receive(ver_reply, mut to_client)?
+        to_client.clear()
+        to_client.push(encode_mic_formats([fmt.duplicate()]))
+        let _ = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+        assert client.is_ready()
+        assert server.is_ready()
+        assert server.open_stream((fmt.sample_rate, fmt.channels), fmt.tag == WAVE_FORMAT_DVI_ADPCM, mut to_client)
+        let _ = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+        client.reply_open(true, mut to_server)
+        let _ = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+
+        let frames: u64 = if fmt.tag == WAVE_FORMAT_DVI_ADPCM { 505 * 2 } else { 480 }
+        let pcm = mic_wave_pcm(frames, 440, fmt.sample_rate.to_u64(), fmt.channels)
+        assert client.send_pcm(pcm, mut to_server)
+        if fmt.tag == WAVE_FORMAT_DVI_ADPCM {
+            // Compressed payload must be well under half of raw PCM.
+            assert to_server[1].len() < pcm.len() / 3
+        }
+        let (_, sev) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+        let got: Vec<u8> = []
+        for ev in sev {
+            if ev is .Data { format: dfmt, pcm: part } {
+                assert dfmt.sample_rate == fmt.sample_rate
+                assert dfmt.channels == fmt.channels
+                got.push_bytes(part)
+            }
+        }
+        assert got.len() == pcm.len()
+        if fmt.tag == WAVE_FORMAT_PCM {
+            assert got == pcm
+        } else {
+            let max_err: i32 = 0
+            let step = fmt.channels.to_u64() * 2
+            for i in 32..frames {
+                let e = mic_read_i16(pcm, i * step) - mic_read_i16(got, i * step)
+                let ae = if e < 0 { -e } else { e }
+                if ae > max_err { max_err = ae }
+            }
+            assert max_err < 1000
+        }
+    }
+}
+
+test "client honors server preference for IMA ADPCM and format changes" {
+    let client = Microphone.new(.Client)
+    let server = Microphone.new(.Server)
+    let to_client: Vec<Vec<u8>> = []
+    let to_server: Vec<Vec<u8>> = []
+    // Server lists ADPCM first, so client must preserve that order.
+    let _ = client.receive(encode_mic_version(2), mut to_server)?
+    let ver_reply = to_server.pop()?
+    let _ = server.receive(ver_reply, mut to_client)?
+    to_client.clear()
+    to_client.push(encode_mic_formats([AudioFormat.mic_ima_adpcm(44100, 1), AudioFormat.pcm(44100, 1)]))
+    let _ = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    assert server.open_stream((44100, 1), true, mut to_client)
+    let (cev, _) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    let .Open { format, .. } = cev[0] else { assert false }
+    assert format.tag == WAVE_FORMAT_DVI_ADPCM
+    client.reply_open(true, mut to_server)
+    let _ = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+
+    // Switch dynamically to PCM.
+    to_client.push(encode_mic_format_change(1))
+    let (chg_c, chg_s) = exchange_mic(mut client, mut server, mut to_server, mut to_client)?
+    assert chg_c.len() == 1 && chg_c[0] is .FormatChange { format: AudioFormat { tag: WAVE_FORMAT_PCM, .. } }
+    assert chg_s.len() == 1 && chg_s[0] is .FormatChange { format: AudioFormat { tag: WAVE_FORMAT_PCM, .. } }
+}
+
+test "client accepts xrdp zero cbSizeFormatsPacket and reports failed open" {
+    let client = Microphone.new(.Client)
+    let out: Vec<Vec<u8>> = []
+    let _ = client.receive(encode_mic_version(1), mut out)?
+    assert out.len() == 1
+    out.clear()
+
+    // xrdp sends cbSizeFormatsPacket = 0.
+    let fmts = encode_mic_formats([AudioFormat.pcm(44100, 2)])
+    fmts.put_u32_le(5, 0)
+    let ev = client.receive(fmts, mut out)?
+    assert ev is .Some(.Ready)
+    assert out.len() == 2
+    assert out[0] == [MSG_SNDIN_DATA_INCOMING]
+    // Our reply sets cbSizeFormatsPacket accurately for xrdp.
+    assert out[1][0] == MSG_SNDIN_FORMATS
+    let r = Reader.new(out[1][5..9])
+    assert r.u32_le()? == out[1].len().to_u32()
+
+    out.clear()
+    let open_ev = client.receive(encode_mic_open(2048, 0, AudioFormat.pcm(44100, 2)), mut out)?
+    assert open_ev is .Some(.Open { .. })
+    client.reply_open(false, mut out)
+    assert !client.is_open()
+    assert out.len() == 1
+    assert out[0][0] == MSG_SNDIN_OPEN_REPLY
+    assert out[0][1..5] != [0, 0, 0, 0]
+}
+
+test "server ignores hostile client formats and refuses incompatible open" {
+    let client = Microphone.new(.Client)
+    let out: Vec<Vec<u8>> = []
+    // Server version > 2 must be ignored without replying (matching FreeRDP).
+    let _ = client.receive(encode_mic_version(99), mut out)?
+    assert out.len() == 0
+
+    let bad = AudioFormat {
+        tag: 0x0055
+        channels: 2
+        sample_rate: 44100
+        avg_bytes_per_sec: 16000
+        block_align: 1
+        bits_per_sample: 0
+        extra: []
+    }
+    let ev = client.receive(encode_mic_formats([bad]), mut out)?
+    assert ev is .None
+    assert !client.is_ready()
+}
+
+test "no microphone decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let msg: Vec<u8> = []
+    for i in 0..tape.pick(300) {
+        msg.push(if i < 4 && tape.pick(3) > 0 { tape.pick(10).to_u8() } else { tape.pick(256).to_u8() })
+    }
+    for role in [MicRole.Client, .Server] {
+        let m = Microphone.new(role)
+        let out: Vec<Vec<u8>> = []
+        let _ = try m.receive(msg, mut out)
+    }
+}

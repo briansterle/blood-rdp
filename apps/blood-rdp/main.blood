@@ -266,9 +266,45 @@ priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Aud
     }
 }
 
+/// Begins and ends recording when the server wants that.
+priv fn handle_mic(mut client: rdp.client.Client, mic: Option<rdp.window.Mic>) needs { std.sys.Net, rdp.tls.Sys, rdp.window.MicSys } fails { rdp.link.Error } {
+    let (events, closed) = client.take_mic()
+    if closed {
+        if mic is .Some(m) { m.stop() }
+    }
+    for event in events {
+        match event {
+            .Open { format, frames_per_packet } => {
+                let ok = match mic {
+                    .Some(m) => m.start(format.sample_rate, format.channels, frames_per_packet),
+                    .None => false,
+                }
+                client.reply_mic_open(ok)?
+            }
+            .FormatChange { format } => {
+                if mic is .Some(m) {
+                    let _ = m.start(format.sample_rate, format.channels, client.mic_frames_per_packet())
+                }
+            }
+            .Ready | .Data { .. } => {}
+        }
+    }
+}
+
+/// Sends what has been recorded.
+priv fn flush_mic(mut client: rdp.client.Client, mic: Option<rdp.window.Mic>, mut buf: Vec<u8>) needs { std.sys.Net, rdp.tls.Sys, rdp.window.MicSys } fails { rdp.link.Error } {
+    let .Some(m) = mic else { return }
+    for _ in 0..8 {
+        let got = m.read(mut buf)
+        if got == 0 { break }
+        client.send_mic_pcm(buf[0..got])?
+        if got < buf.len() { break }
+    }
+}
+
 /// Runs sessions in one window until the user closes it or the server ends the session. If only the
 /// network fails, another session takes the place of the lost one.
-priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.mount.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
@@ -293,8 +329,12 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
     defer {
         if move audio is .Some(a) { a.close() }
     }
+    let mic: Option<rdp.window.Mic> = if args.microphone { rdp.window.Mic.open(window.mic_event()) } else { .None }
+    defer {
+        if move mic is .Some(m) { m.close() }
+    }
     let wanted = rdp.MonitorLayout.primary(client.session.desktop, 100)
-    while run(args, move client, mut window, mut folders, names, audio, mut wanted)? is .Some(gap) {
+    while run(args, move client, mut window, mut folders, names, audio, mic, mut wanted)? is .Some(gap) {
         let size = rdp.Desktop { width: gap.picture.width.to_u16(), height: gap.picture.height.to_u16() }
         folders.forget()
         if gap.to is .None {
@@ -386,7 +426,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
             }
             .Resized { size, scale } => wanted = rdp.MonitorLayout.primary(size, scale),
             .Exposed => if (try window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
-            .Input(_) | .Readable | .Watched | .Clipboard => {}
+            .Input(_) | .Readable | .Watched | .Clipboard | .Mic => {}
         }
     }
     true
@@ -396,11 +436,14 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) -> Option<Gap> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.mount.Sys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: rdp.MonitorLayout) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
+    defer {
+        if mic is .Some(m) { m.stop() }
+    }
     let begun = std.time.Timer.start()
-    talk(args, mut client, mut window, mut folders, names, audio, mut wanted) catch {
+    talk(args, mut client, mut window, mut folders, names, audio, mic, mut wanted) catch {
         rdp.link.Error.Network(_) | rdp.link.Error.Closed => {
             if client.take_redirection() is .Some(to) { return .Some(Gap { picture: client.screen.image.clone(), to: .Some(to) }) }
             let dismissed = client.was_dismissed()
@@ -418,10 +461,11 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
 }
 
 /// Carries everything between the window and the server until the user closes the window.
-priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.mount.Sys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: rdp.MonitorLayout) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
     client.stop_waiting()?
     if !args.sound { client.refuse_sound() }
+    if args.microphone { client.enable_mic() }
     let waits_for_room = false
     let size = client.session.desktop
     window.resize(size)?
@@ -432,10 +476,12 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
     let input: Vec<rdp.Input> = []
     let mount = rdp.mount.Mount.new()
     defer mount.close()
+    let mic_buf: Vec<u8> = Vec.filled(4096, 0)
     if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
     let offered = false
     client.drain()?
     handle_sound(mut client, audio)?
+    handle_mic(mut client, mic)?
     while true {
         if client.session.desktop != size {
             size = client.session.desktop
@@ -466,7 +512,7 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
                 .Quit => return,
                 .Input(one) => input.push(one),
                 .Resized { size: pixels, scale } => wanted = rdp.MonitorLayout.primary(pixels, scale),
-                .Readable | .Watched | .Exposed | .Clipboard => {} // handled below and on the next turn
+                .Readable | .Watched | .Exposed | .Clipboard | .Mic => {} // handled below and on the next turn
             }
         }
         // Input leaves before pictures are decoded: it is what the user is waiting on.
@@ -478,6 +524,10 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
         if events.contains(.Readable) {
             client.pump_ready()?
             handle_sound(mut client, audio)?
+            handle_mic(mut client, mic)?
+        }
+        if events.contains(.Mic) {
+            flush_mic(mut client, mic, mut mic_buf)?
         }
         // Files come last, in short turns.
         if client.pause() == .Some(0) { run_errand(mut client, mut folders)? }
@@ -568,7 +618,7 @@ priv fn make_plan(wishes: Cli) -> Plan needs { std.sys.Fs } fails { Stop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.mount.Sys, std.os.Libc } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, std.os.Libc, rdp.mount.Sys } {
         let wishes: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         let args = make_plan(wishes) catch {
             Stop { message, .. } => return give_up(wishes.managed, .Failed { why: .Other, text: message.clone() }, message),

@@ -1,0 +1,39 @@
+namespace rdp.window
+
+@derive(Copy)
+@repr(transparent)
+priv struct MicHandle { priv raw: u64 }
+
+pub extern service MicSys {
+    priv fn open(event_type: u32) -> Option<MicHandle> = "rr_open"
+    priv fn close(m: MicHandle) = "rr_close"
+    priv fn start(m: MicHandle, rate: u32, channels: u16, packet_frames: u32) -> i32 = "rr_start"
+    priv fn stop(m: MicHandle) = "rr_stop"
+    priv fn read(m: MicHandle, mut out: [u8]) -> u64 = "rr_read"
+}
+
+/// The default microphone of this computer. It is off outside of `start` and `stop`.
+pub linear struct Mic { priv handle: MicHandle }
+
+/// `event_type` is the SDL event that tells when there is something to `read`.
+pub fn Mic.open(event_type: u32) -> Option<Mic> needs { MicSys } {
+    let handle = MicSys.open(event_type)?
+    .Some(Mic { handle })
+}
+
+pub fn Mic.close(move m: Mic) needs { MicSys } {
+    let Mic { handle } = move m
+    MicSys.close(handle)
+}
+
+/// Records 16-bit samples. Returns whether that works here.
+pub fn Mic.start(m: Mic, rate: u32, channels: u16, packet_frames: u32) -> bool needs { MicSys } {
+    MicSys.start(m.handle, rate, channels, packet_frames) == 0
+}
+
+pub fn Mic.stop(m: Mic) needs { MicSys } { MicSys.stop(m.handle) }
+
+/// Takes what has been recorded, as far as it fits into `out`. Returns how many bytes that is.
+pub fn Mic.read(m: Mic, mut out: [u8]) -> u64 needs { MicSys } {
+    MicSys.read(m.handle, mut out)
+}

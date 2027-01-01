@@ -25,6 +25,7 @@ pub extern service Sys {
     priv fn set_clipboard(w: Handle, kind: u32, data: [u8], more: [u8]) = "rw_set_clipboard"
     priv fn watch(w: Handle, fd: i32) = "rw_watch"
     priv fn has_focus(w: Handle) -> i32 = "rw_has_focus"
+    priv fn mic_event(w: Handle) -> u32 = "rw_mic_event"
     priv fn follow(w: Handle, fd: i32) = "rw_follow"
     priv fn rename(w: Handle, title: [u8]) = "rw_rename"
     priv fn hide(w: Handle) = "rw_hide"
@@ -49,6 +50,8 @@ pub enum Event {
     Clipboard,
     /// The window changed size, in pixels. `scale` is how large they want to be drawn, in percent.
     Resized { size: rdp.Desktop, scale: u32 },
+    /// Recorded microphone audio is waiting to be sent.
+    Mic,
 }
 
 pub linear struct Window {
@@ -129,6 +132,9 @@ pub fn Window.has_focus(w: Window) -> bool needs { Sys } { Sys.has_focus(w.handl
 
 /// Wakes once when `fd` can be read, besides the session's socket.
 pub fn Window.watch(w: Window, fd: i32) needs { Sys } { Sys.watch(w.handle, fd) }
+
+/// What SDL calls the event that a `Mic` wakes this window with.
+pub fn Window.mic_event(w: Window) -> u32 needs { Sys } { Sys.mic_event(w.handle) }
 
 /// What the shim calls the kinds of content.
 const TEXT: u32 = 0
@@ -228,6 +234,7 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
                 events.push(.Resized { size: rdp.Desktop { width: raw.x.to_u16(), height: raw.y.to_u16() }, scale: raw.code.to_u32() })
             }
         }
+        12 => events.push(.Mic),
         _ => {} // events SDL sends that nothing here uses
     }
     false
