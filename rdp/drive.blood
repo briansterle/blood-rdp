@@ -150,6 +150,7 @@ pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> Dr
             if d.capable { d.announce(mut out) }
         }
         IO_REQUEST => {
+            if !d.can_share() { return .Nothing }
             r.skip(20)?
             return .Asked
         }
@@ -158,9 +159,11 @@ pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> Dr
     .Nothing
 }
 
+priv fn Drives.can_share(d: Drives) -> bool { d.logged_on || !d.tells || d.minor <= VERSION_MINOR_XP }
+
 /// Offers folders and printers that have not been announced yet, once the user has logged on.
 priv fn Drives.announce(mut d: Drives, mut out: Vec<Vec<u8>>) {
-    if !(d.logged_on || !d.tells || d.minor <= VERSION_MINOR_XP) { return }
+    if !d.can_share() { return }
     let send_drives = !d.announced_drives && !d.names.is_empty()
     let send_printers = d.server_printers && d.announced_printers < d.printers.len()
     let printer_count = if send_printers { d.printers.len() - d.announced_printers } else { 0 }

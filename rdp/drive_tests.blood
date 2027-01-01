@@ -96,6 +96,17 @@ test "a server without drives is not told of the capability, and printers are no
     assert answer.len() == 1
 }
 
+test "requests arriving before user logon are ignored when the server announces logon" {
+    let d = Drives.new(["work"], "pc")
+    let out: Vec<Vec<u8>> = []
+    let _ = hear(mut d, ANNOUNCE)?
+    let _ = hear(mut d, offer(4))?
+    let message = request(0, 0, open_body(0x8000_0000, 1, 0x40, "\\secret.txt"))
+    assert d.receive(message, mut out)? == .Nothing
+    let _ = hear(mut d, LOGGED_ON)?
+    assert d.receive(message, mut out)? == .Asked
+}
+
 /// A request with number 9 about file 3 of the first folder.
 priv fn request(major: u32, minor: u32, body: [u8]) -> Vec<u8> {
     let out: Vec<u8> = b"rDRI\x01\x00\x00\x00\x03\x00\x00\x00\x09\x00\x00\x00".to_vec()
