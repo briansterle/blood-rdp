@@ -18,5 +18,10 @@ Package {
             c_sources: ["no_selection_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
+        windows: Link {
+            c_sources: ["win_selection_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["user32", "kernel32"]
+        }
     }
 }

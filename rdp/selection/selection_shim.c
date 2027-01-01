@@ -160,6 +160,8 @@ fail:
 }
 
 int32_t rx_fd(rx_selection *s) { return xcb_get_file_descriptor(s->x); }
+int32_t rx_wait(rx_selection *s, int32_t timeout_ms) { (void)s; (void)timeout_ms; return -1; }
+void rx_wake(rx_selection *s) { (void)s; }
 
 static size_t limit_of(const rx_selection *s) { return s->limits[s->in_kind]; }
 

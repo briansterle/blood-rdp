@@ -9,6 +9,8 @@ pub shareable extern service Sys {
     priv fn open(name: [u8], cookie: [u8], text_limit: u64, picture_limit: u64, files_limit: u64) -> Option<Handle> = "rx_open"
     priv fn close(s: Handle) = "rx_close"
     priv fn fd(s: Handle) -> i32 = "rx_fd"
+    priv fn wait(s: Handle, timeout_ms: i32) -> i32 = "rx_wait"
+    priv fn wake(s: Handle) = "rx_wake"
     priv fn poll(s: Handle) -> i64 = "rx_poll"
     priv fn copy(s: Handle, mut out: [u8]) -> u64 = "rx_copy"
     priv fn kind(s: Handle) -> u32 = "rx_kind"
@@ -22,6 +24,7 @@ pub shareable extern service Sys {
 const TEXT: u32 = 0
 const PICTURE: u32 = 1
 const FILES: u32 = 2
+const PICTURE_DIB: u32 = 3
 
 pub linear struct Selection { priv handle: Handle }
 
@@ -38,6 +41,17 @@ pub fn Selection.close(move s: Selection) needs { Sys } {
     Sys.close(handle)
 }
 
+/// Copyable handle allowing a waiter task to block on `Selection` changes without moving it.
+@derive(Copy)
+pub struct SelectionWait { priv handle: Handle }
+
+pub fn Selection.waiter(s: Selection) -> SelectionWait { SelectionWait { handle: s.handle } }
+
+/// Blocks until clipboard events arrive, `wake` is called, or `timeout_ms` elapses.
+pub fn SelectionWait.wait(w: SelectionWait, timeout_ms: i32) -> i32 needs { Sys } { Sys.wait(w.handle, timeout_ms) }
+
+pub fn SelectionWait.wake(w: SelectionWait) needs { Sys } { Sys.wake(w.handle) }
+
 /// Becomes readable when clipboard events arrive. Call `take` once before waiting on it,
 /// because XCB may already have buffered an event.
 pub fn Selection.fd(s: Selection) -> i32 needs { Sys } { Sys.fd(s.handle) }
@@ -53,6 +67,10 @@ pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
     buf.truncate(got)
     .Some(match kind {
         PICTURE => .Picture(buf),
+        PICTURE_DIB => {
+            let .Some(png) = rdp.png_of_dib(buf) else { return .None }
+            .Picture(png)
+        },
         FILES => .Files(rdp.paths_of_uris(std.text.from_utf8_lossy(buf))),
         _ => .Text(std.text.from_utf8_lossy(buf)),
     })
@@ -62,7 +80,10 @@ pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
 pub fn Selection.set(s: Selection, clip: rdp.Clip) needs { Sys } {
     match clip {
         .Text(text) => Sys.set(s.handle, TEXT, std.bytes.of_str(text), []),
-        .Picture(png) => Sys.set(s.handle, PICTURE, png, []),
+        .Picture(png) => {
+            let dib: Vec<u8> = if std.os.target() is .Windows { rdp.dib_of_png(png) ?? [] } else { [] }
+            Sys.set(s.handle, PICTURE, png, dib)
+        },
         .Files(paths) => Sys.set(s.handle, FILES, std.bytes.of_str(rdp.uris_of_paths(paths)), std.bytes.of_str(rdp.copied_uris(paths))),
     }
 }

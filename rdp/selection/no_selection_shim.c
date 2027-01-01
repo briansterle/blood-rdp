@@ -9,6 +9,8 @@ void *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cooki
 }
 void rx_close(void *s) { (void)s; }
 int32_t rx_fd(void *s) { (void)s; return -1; }
+int32_t rx_wait(void *s, int32_t timeout_ms) { (void)s; (void)timeout_ms; return -1; }
+void rx_wake(void *s) { (void)s; }
 int64_t rx_poll(void *s) { (void)s; return -1; }
 uint64_t rx_copy(void *s, uint8_t *out, size_t cap) {
     (void)s; (void)out; (void)cap;
