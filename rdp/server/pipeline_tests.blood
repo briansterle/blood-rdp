@@ -122,6 +122,25 @@ test "a client may begin the graphics anew" {
     }
 }
 
+test "another size gives up the old surface before the new one" {
+    let tx: Vec<u8> = []
+    let p = towards(true, false, mut tx)
+    p.stage = .Ready
+    tx.clear()
+    p.resize(rdp.Desktop { width: 640, height: 480 }, mut tx)
+    // The segment holds the commands as they are, each behind its number and no flags.
+    let deleted = position(tx, [0x0A, 0, 0, 0, 10, 0, 0, 0])
+    let reset = position(tx, [0x0E, 0, 0, 0])
+    let made = position(tx, [0x09, 0, 0, 0, 15, 0, 0, 0])
+    assert deleted < reset && reset < made && made < tx.len()
+}
+
+/// Where `part` begins in `all`, or the length of `all`.
+priv fn position(all: [u8], part: [u8]) -> u64 {
+    for i in 0..all.len() { if i + part.len() <= all.len() && all[i..i + part.len()] == part { return i } }
+    all.len()
+}
+
 test "no dynamic message traps" (seed: u64, mut tape: std.Tape) {
     let tx: Vec<u8> = []
     let p = towards(tape.pick(2) == 0, true, mut tx)

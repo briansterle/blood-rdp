@@ -325,6 +325,8 @@ fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) {
         p.in_frame = false
         p.push(.End { frame: p.frame })
     }
+    // The Windows App takes a second surface with the same number for an error, even after a reset.
+    p.push(.DeleteSurface { surface: SURFACE })
     rdp.graphics.push_reset_graphics(mut p.commands, size.width.to_u32(), size.height.to_u32(), p.monitors)
     p.push(.CreateSurface { surface: SURFACE, width: size.width, height: size.height })
     p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
