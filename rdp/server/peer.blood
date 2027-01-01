@@ -71,10 +71,12 @@ pub linear struct Peer {
     priv clock: std.time.Timer
     priv pipeline: Pipeline
     priv motion: rdp.graphics.Motion
-    priv planes: rdp.h264.Planes
-    /// Opened when something moves for the first time.
-    priv video: Option<rdp.h264.Encoder>
+    priv strips: Strips
     priv quantizer: u8
+    /// Whether video is small rather than quickly made.
+    priv is_small: bool
+    /// Whether there was video yet.
+    priv has_video: bool
     /// How many pictures in a row were mostly new, and not just moved.
     priv misses: u64
     /// What 1024 pixels have been taking without loss.
@@ -161,9 +163,10 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         clock: std.time.Timer.start()
         pipeline
         motion: rdp.graphics.Motion.new(width, height)
-        planes: rdp.h264.Planes.new(width, height)
-        video: .None
+        strips: Strips.new(session.desktop)
         quantizer: FINE
+        is_small: false
+        has_video: false
         density: 1024
         misses: 0
         moving: []
@@ -251,8 +254,8 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ServerHandshake, d
 }
 
 pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } {
-    let Peer { link, video, .. } = move p
-    if move video is .Some(encoder) { encoder.close() }
+    let Peer { link, strips, .. } = move p
+    strips.close()
     rdp.Mcs.Disconnect.encode(mut link.tx)
     link.flush() ?? ()
     link.close()
@@ -436,8 +439,8 @@ pub fn Peer.resize(mut p: Peer, size: rdp.Desktop) needs { std.sys.Net, rdp.tls.
     p.session.desktop = size
     p.tracker = rdp.codec.Tracker.new(width, height)
     p.motion = rdp.graphics.Motion.new(width, height)
-    p.planes = rdp.h264.Planes.new(width, height)
-    if std.mem.take(mut p.video) is .Some(encoder) { encoder.close() }
+    std.mem.replace(mut p.strips, Strips.new(size)).close()
+    p.is_small = false
     p.moving.clear()
     let cols = (width + rdp.codec.TILE - 1) / rdp.codec.TILE
     p.moving_columns = cols
@@ -510,11 +513,11 @@ pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
 
 /// Sends what changed in `image`, until all of it is sent or the network has enough for now.
 /// Returns how many bytes that took.
-pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
+pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
     if p.pipeline.is_ready() { p.draw_frame(image)? } else { p.draw_bitmaps(image)? }
 }
 
-priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
+priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
     let sent: u64 = 0
     let now = p.clock.elapsed_ms()
     if p.fresh {
@@ -540,10 +543,8 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
         let changes = std.mem.take(mut p.changes)
         changes.clear()
         let pixels: u64 = 0
-        while p.tracker.next(image, mut p.left) is .Some(changed) {
-            changes.push(changed)
-            pixels += changed.width * changed.height
-        }
+        p.tracker.changes(image, mut p.left, mut changes)
+        for changed in changes { pixels += changed.width * changed.height }
         p.motion.relax(p.pipeline.pace.budget() is .None)
         let scarce = pixels * p.density / 1024 > p.most_lossless()
         for changed in changes { p.draw_change(image, changed, scarce, now) }
@@ -568,7 +569,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
 }
 
 /// Puts one change into the frame, or its tile among those for the video codec.
-priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec.Rect, scarce: bool, now: u64) needs { rdp.h264.Sys } {
+priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec.Rect, scarce: bool, now: u64) {
     let tile = p.tracker.tile_of(changed)
     let tile_idx = tile.y / rdp.codec.TILE * p.moving_columns + tile.x / rdp.codec.TILE
     // Video meant for this tile would be drawn last, over what is newer. Then all of it goes now.
@@ -576,7 +577,6 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
     let color = image.plain(area)
     // A large picture goes as video in all its parts, so that none of them stands out.
     if (scarce || color is .None) && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
-        p.planes.draw(image, tile)
         // It may be there from before the network was full. Clients refuse areas that overlap.
         if !p.moving_mask[tile_idx] {
             p.moving_mask[tile_idx] = true
@@ -601,28 +601,28 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
 }
 
 /// Puts the tiles that go to the video codec into the frame.
-priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { rdp.h264.Sys } {
+priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { std.tasks.Tasks, rdp.h264.Sys } {
     if p.moving.len() == 0 { return }
     let tiles = std.mem.take(mut p.moving)
     for tile in tiles { p.moving_mask[tile.y / rdp.codec.TILE * p.moving_columns + tile.x / rdp.codec.TILE] = false }
-    p.coded.clear()
     let budget = p.pipeline.pace.budget()
-    let was_small = (p.video is .Some(video)) && video.small
-    let small = should_be_small(image.width * image.height, budget, was_small)
-    if small != was_small && std.mem.take(mut p.video) is .Some(other) { other.close() }
-    if p.video is .None && budget is .Some(_) { p.quantizer = COARSE }
-    rdp.graphics.push_h264_areas(mut p.coded, tiles, p.quantizer)
-    let whole = rdp.codec.Rect { x: 0, y: 0, width: image.width, height: image.height }
-    match p.encode_planes(small) {
-        true => {
-            p.pipeline.draw(.H264, whole, p.coded, mut p.link.tx)
-            p.quantizer = next_quantizer(p.quantizer, p.coded.len(), budget)
+    let small = should_be_small(image.width * image.height, budget, p.is_small)
+    if (small != p.is_small || !p.has_video) && budget is .Some(_) { p.quantizer = COARSE }
+    p.is_small = small
+    p.has_video = true
+    if p.strips.encode(image, tiles, p.quantizer, small) {
+        let size: u64 = 0
+        for i in 0..p.strips.len() {
+            let .Some(drawn) = p.strips.take(i) else { continue }
+            size += drawn.coded.len()
+            p.pipeline.draw_video(i, drawn.tiles, drawn.coded, mut p.link.tx)
+            p.strips.put_back(i, drawn)
         }
-        false => {
-            // Without an encoder everything goes lossless, starting with what was meant for it.
-            p.pipeline.h264 = false
-            for tile in tiles { p.tracker.forget(tile) }
-        }
+        p.quantizer = next_quantizer(p.quantizer, size, budget)
+    } else {
+        // Without an encoder everything goes lossless, starting with what was meant for it.
+        p.pipeline.h264 = false
+        for tile in tiles { p.tracker.forget(tile) }
     }
     tiles.clear()
     p.moving = tiles
@@ -634,19 +634,6 @@ priv fn next_quantizer(last: u8, size: u64, budget: Option<u64>) -> u8 {
     if size > most { std.num.min(if size > most * 3 { last + 6 } else { last + 3 }, COARSEST) }
     else if size * 3 < most { std.num.max(last - 1, QUANTIZER) }
     else { last }
-}
-
-priv fn Peer.encode_planes(mut p: Peer, small: bool) -> bool needs { rdp.h264.Sys } {
-    let encoder = match std.mem.take(mut p.video) {
-        .Some(open) => open,
-        .None => rdp.h264.Encoder.open(p.planes, p.quantizer, video_threads(p.session.desktop.width.to_u64(), p.session.desktop.height.to_u64()), small) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
-    }
-    let coded = try {
-        encoder.set_quantizer(p.quantizer)?
-        encoder.encode(p.planes, mut p.coded)?
-    }
-    if std.mem.replace(mut p.video, .Some(encoder)) is .Some(stale) { stale.close() }
-    coded is .Ok(_)
 }
 
 priv fn Peer.draw_bitmaps(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
@@ -693,7 +680,7 @@ priv fn Peer.push_tile(mut p: Peer, image: rdp.codec.Image, tile: rdp.codec.Rect
 pub fn Peer.fd(p: Peer) -> std.os.BorrowedFd { p.link.fd() }
 
 /// Sends what waits for room, and appends the input that has arrived to `events`. Never waits.
-pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
+pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.link.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error } {
     p.link.flush()?
     let _ = p.link.receive()?
     while p.link.take_buffered()? {}
@@ -726,7 +713,7 @@ pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net,
     p.link.flush()?
 }
 
-priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { std.sys.Clock, rdp.link.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error } {
     match rdp.Mcs.decode(rdp.data_payload(pdu)?)? {
         .Disconnect => fail rdp.link.Error.Closed,
         .Data { channel, payload } if channel == p.session.sender.channel => {
@@ -758,7 +745,11 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
         .Data { channel, payload } if p.pipeline.carries(channel) => {
             let mic_msgs: Vec<Vec<u8>> = []
             let mic_opened = false
-            if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx, mut mic_msgs, mut mic_opened)? { p.tracker.reset() }
+            if p.pipeline.receive(payload, p.clock.elapsed_ms(), p.link.way(), mut p.link.tx, mut mic_msgs, mut mic_opened)? {
+                p.tracker.reset()
+                p.strips.restart()
+                p.has_video = false
+            }
             if mic_opened {
                 p.mic = rdp.Microphone.new(.Server)
                 let out: Vec<Vec<u8>> = []

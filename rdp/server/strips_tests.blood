@@ -1,0 +1,24 @@
+namespace rdp.server
+
+test "strips cover a large desktop without gaps, and a small one stays whole" {
+    assert bands(rdp.Desktop { width: 1920, height: 1200 }) == [Band { top: 0, height: 1200 }]
+    for height in [1400u16, 2160, 2193, 4320] {
+        let parts = bands(rdp.Desktop { width: 3840, height })
+        assert parts.len() > 1 && parts.len() <= MOST_STRIPS
+        let next: u64 = 0
+        for part in parts {
+            assert part.top == next && part.top % rdp.codec.TILE == 0 && part.height > 0
+            next += part.height
+        }
+        assert next == height.to_u64()
+    }
+}
+
+priv fn tile(column: u64, row: u64) -> rdp.codec.Rect { rdp.codec.Rect { x: column * 64, y: row * 64, width: 64, height: 64 } }
+
+test "tiles join into few rectangles, whatever their order" {
+    assert joined([tile(2, 1), tile(1, 0), tile(1, 1), tile(2, 0)]) == [rdp.codec.Rect { x: 64, y: 0, width: 128, height: 128 }]
+    let apart = joined([tile(0, 0), tile(2, 0), tile(0, 1)])
+    assert apart == [rdp.codec.Rect { x: 0, y: 0, width: 64, height: 128 }, tile(2, 0)]
+    assert joined([]).is_empty()
+}

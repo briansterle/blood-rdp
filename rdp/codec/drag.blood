@@ -1,0 +1,297 @@
+/// Finds a window that was dragged, in any direction.
+///
+/// Lines of the old picture, one every few rows, and columns of the new one, one every few pixels, cross somewhere in
+/// whatever moved. Snippets of the lines are looked up from every row of the columns, and the distance most of them
+/// agree on is checked against the pixels themselves. All of it runs on several threads.
+namespace rdp.codec
+
+/// How long a snippet is. Shorter ones repeat in text.
+const SNIPPET: u64 = 24
+/// How far lines and columns are apart. More would miss small windows.
+const MESH: u64 = 32
+/// Most places to remember. Large areas get fewer lines.
+const MOST_PLACES: u64 = 1 << 16
+/// Snippets that must agree on a distance.
+const LEAST_AGREED: u64 = 6
+/// Room to count distances in. Text has many snippets that look alike, so most of them are wrong and come up once.
+const BALLOT: u64 = 1 << 15
+/// How many of its places one distance tries.
+const TRIES: u64 = 8
+
+/// A copy is made of bands of this many rows, in cells of this many pixels.
+const BAND: u64 = 8
+const CELL: u64 = 16
+/// Least width of a copy, and least number of pixels in a band that it must put right.
+const LEAST_WIDTH: u64 = 32
+const LEAST_GAIN: u64 = 128
+
+/// A place in the table that stands for several.
+const MANY_PLACES: u64 = 0xFFFF_FFFF
+
+/// Which tiles the peer has.
+struct Sound { tiles: Vec<bool>, columns: u64 }
+
+/// Whether it has all tiles that `width` pixels from `x` in row `y` lie in.
+fn Sound.covers(s: Sound, x: u64, y: u64, width: u64) -> bool {
+    let row = y / TILE * s.columns
+    for column in x / TILE..(x + width - 1) / TILE + 1 { if !s.tiles[row + column] { return false } }
+    true
+}
+
+/// Scratch tables, kept between pictures.
+struct Places {
+    /// Where snippets of the old picture were.
+    priv known: Vec<u64>
+    /// Distances in the upper 48 bits, and how many snippets agree on each.
+    priv ballot: Vec<u64>
+}
+
+fn Places.new() -> Places { Places { known: [], ballot: [] } }
+
+/// Part of a band that is the same as what was elsewhere.
+@derive(Copy)
+priv struct Run { from: u64, to: u64 }
+
+const BASE: u64 = 0x517C_C1B7_2722_0A95
+
+/// `BASE` to the power of `SNIPPET`.
+@overflow(wrap)
+priv fn outgoing() -> u64 {
+    let p: u64 = 1
+    for _ in 0..SNIPPET { p = p * BASE }
+    p
+}
+
+/// Spreads a sum over all bits. The upper half tells snippets apart, and the lower one is where to look.
+@overflow(wrap)
+priv fn mixed(sum: u64) -> u64 {
+    let a = (sum ^ (sum >> 32)) * 0x9E37_79B9_7F4A_7C15
+    (a ^ (a >> 29)) | 1 << 32
+}
+
+/// What a snippet adds up to, or 0 if it has one color only and could be anywhere.
+@overflow(wrap)
+priv fn sum_of(row: [u32]) -> u64 {
+    let sum: u64 = 0
+    let varied: u32 = 0
+    for c in row {
+        varied |= c ^ row[0]
+        sum = sum * BASE + c.to_u64()
+    }
+    if varied == 0 { 0 } else { mixed(sum) }
+}
+
+/// Puts every snippet of the lines in `area` into `table`, as the upper half of its sum and its place.
+@overflow(wrap)
+priv fn fill_table(mut table: Vec<u64>, old: Image, area: Rect, sound: Sound) {
+    let lines = std.num.max(std.num.min((area.height + MESH - 1) / MESH, MOST_PLACES / area.width), 1)
+    let size: u64 = 1024
+    while size < lines * area.width * 2 { size *= 2 }
+    wipe(mut table, size)
+    let gone = outgoing()
+    for line in 0..lines {
+        let y = area.y + (2 * line + 1) * area.height / (2 * lines)
+        let row = old.row(area.x, y, area.width)
+        let sum: u64 = 0
+        // How many pixels up to here have the same color.
+        let same: u64 = 0
+        for i in 0..row.len() {
+            sum = sum * BASE + row[i].to_u64()
+            if i >= SNIPPET { sum -= row[i - SNIPPET].to_u64() * gone }
+            same = if i > 0 && row[i] == row[i - 1] { same + 1 } else { 1 }
+            if i + 1 < SNIPPET || same >= SNIPPET { continue }
+            let x = area.x + i + 1 - SNIPPET
+            if !sound.covers(x, y, SNIPPET) { continue }
+            put(mut table, mixed(sum), x << 16 | y)
+        }
+    }
+}
+
+priv fn put(mut table: Vec<u64>, key: u64, place: u64) {
+    let mask = table.len() - 1
+    let at = key & mask
+    while table[at] != 0 {
+        if table[at] >> 32 == key >> 32 {
+            table[at] |= MANY_PLACES
+            return
+        }
+        at = (at + 1) & mask
+    }
+    table[at] = key >> 32 << 32 | place
+}
+
+/// Where the snippet with this key was, if that is clear.
+priv fn look_up(table: [u64], key: u64) -> Option<(u64, u64)> {
+    let mask = table.len() - 1
+    let at = key & mask
+    while table[at] != 0 {
+        if table[at] >> 32 == key >> 32 {
+            let place = table[at] & MANY_PLACES
+            return if place == MANY_PLACES { .None } else { .Some((place >> 16, place & 0xFFFF)) }
+        }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// A distance from a new to an old place in 48 bits, and back.
+priv fn packed(dx: i64, dy: i64) -> u64 { (dx + (1 << 23)).to_u64() << 24 | (dy + (1 << 23)).to_u64() }
+priv fn unpacked(vote: u64) -> (i64, i64) { ((vote >> 24).to_i64() - (1 << 23), (vote & 0xFF_FFFF).to_i64() - (1 << 23)) }
+
+/// What the column at `x` says about the distance, one vote for each snippet.
+priv fn ask_column(known: [u64], old: Image, new: Image, area: Rect, x: u64) -> Vec<u64> {
+    let votes: Vec<u64> = []
+    for y in area.y..area.y + area.height {
+        let row = new.row(x, y, SNIPPET)
+        if row == old.row(x, y, SNIPPET) { continue }
+        let key = sum_of(row)
+        if key == 0 { continue }
+        if look_up(known, key) is .Some((from_x, from_y)) { votes.push(packed(from_x.to_i64() - x.to_i64(), from_y.to_i64() - y.to_i64())) }
+    }
+    votes
+}
+
+/// Counts `vote` and returns how many there are like it, or 0 if there is no room.
+@overflow(wrap)
+priv fn count(mut ballot: Vec<u64>, vote: u64) -> u64 {
+    let at = vote * 0x9E37_79B9_7F4A_7C15 >> 40
+    for i in 0..TRIES {
+        let slot = (at + i) & (BALLOT - 1)
+        if ballot[slot] == 0 { ballot[slot] = vote << 16 }
+        if ballot[slot] >> 16 == vote {
+            if ballot[slot] & 0xFFFF < 0xFFFF { ballot[slot] += 1 }
+            return ballot[slot] & 0xFFFF
+        }
+    }
+    0
+}
+
+/// The distance from the new to the old place that most snippets agree on.
+priv fn drag_distance(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound) -> Option<(i64, i64)> needs { std.tasks.Tasks } {
+    fill_table(mut p.known, old, area, sound)
+    let known: [u64] = p.known
+    let columns = [area.x + i * MESH for i in 0..(area.width - SNIPPET) / MESH + 1]
+    let asked = std.tasks.par_map_dynamic(columns, 4) { x => ask_column(known, old, new, area, x) }
+    wipe(mut p.ballot, BALLOT)
+    let (best, most) = (packed(0, 0), LEAST_AGREED - 1)
+    for votes in asked {
+        for vote in votes {
+            let count = count(mut p.ballot, vote)
+            if count > most {
+                best = vote
+                most = count
+            }
+        }
+    }
+    if best == packed(0, 0) { .None } else { .Some(unpacked(best)) }
+}
+
+priv fn wipe(mut v: Vec<u64>, size: u64) {
+    if v.len() == size { for i in 0..size { v[i] = 0 } } else { v = Vec.filled(size, 0) }
+}
+
+/// The parts of the rows from `y` on, `height` of them, that were at this distance, and that are worth a copy.
+priv fn runs_of(old: Image, new: Image, area: Rect, y: u64, height: u64, dx: i64, dy: i64, sound: Sound) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let from = y.to_i64() + dy
+    if from < 0 || from + height.to_i64() > old.height.to_i64() { return runs }
+    let end = area.x + area.width
+    let (start, gain) = (area.x, 0u64)
+    let x = area.x
+    while x < end {
+        let width = std.num.min(CELL, end - x)
+        let gained = gain_of(old, new, Rect { x, y, width, height }, x.to_i64() + dx, from.to_u64(), sound)
+        if gained is .Some(more) { gain += more } else {
+            if x - start >= LEAST_WIDTH && gain >= LEAST_GAIN { runs.push(Run { from: start, to: x }) }
+            start = x + width
+            gain = 0
+        }
+        x += width
+    }
+    if end > start && end - start >= LEAST_WIDTH && gain >= LEAST_GAIN { runs.push(Run { from: start, to: end }) }
+    runs
+}
+
+/// How many pixels of changed rows a copy from `from_x`, `from_y` puts right, or `.None` if it would not be exact.
+priv fn gain_of(old: Image, new: Image, cell: Rect, from_x: i64, from_y: u64, sound: Sound) -> Option<u64> {
+    if from_x < 0 || from_x + cell.width.to_i64() > old.width.to_i64() { return .None }
+    let x = from_x.to_u64()
+    if !sound.covers(x, from_y, cell.width) || !sound.covers(x, from_y + cell.height - 1, cell.width) { return .None }
+    let gain: u64 = 0
+    for i in 0..cell.height {
+        let row = new.row(cell.x, cell.y + i, cell.width)
+        if row != old.row(x, from_y + i, cell.width) { return .None }
+        if row != old.row(cell.x, cell.y + i, cell.width) { gain += cell.width }
+    }
+    .Some(gain)
+}
+
+/// Appends the copies that bring what was dragged within `area` to its new place, in an order in which none reads what
+/// another wrote.
+fn drag_moves(mut p: Places, old: Image, new: Image, area: Rect, sound: Sound, mut moves: Vec<Move>) needs { std.tasks.Tasks } {
+    if area.width < 2 * MESH || area.height < 2 * MESH || old.width > 0xFFFF || old.height > 0xFFFF { return }
+    let .Some((dx, dy)) = drag_distance(mut p, old, new, area, sound) else { return }
+    let bands: Vec<u64> = [i for i in 0..(area.height + BAND - 1) / BAND]
+    let found = std.tasks.par_map_dynamic(bands, 8) { i =>
+        let y = area.y + i * BAND
+        runs_of(old, new, area, y, std.num.min(BAND, area.y + area.height - y), dx, dy, sound)
+    }
+    // Equal runs of bands that touch are one copy. Each is an area of its own, so only their order matters.
+    let whole: Vec<Rect> = []
+    let open: Vec<u64> = []
+    for i in bands {
+        let y = area.y + i * BAND
+        let height = std.num.min(BAND, area.y + area.height - y)
+        let next: Vec<u64> = []
+        for run in found[i] {
+            let at: Option<u64> = .None
+            for k in open { if whole[k].x == run.from && whole[k].width == run.to - run.from { at = .Some(k) } }
+            if at is .Some(k) {
+                whole[k].height += height
+                next.push(k)
+            } else {
+                next.push(whole.len())
+                whole.push(Rect { x: run.from, y, width: run.to - run.from, height })
+            }
+        }
+        open = next
+    }
+    for to in in_order(whole, dx, dy) { moves.push(Move { to, x: (to.x.to_i64() + dx).to_u64(), y: (to.y.to_i64() + dy).to_u64() }) }
+}
+
+/// Most copies to put in order. Small ones beyond that are not worth it.
+const MOST_COPIES: u64 = 256
+
+/// Orders copies that all moved alike so that each reads before another writes there. There always is such an order, as
+/// things that do not overlap can leave in one direction one by one.
+fn in_order(move all: Vec<Rect>, dx: i64, dy: i64) -> Vec<Rect> {
+    if all.len() > MOST_COPIES {
+        std.sort.sort_by_key(mut all) { r => u64.MAX - r.width * r.height }
+        all.truncate(MOST_COPIES)
+    }
+    // How many others read from where each writes.
+    let readers: Vec<u64> = [readers_of(all, one, dx, dy) for one in all]
+    let (out, next): (Vec<Rect>, Vec<u64>) = ([], [])
+    for i in 0..all.len() { if readers[i] == 0 { next.push(i) } }
+    while (try next.pop()) is .Ok(i) {
+        out.push(all[i])
+        for k in 0..all.len() {
+            if k == i || !reads(all[i], all[k], dx, dy) { continue }
+            readers[k] -= 1
+            if readers[k] == 0 { next.push(k) }
+        }
+    }
+    out
+}
+
+priv fn readers_of(all: [Rect], one: Rect, dx: i64, dy: i64) -> u64 {
+    let count: u64 = 0
+    for other in all { if other != one && reads(other, one, dx, dy) { count += 1 } }
+    count
+}
+
+/// Whether the copy to `a` reads from where the one to `b` writes.
+priv fn reads(a: Rect, b: Rect, dx: i64, dy: i64) -> bool {
+    let (x, y) = (a.x.to_i64() + dx, a.y.to_i64() + dy)
+    x < (b.x + b.width).to_i64() && b.x.to_i64() < x + a.width.to_i64() && y < (b.y + b.height).to_i64() && b.y.to_i64() < y + a.height.to_i64()
+}

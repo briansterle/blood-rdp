@@ -25,6 +25,13 @@ pub fn Planes.draw(mut p: Planes, image: rdp.codec.Image, area: rdp.codec.Rect) 
     Sys.draw_planes(mut p.bytes.slice_mut(0, p.bytes.len()), p.width.to_u32(), p.height.to_u32(), image.pixels, image.width.to_u32(), image.height.to_u32(), area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())
 }
 
+/// Like `draw`, for planes that hold only the part of `image` from the row `top` on.
+pub fn Planes.draw_from(mut p: Planes, image: rdp.codec.Image, top: u64, area: rdp.codec.Rect) needs { Sys } requires top % 2 == 0 && area.x % 2 == 0 && area.y % 2 == 0 && area.y >= top && area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && area.y + area.height <= top + p.height {
+    let rows = std.num.min(image.height - top, p.height)
+    let part = image.pixels.view_of()[top * image.width..(top + rows) * image.width]
+    Sys.draw_planes(mut p.bytes.slice_mut(0, p.bytes.len()), p.width.to_u32(), p.height.to_u32(), part, image.width.to_u32(), rows.to_u32(), area.x.to_u32(), (area.y - top).to_u32(), area.width.to_u32(), area.height.to_u32())
+}
+
 /// Draws `area` on `image`, at the same place: the reverse of `draw`.
 pub fn Planes.show(p: Planes, mut image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } requires area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
     Sys.show_planes(p.bytes, p.width.to_u32(), p.height.to_u32(), mut image.pixels.slice_mut(0, image.pixels.len()), image.width.to_u32(), image.height.to_u32(), area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())

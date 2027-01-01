@@ -1,0 +1,140 @@
+/// Turns moving tiles into video. A large desktop is cut into strips that are encoded side by side, each as a stream of
+/// its own. A strip in which nothing moves costs nothing.
+namespace rdp.server
+
+/// Most strips, and the least rows of tiles in one.
+const MOST_STRIPS: u64 = 8
+const LEAST_ROWS: u64 = 4
+
+/// A part of the desktop over its full width.
+@derive(Copy, Eq, Show)
+struct Band { top: u64, height: u64 }
+
+/// The strips for a desktop of `size`. A small one stays whole, as what scrolls is then found over all of it.
+fn bands(size: rdp.Desktop) -> Vec<Band> {
+    let (width, height) = (size.width.to_u64(), size.height.to_u64())
+    if width * height <= SEARCHED { return [Band { top: 0, height }] }
+    let rows = (height + rdp.codec.TILE - 1) / rdp.codec.TILE
+    let side = std.num.max((rows + MOST_STRIPS - 1) / MOST_STRIPS, LEAST_ROWS) * rdp.codec.TILE
+    [Band { top: i * side, height: std.num.min(side, height - i * side) } for i in 0..(height + side - 1) / side]
+}
+
+/// What a strip has of one picture.
+@derive(Default)
+struct Drawn {
+    /// By their place on the desktop.
+    tiles: Vec<rdp.codec.Rect> = []
+    /// For the client, with places counted from the top of the strip.
+    coded: Vec<u8> = []
+}
+
+linear struct Strip {
+    priv band: Band
+    priv planes: rdp.h264.Planes
+    priv video: Option<rdp.h264.Encoder>
+    priv drawn: Drawn
+}
+
+linear struct Strips {
+    priv all: Vec<std.sync.Mutex<Strip>>
+    priv threads: u32
+}
+
+/// How a picture is to be encoded.
+@derive(Copy)
+struct Manner { quantizer: u8, small: bool, threads: u32 }
+
+fn Strips.new(size: rdp.Desktop) -> Strips {
+    let all: Vec<std.sync.Mutex<Strip>> = Vec.new_linear()
+    let parts = bands(size)
+    for band in parts {
+        all.push_linear(std.sync.Mutex.new(Strip { band, planes: rdp.h264.Planes.new(size.width.to_u64(), band.height), video: .None, drawn: Drawn {} }))
+    }
+    Strips { all, threads: if parts.len() > 1 { 1 } else { video_threads(size.width.to_u64(), size.height.to_u64()) } }
+}
+
+fn Strips.close(move s: Strips) needs { rdp.h264.Sys } {
+    let Strips { all, .. } = move s
+    all.drain_with { move one =>
+        let Strip { video, .. } = std.sync.Mutex.into_inner(move one)
+        if move video is .Some(encoder) { encoder.close() }
+    }
+}
+
+/// Has every stream begin anew, for a client that has none of them.
+fn Strips.restart(mut s: Strips) needs { rdp.h264.Sys } {
+    for i in 0..s.all.len() { s.all[i].with { mut strip => strip.stop() } }
+}
+
+priv fn Strip.stop(mut s: Strip) needs { rdp.h264.Sys } { if std.mem.take(mut s.video) is .Some(encoder) { encoder.close() } }
+
+/// Encodes `tiles` of `image`. Calls `take` with the number of each strip that has any. Returns false if there is no
+/// encoder.
+fn Strips.encode(mut s: Strips, image: rdp.codec.Image, tiles: [rdp.codec.Rect], quantizer: u8, small: bool) -> bool needs { std.tasks.Tasks, rdp.h264.Sys } {
+    let busy: Vec<u64> = []
+    for i in 0..s.all.len() {
+        let count = s.all[i].with { mut strip =>
+            strip.drawn.tiles.clear()
+            strip.drawn.coded.clear()
+            for tile in tiles { if tile.y >= strip.band.top && tile.y < strip.band.top + strip.band.height { strip.drawn.tiles.push(tile) } }
+            strip.drawn.tiles.len()
+        }
+        if count > 0 { busy.push(i) }
+    }
+    let manner = Manner { quantizer, small, threads: s.threads }
+    let all: [std.sync.Mutex<Strip>] = s.all
+    let done = std.tasks.par_map(busy) { i => all[i].with { mut strip => strip.encode(image, manner) } }
+    !done.contains(false)
+}
+
+fn Strips.len(s: Strips) -> u64 { s.all.len() }
+
+/// What strip `i` has of the last picture, or `.None` if nothing moved there. Hand it back with `put_back`, which keeps
+/// its memory for the next one.
+fn Strips.take(mut s: Strips, i: u64) -> Option<Drawn> {
+    s.all[i].with { mut strip => if strip.drawn.coded.is_empty() { .None } else { .Some(std.mem.take(mut strip.drawn)) } }
+}
+
+fn Strips.put_back(mut s: Strips, i: u64, move drawn: Drawn) { s.all[i].with { mut strip => strip.drawn = drawn } }
+
+priv fn Strip.encode(mut s: Strip, image: rdp.codec.Image, manner: Manner) -> bool needs { rdp.h264.Sys } {
+    for tile in s.drawn.tiles { s.planes.draw_from(image, s.band.top, tile) }
+    rdp.graphics.push_h264_areas(mut s.drawn.coded, [rdp.codec.Rect { y: tile.y - s.band.top, ..tile } for tile in s.drawn.tiles], manner.quantizer)
+    if (s.video is .Some(open)) && open.small != manner.small { s.stop() }
+    let encoder = match std.mem.take(mut s.video) {
+        .Some(open) => open,
+        .None => rdp.h264.Encoder.open(s.planes, manner.quantizer, manner.threads, manner.small) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
+    }
+    let coded = try {
+        encoder.set_quantizer(manner.quantizer)?
+        encoder.encode(s.planes, mut s.drawn.coded)?
+    }
+    if std.mem.replace(mut s.video, .Some(encoder)) is .Some(stale) { stale.close() }
+    coded is .Ok(_)
+}
+
+/// As few rectangles as it takes to cover `tiles`, where each row joins what lies side by side and equal rows join
+/// those above.
+fn joined(tiles: [rdp.codec.Rect]) -> Vec<rdp.codec.Rect> {
+    let sorted = tiles.to_vec()
+    std.sort.sort_by_key(mut sorted) { tile => (tile.y, tile.x) }
+    let runs: Vec<rdp.codec.Rect> = []
+    for tile in sorted {
+        let last = runs.len()
+        if last > 0 && runs[last - 1].y == tile.y && runs[last - 1].height == tile.height && runs[last - 1].x + runs[last - 1].width == tile.x {
+            runs[last - 1].width += tile.width
+        } else {
+            runs.push(tile)
+        }
+    }
+    let out: Vec<rdp.codec.Rect> = []
+    for run in runs {
+        let above: Option<u64> = .None
+        for i in 0..out.len() { if out[i].x == run.x && out[i].width == run.width && out[i].y + out[i].height == run.y { above = .Some(i) } }
+        match above {
+            .Some(i) => out[i].height += run.height,
+            .None => out.push(run),
+        }
+    }
+    out
+}

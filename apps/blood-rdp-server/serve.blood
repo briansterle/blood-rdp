@@ -142,7 +142,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<r
     }
 }
 
-priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut poller: std.sys.Poller, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
+priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut poller: std.sys.Poller, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -256,7 +256,7 @@ priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Op
 }
 
 /// Shows a moving test picture until the client leaves.
-pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
+pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     let size = peer.session.desktop
     let demo = Demo.new(size)
     let events: Vec<rdp.Input> = []

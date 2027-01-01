@@ -144,17 +144,8 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
             let incoming = width.to_u64() * height.to_u64()
             if used - existing + incoming > MAX_TOTAL_SURFACE_PIXELS { fail rdp.codec.Error.Malformed }
             if c.surfaces.len() >= MAX_SURFACES && existing == 0 { fail rdp.codec.Error.Malformed }
-            match c.backed_id() {
-                .Some(id) if id == surface => {
-                    c.detach(mut screen)
-                    c.drop_surface(surface)
-                }
-                .Some(_) => {
-                    c.demote(mut screen)
-                    c.drop_surface(surface)
-                }
-                .None => c.drop_surface(surface),
-            }
+            if c.backed_id() == .Some(surface) { c.detach(mut screen) }
+            c.drop_surface(surface)
             c.surfaces.push(Surface { id: surface, image: rdp.codec.Image.new(width.to_u64(), height.to_u64()), place: .None, damage: NOTHING, backed: false, steps: .None })
         }
         .DeleteSurface { surface } => {
@@ -164,7 +155,8 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
         .ShowSurface { surface, x, y } => {
             let i = c.find(surface)?
             let whole = rdp.codec.Rect { x: 0, y: 0, width: c.surfaces[i].image.width, height: c.surfaces[i].image.height }
-            if c.surfaces[i].backed && (x != 0 || y != 0) { c.demote(mut screen) }
+            // The screen can stand for a surface only as long as no other one shows. Those out of sight do not matter.
+            if (c.backed_id() is .Some(id)) && (id != surface || x != 0 || y != 0) { c.demote(mut screen) }
             c.surfaces[i].place = .Some((x.to_u64(), y.to_u64()))
             if c.surfaces.len() == 1 && !c.surfaces[i].backed && x == 0 && y == 0 && c.surfaces[i].image.width == screen.image.width && c.surfaces[i].image.height == screen.image.height {
                 c.surfaces[i].backed = true

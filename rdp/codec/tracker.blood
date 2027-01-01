@@ -99,9 +99,9 @@ pub fn Tracker.wanted(t: Tracker, limit: u64, mut areas: Vec<Rect>) {
 
 /// Finds what only moved in `image` within `area`, and takes the copies as made: the peer has to make
 /// them in this order. Only a `thorough` search, which costs more, finds what moved sideways too.
-pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, thorough: bool) -> Vec<Move> requires image.width == t.shown.width && image.height == t.shown.height {
+pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, thorough: bool) -> Vec<Move> needs { std.tasks.Tasks } requires image.width == t.shown.width && image.height == t.shown.height {
     let matcher = std.mem.replace(mut t.matcher, Matcher.new())
-    let moves = matcher.moves(t.shown, image, t.shown.clip(area), thorough) { source => t.states[t.index(source)] != .Missing }
+    let moves = matcher.moves(t.shown, image, t.shown.clip(area), thorough, Sound { tiles: [state != .Missing for state in t.states], columns: t.columns })
     t.matcher = matcher
     for move_ in moves {
         t.shown.shift_with(move_, mut t.line)
@@ -133,6 +133,39 @@ pub fn Tracker.next(mut t: Tracker, image: Image, mut limit: u64) -> Option<Rect
         return .Some(part)
     }
     .None
+}
+
+/// Tiles to look at before several threads do it.
+const MANY: u64 = 32
+
+/// Like `next` until `limit` is used up, appending to `parts`. Many tiles are compared side by side.
+pub fn Tracker.changes(mut t: Tracker, image: Image, mut limit: u64, mut parts: Vec<Rect>) needs { std.tasks.Tasks } requires image.width == t.shown.width && image.height == t.shown.height {
+    if std.num.min(limit, t.open) < MANY {
+        while t.next(image, mut limit) is .Some(part) { parts.push(part) }
+        return
+    }
+    let open: Vec<u64> = []
+    for step in 0..t.states.len() {
+        if open.len() == limit { break }
+        let i = (t.at + step) % t.states.len()
+        if t.states[i] != .Shown { open.push(i) }
+    }
+    let found = {
+        let known: Tracker = t
+        std.tasks.par_map(open) { i =>
+            let tile = known.bounds(i)
+            if known.states[i] == .Missing { tile } else { difference(known.shown, image, tile) }
+        }
+    }
+    for k in 0..open.len() {
+        t.states[open[k]] = .Shown
+        if found[k].is_empty() { continue }
+        copy_tile(mut t.shown, image, found[k])
+        parts.push(found[k])
+    }
+    t.open -= open.len()
+    limit -= open.len()
+    t.at = (open[open.len() - 1] + 1) % t.states.len()
 }
 
 /// The smallest part of `tile` that holds every difference. Both images have the same size.

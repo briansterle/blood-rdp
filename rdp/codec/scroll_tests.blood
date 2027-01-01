@@ -29,7 +29,7 @@ priv fn showing(image: Image) -> Tracker {
 }
 
 /// Does what a peer is told, starting from `peer`, and returns how many pixels were sent anew.
-priv fn follow(mut peer: Image, mut t: Tracker, image: Image) -> u64 {
+priv fn follow(mut peer: Image, mut t: Tracker, image: Image) -> u64 needs { std.tasks.Tasks } {
     t.mark(whole(image))
     for moved in t.scroll(image, whole(image), true) { peer.shift(moved) }
     let sent: u64 = 0
@@ -50,7 +50,7 @@ test "scrolled content is copied, and only the new rows are sent" {
             let new = long.cut(Rect { y: distance, ..area })
             let (from, to) = if down { (new.cut(area), old.cut(area)) } else { (old.cut(area), new.cut(area)) }
             let t = showing(from)
-            assert follow(mut from, mut t, to) == distance * 640
+            assert provide { std.tasks.PoolTasks } { follow(mut from, mut t, to) } == distance * 640
             assert from.pixels == to.pixels
         }
     }
@@ -61,7 +61,7 @@ test "a part of the screen can scroll" {
     let area = Rect { x: 100, y: 50, width: 400, height: 300 }
     let new = scrolled(old, old, area, 30)
     let t = showing(old)
-    let sent = follow(mut old, mut t, new)
+    let sent = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
     assert old.pixels == new.pixels
     assert sent < 400 * 300 / 2
 }
@@ -72,7 +72,7 @@ test "what the peer does not have is not copied" {
     let t = showing(old)
     t.mark(whole(new))
     t.forget(Rect { x: 128, y: 128, width: 64, height: 64 })
-    let moves = t.scroll(new, whole(new), true)
+    let moves = provide { std.tasks.PoolTasks } { t.scroll(new, whole(new), true) }
     assert moves.len() > 0
     for moved in moves {
         let hit = moved.to.x < 192 && moved.to.x + moved.to.width > 128 && moved.y < 192 && moved.y + moved.to.height > 128
@@ -90,7 +90,7 @@ test "whatever changes, the peer ends with the same picture" {
         if seed % 2 == 0 { new = scrolled(new, old, Rect { x: 200, y: 10, width: 120, height: 100 }, 150 - seed) }
         let t = showing(old)
         if seed % 5 == 0 { t.forget(Rect { x: 64, y: 0, width: 64, height: 270 }) }
-        let _ = follow(mut old, mut t, new)
+        let _ = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
         assert old.pixels == new.pixels
     }
 }
@@ -113,7 +113,7 @@ test "a dragged window moving diagonally or sideways is copied" {
         let new = Image.new(640, 480)
         let _ = new.blit(Rect { x: (ox + shift_x).to_u64(), y: (oy + shift_y).to_u64(), width: 240, height: 180 }, win)
         let t = showing(old)
-        let sent = follow(mut old, mut t, new)
+        let sent = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
         assert old.pixels == new.pixels
         // Most of the 240x180 window interior must be copied rather than resent.
         assert sent < 240 * 180 * 3 / 4
@@ -129,7 +129,7 @@ test "diagonal copies never borrow from missing tiles" {
     let t = showing(old)
     t.mark(whole(new))
     t.forget(Rect { x: 128, y: 128, width: 64, height: 64 })
-    let moves = t.scroll(new, whole(new), true)
+    let moves = provide { std.tasks.PoolTasks } { t.scroll(new, whole(new), true) }
     assert moves.len() > 0
     for m in moves {
         let hits_missing = m.x < 192 && m.x + m.to.width > 128 && m.y < 192 && m.y + m.to.height > 128
@@ -153,8 +153,35 @@ test "a dragged window with varying line widths is copied in every direction" {
         let _ = new.fill(whole(new), OPAQUE | 0x10_1010)
         let _ = new.blit(Rect { x: (150i64 + shift_x).to_u64(), y: (120i64 + shift_y).to_u64(), width: 260, height: 200 }, win)
         let t = showing(old)
-        let sent = follow(mut old, mut t, new)
+        let sent = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
         assert old.pixels == new.pixels
         assert sent < 260 * 200 / 2
+    }
+}
+
+test "a large window of text is copied however it is dragged" {
+    let win = Image.new(900, 700)
+    let _ = win.fill(whole(win), OPAQUE | 0x1E_1E2D)
+    // Letters of fifty shapes with smooth edges, which repeat all over.
+    for row in 0u64..23 {
+        for column in 0u64..60 {
+            let letter = (((row * 64 + column + 1) * 2_654_435_761 & 0xFFFF_FFFF) >> 16) % 60
+            if letter >= 50 { continue }
+            for y in 0u64..18 {
+                for x in 0u64..10 {
+                    let ink = ((letter * 180 + y * 10 + x + 1) * 2_654_435_761 & 0xFFFF_FFFF) >> 28
+                    if ink < 8 { win.pixels[(20 + row * 29 + y) * 900 + 30 + column * 14 + x] = OPAQUE | (0x1E_1E2D + ink * 0x10_1010).to_u32() }
+                }
+            }
+        }
+    }
+    for (shift_x, shift_y) in [(37i64, 0i64), (-61i64, 0i64), (5i64, -43i64), (-90i64, 71i64), (0i64, 29i64)] {
+        let (old, new) = (page(1400, 1000, 1), page(1400, 1000, 1))
+        let _ = old.blit(Rect { x: 200, y: 150, width: 900, height: 700 }, win)
+        let _ = new.blit(Rect { x: (200 + shift_x).to_u64(), y: (150 + shift_y).to_u64(), width: 900, height: 700 }, win)
+        let t = showing(old)
+        let sent = provide { std.tasks.PoolTasks } { follow(mut old, mut t, new) }
+        assert old.pixels == new.pixels
+        assert sent < 900 * 700 / 3
     }
 }

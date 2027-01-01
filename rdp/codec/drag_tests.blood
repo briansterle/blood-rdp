@@ -1,0 +1,13 @@
+namespace rdp.codec
+
+test "no copy reads what another has written" (seed: u64, mut tape: std.Tape) {
+    // Parts of a grid never overlap.
+    let all: Vec<Rect> = []
+    for row in 0u64..6 { for column in 0u64..6 { if tape.pick(3) > 0 { all.push(Rect { x: 200 + column * 50, y: 200 + row * 40, width: 20 + tape.pick(31), height: 10 + tape.pick(31) }) } } }
+    let (dx, dy) = (tape.pick(161).to_i64() - 80, tape.pick(161).to_i64() - 80)
+    if dx == 0 && dy == 0 { return }
+    let count = all.len()
+    let ordered = in_order(all, dx, dy)
+    assert ordered.len() == count
+    for i in 0..ordered.len() { for k in 0..i { assert !reads(ordered[i], ordered[k], dx, dy) } }
+}

@@ -1,4 +1,6 @@
-/// Finds content that only moved up or down, so that a peer can copy what it already has.
+/// Finds content that only moved, so that a peer can copy what it already has.
+///
+/// What moved up or down is found here, and what moved in any other way in `drag_moves`.
 ///
 /// Rows of one tile column are matched by key between the old and the new picture, and the distance
 /// most of them agree on is then checked against the pixels themselves, in every column.
@@ -27,19 +29,12 @@ struct Matcher {
     priv table: Vec<u32>
     /// Votes by distance.
     priv votes: Vec<u32>
-    /// Scratch tables for 2D move detection (orthogonal grid intersection).
-    priv drag_keys: Vec<u64>
-    priv drag_pos: Vec<u32>
-    priv drag_table: Vec<u32>
-    priv vote_keys: Vec<u64>
-    priv vote_counts: Vec<u32>
-    /// Scratch buffers for 2D band matching.
-    priv band_fit: Vec<bool>
-    priv band_gain: Vec<u64>
+    /// For `drag_moves`.
+    priv places: Places
 }
 
 fn Matcher.new() -> Matcher {
-    Matcher { keys: [], table: [], votes: [], drag_keys: [], drag_pos: [], drag_table: [], vote_keys: [], vote_counts: [], band_fit: [], band_gain: [] }
+    Matcher { keys: [], table: [], votes: [], places: Places.new() }
 }
 
 /// What tells a row from others, or 0 if it has one color only and could be anywhere.
@@ -96,326 +91,36 @@ priv fn Matcher.place(m: Matcher, key: u64) -> u64 {
     at
 }
 
-/// How many tiles of `area` the peer has exactly.
-priv fn count_sound_tiles(area: Rect, is_sound: Rect -> bool) -> u64 {
-    let count: u64 = 0
-    let y0 = area.y / TILE
-    let y1 = (area.y + area.height - 1) / TILE
-    let x0 = area.x / TILE
-    let x1 = (area.x + area.width - 1) / TILE
-    for ty in y0..y1 + 1 {
-        for tx in x0..x1 + 1 {
-            if is_sound(Rect { x: tx * TILE, y: ty * TILE, width: 1, height: 1 }) { count += 1 }
-        }
-    }
-    count
-}
+/// An area of this many pixels is searched for what was dragged first, as that finds all that scrolled too.
+const LARGE: u64 = 400_000
 
 /// Finds what moved within `area`, which starts at a tile. Make the copies in the order given and
 /// look at the result again: where several distances mix, one may read what another wrote.
-/// `is_sound` tells whether the peer has exactly what `old` shows in an area.
-/// Only a `thorough` search, which costs more, finds what moved sideways too.
-fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: bool, is_sound: Rect -> bool) -> Vec<Move> {
+/// `sound` tells which tiles the peer has as `old` shows them.
+/// Only a `thorough` search, which costs more, finds all that a quick one may miss.
+fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: bool, sound: Sound) -> Vec<Move> needs { std.tasks.Tasks } {
     let moves: Vec<Move> = []
     let columns = (area.width + TILE - 1) / TILE
     if area.height < LEAST_ROWS { return moves }
-    // Nothing can be copied while every tile in the area is missing or rough (e.g. full video).
-    let sound = count_sound_tiles(area, is_sound)
-    if sound == 0 { return moves }
+    // Nothing can be copied while every tile is missing.
+    if !sound.tiles.contains(true) { return moves }
+    let is_large = area.width * area.height >= LARGE
+    if is_large {
+        drag_moves(mut m.places, old, new, area, sound, mut moves)
+        if moves.len() > 0 || !thorough { return moves }
+    }
     let asked: u64 = columns
     for probe in 0..PROBES {
         let column = (2 * probe + 1) * columns / (2 * PROBES)
         if column == asked { continue }
         asked = column
         if m.distance(old, new, column_of(area, column)) is .Some(distance) {
-            for i in 0..columns { push_moves(mut moves, old, new, column_of(area, i), distance, is_sound) }
+            for i in 0..columns { push_moves(mut moves, old, new, column_of(area, i), distance) { source => sound.covers(source.x, source.y, source.width) } }
             if moves.len() > 0 { return moves }
         }
     }
-    if thorough && sound >= 2 { m.drag_moves(old, new, area, is_sound, mut moves) }
+    if thorough && !is_large { drag_moves(mut m.places, old, new, area, sound, mut moves) }
     moves
-}
-
-/// Strip width and minimum vote/run thresholds for 2D dragged-window detection.
-const DRAG_STRIP: u64 = 8
-const DRAG_MIN_SIDE: u64 = 64
-const DRAG_MIN_VOTES: u32 = 4
-const DRAG_CHUNK: u64 = 16
-const DRAG_BAND: u64 = 8
-const DRAG_MIN_WIDTH: u64 = 32
-const DRAG_MIN_BAND_GAIN: u64 = 128
-const DRAG_MAX_ENTRIES: u64 = 16_384
-const DRAG_VOTE_SLOTS: u64 = 128
-
-@overflow(wrap)
-priv fn strip_key(row: [u32]) -> u64 {
-    let key: u64 = 0
-    let varied: u32 = 0
-    for c in row {
-        varied |= c ^ row[0]
-        key = (key.rotate_left(5) ^ c.to_u64()).wrapping_mul(0x517C_C1B7_2722_0A95)
-    }
-    if varied == 0 { 0 } else { (key ^ (key >> 32)) | 1 }
-}
-
-priv fn pack_delta(dx: i64, dy: i64) -> u64 {
-    ((dx & 0xFFFF_FFFF).to_u64() << 32) | (dy & 0xFFFF_FFFF).to_u64()
-}
-
-/// Finds a dominant 2D shift `(dx, dy)` using orthogonal sparse grids:
-/// horizontal lines spaced by `stride` in `old` (every x) intersect vertical lines
-/// spaced by `stride` in `new` (every y) for any shift modulo `stride`.
-priv fn Matcher.drag_delta(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool) -> Option<(i64, i64)> {
-    let stride: u64 = if area.width * area.height > 400_000 { 48 } else { 32 }
-    if area.width < DRAG_STRIP + stride || area.height < stride { return .None }
-    let est_rows = (area.height + stride - 1) / stride
-    let est = std.num.min(est_rows * area.width, DRAG_MAX_ENTRIES)
-    let table_size: u64 = 1024
-    while table_size < est * 2 && table_size < 32_768 { table_size *= 2 }
-    m.drag_keys.clear()
-    m.drag_pos.clear()
-    zero(mut m.drag_table, table_size)
-    let mask = table_size - 1
-    let y = area.y
-    while y < area.y + area.height && m.drag_keys.len() < DRAG_MAX_ENTRIES {
-        let prev_key: u64 = 0
-        let x = area.x
-        let end_x = area.x + area.width - DRAG_STRIP + 1
-        while x < end_x && m.drag_keys.len() < DRAG_MAX_ENTRIES {
-            if !span_sound(x, y, DRAG_STRIP, is_sound) {
-                x = (x / TILE + 1) * TILE
-                prev_key = 0
-                continue
-            }
-            let key = strip_key(old.row(x, y, DRAG_STRIP))
-            if key != 0 && key != prev_key {
-                prev_key = key
-                let idx = m.drag_keys.len()
-                m.drag_keys.push(key)
-                m.drag_pos.push(((x & 0xFFFF) << 16 | (y & 0xFFFF)).to_u32())
-                let at = key & mask
-                while m.drag_table[at] != 0 && m.drag_keys[((m.drag_table[at] & (TWICE - 1)) - 1).to_u64()] != key {
-                    at = (at + 1) & mask
-                }
-                if m.drag_table[at] == 0 { m.drag_table[at] = idx.to_u32() + 1 }
-                else { m.drag_table[at] |= TWICE }
-            }
-            x += 1
-        }
-        y += stride
-    }
-    if m.drag_keys.len() == 0 { return .None }
-
-    if m.vote_keys.len() != DRAG_VOTE_SLOTS {
-        m.vote_keys.clear()
-        for _ in 0..DRAG_VOTE_SLOTS { m.vote_keys.push(0) }
-    } else {
-        for i in 0..DRAG_VOTE_SLOTS { m.vote_keys[i] = 0 }
-    }
-    zero(mut m.vote_counts, DRAG_VOTE_SLOTS)
-
-    let (best_dx, best_dy, best_votes) = (0i64, 0i64, 0u32)
-    let x = area.x
-    let end_x = area.x + area.width - DRAG_STRIP + 1
-    while x < end_x {
-        let prev_key: u64 = 0
-        for row_y in area.y..area.y + area.height {
-            let cur = new.row(x, row_y, DRAG_STRIP)
-            let key = strip_key(cur)
-            if key == 0 || key == prev_key || cur == old.row(x, row_y, DRAG_STRIP) { continue }
-            prev_key = key
-            let at = key & mask
-            while m.drag_table[at] != 0 && m.drag_keys[((m.drag_table[at] & (TWICE - 1)) - 1).to_u64()] != key {
-                at = (at + 1) & mask
-            }
-            let found = m.drag_table[at]
-            if found == 0 || found & TWICE != 0 { continue }
-            let pos = m.drag_pos[(found - 1).to_u64()].to_u64()
-            let ox = pos >> 16
-            let oy = pos & 0xFFFF
-            let dx = ox.to_i64() - x.to_i64()
-            let dy = oy.to_i64() - row_y.to_i64()
-            if (dx == 0 && dy == 0) || cur != old.row(ox, oy, DRAG_STRIP) { continue }
-            let vk = pack_delta(dx, dy)
-            let slot = ((vk ^ (vk >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) & (DRAG_VOTE_SLOTS - 1)
-            let placed = for _ in 0..8u64 {
-                if m.vote_counts[slot] == 0 {
-                    m.vote_keys[slot] = vk
-                    m.vote_counts[slot] = 1
-                    break true
-                }
-                if m.vote_keys[slot] == vk {
-                    m.vote_counts[slot] += 1
-                    break true
-                }
-                slot = (slot + 1) & (DRAG_VOTE_SLOTS - 1)
-            } else { false }
-            if placed && m.vote_counts[slot] > best_votes {
-                best_votes = m.vote_counts[slot]
-                best_dx = dx
-                best_dy = dy
-            }
-        }
-        x += stride
-    }
-    if best_votes < DRAG_MIN_VOTES || (best_dx == 0 && best_dy == 0) { return .None }
-    .Some((best_dx, best_dy))
-}
-
-/// Checks that every source tile covered by `[sx, sx + w)` at row `sy` is sound on the peer.
-priv fn span_sound(sx: u64, sy: u64, w: u64, is_sound: Rect -> bool) -> bool {
-    let tx = sx / TILE
-    let end_tx = (sx + w - 1) / TILE
-    while tx <= end_tx {
-        let px = std.num.max(sx, tx * TILE)
-        if !is_sound(Rect { x: px, y: sy, width: 1, height: 1 }) { return false }
-        tx += 1
-    }
-    true
-}
-
-priv fn emit_band_run(mut moves: Vec<Move>, x0: u64, x1: u64, y0: u64, y1: u64, gain: u64, dx: i64, dy: i64, merge: bool, rev_y: bool) {
-    if x1 - x0 < DRAG_MIN_WIDTH || gain < DRAG_MIN_BAND_GAIN { return }
-    let to = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
-    if merge && moves.len() > 0 {
-        let last = moves.len() - 1
-        let prev = moves[last].to
-        let touches = if rev_y { to.y + to.height == prev.y } else { prev.y + prev.height == to.y }
-        if prev.x == to.x && prev.width == to.width && touches {
-            if rev_y {
-                moves[last].to.y = to.y
-                moves[last].y = (to.y.to_i64() + dy).to_u64()
-            }
-            moves[last].to.height += to.height
-            return
-        }
-    }
-    let sx = (x0.to_i64() + dx).to_u64()
-    let sy = (y0.to_i64() + dy).to_u64()
-    moves.push(Move { to, x: sx, y: sy })
-}
-
-priv fn Matcher.drag_moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool, mut moves: Vec<Move>) {
-    if area.width < DRAG_MIN_SIDE || area.height < DRAG_MIN_SIDE { return }
-    let .Some((dx, dy)) = m.drag_delta(old, new, area, is_sound) else { return }
-    let cols = (area.width + DRAG_CHUNK - 1) / DRAG_CHUNK
-    if m.band_fit.len() < cols {
-        let extra = cols - m.band_fit.len()
-        m.band_fit.reserve(extra)
-        m.band_gain.reserve(extra)
-        for _ in 0..extra {
-            m.band_fit.push(true)
-            m.band_gain.push(0)
-        }
-    }
-    let rev_y = dy < 0
-    let rev_x = dx < 0
-    let end_x = area.x + area.width
-    let end_y = area.y + area.height
-    let prev_single = false
-    let step: u64 = 0
-    while step < area.height {
-        let band_h = std.num.min(DRAG_BAND, area.height - step)
-        if band_h < 4 { break }
-        let y0 = if rev_y { end_y - step - band_h } else { area.y + step }
-        let y1 = y0 + band_h
-        for c in 0..cols {
-            m.band_fit[c] = true
-            m.band_gain[c] = 0
-        }
-        for y in y0..y1 {
-            let sy_i = y.to_i64() + dy
-            if sy_i < 0 || sy_i >= old.height.to_i64() {
-                for c in 0..cols { m.band_fit[c] = false }
-                break
-            }
-            let sy = sy_i.to_u64()
-            let any_fit = false
-            for c in 0..cols {
-                if !m.band_fit[c] { continue }
-                let x = area.x + c * DRAG_CHUNK
-                let w = std.num.min(DRAG_CHUNK, end_x - x)
-                let sx_i = x.to_i64() + dx
-                if sx_i < 0 || sx_i + w.to_i64() > old.width.to_i64() {
-                    m.band_fit[c] = false
-                    continue
-                }
-                let sx = sx_i.to_u64()
-                if !span_sound(sx, sy, w, is_sound) {
-                    m.band_fit[c] = false
-                    continue
-                }
-                let cur = new.row(x, y, w)
-                if cur != old.row(sx, sy, w) {
-                    m.band_fit[c] = false
-                    continue
-                }
-                if cur != old.row(x, y, w) { m.band_gain[c] += w }
-                any_fit = true
-            }
-            if !any_fit { break }
-        }
-        // Count qualifying runs first so a single-run band can merge safely with the previous one.
-        let run_count: u64 = 0
-        let c: u64 = 0
-        while c < cols {
-            if !m.band_fit[c] {
-                c += 1
-                continue
-            }
-            let start = c
-            let gain: u64 = 0
-            while c < cols && m.band_fit[c] {
-                gain += m.band_gain[c]
-                c += 1
-            }
-            let x0 = area.x + start * DRAG_CHUNK
-            let x1 = std.num.min(area.x + c * DRAG_CHUNK, end_x)
-            if x1 - x0 >= DRAG_MIN_WIDTH && gain >= DRAG_MIN_BAND_GAIN { run_count += 1 }
-        }
-        let can_merge = prev_single && run_count == 1
-        if run_count > 0 {
-            if rev_x {
-                let c = cols
-                while c > 0 {
-                    if !m.band_fit[c - 1] {
-                        c -= 1
-                        continue
-                    }
-                    let stop = c
-                    let gain: u64 = 0
-                    while c > 0 && m.band_fit[c - 1] {
-                        gain += m.band_gain[c - 1]
-                        c -= 1
-                    }
-                    let x0 = area.x + c * DRAG_CHUNK
-                    let x1 = std.num.min(area.x + stop * DRAG_CHUNK, end_x)
-                    emit_band_run(mut moves, x0, x1, y0, y1, gain, dx, dy, can_merge, rev_y)
-                }
-            } else {
-                let c: u64 = 0
-                while c < cols {
-                    if !m.band_fit[c] {
-                        c += 1
-                        continue
-                    }
-                    let start = c
-                    let gain: u64 = 0
-                    while c < cols && m.band_fit[c] {
-                        gain += m.band_gain[c]
-                        c += 1
-                    }
-                    let x0 = area.x + start * DRAG_CHUNK
-                    let x1 = std.num.min(area.x + c * DRAG_CHUNK, end_x)
-                    emit_band_run(mut moves, x0, x1, y0, y1, gain, dx, dy, can_merge, rev_y)
-                }
-            }
-            prev_single = run_count == 1
-        } else {
-            prev_single = false
-        }
-        step += band_h
-    }
 }
 
 priv fn column_of(area: Rect, i: u64) -> Rect { Rect { x: area.x + i * TILE, width: std.num.min(TILE, area.width - i * TILE), ..area } }

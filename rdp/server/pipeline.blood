@@ -70,6 +70,8 @@ struct Pipeline {
     priv rects: Vec<u8>
     pace: rdp.graphics.Pace
     h264: bool
+    /// How many surfaces there are for strips of video.
+    priv strips: u64
 }
 
 /// Asks for the pipeline if the client knows it, and offers other sizes if the desktop is `resizable`.
@@ -107,6 +109,7 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, resizable: bool,
         rects: []
         pace: rdp.graphics.Pace.new(0)
         h264: false
+        strips: 0
     }
     if p.dynamic {
         let hello: Vec<u8> = []
@@ -288,8 +291,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, way: Option<r
                 p.stage = .Ready
                 p.push(.Confirm(version))
                 rdp.graphics.push_reset_graphics(mut p.commands, p.size.width.to_u32(), p.size.height.to_u32(), p.monitors)
-                p.push(.CreateSurface { surface: SURFACE, width: p.size.width, height: p.size.height })
-                p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
+                p.make_surfaces()
                 p.wrap(mut tx)
                 fresh = true
             }
@@ -327,12 +329,45 @@ fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) -> bool 
         p.push(.End { frame: p.frame })
     }
     // The Windows App takes a second surface with the same number for an error, even after a reset.
+    for i in 0..p.strips { p.push(.DeleteSurface { surface: strip_surface(i) }) }
     p.push(.DeleteSurface { surface: SURFACE })
     rdp.graphics.push_reset_graphics(mut p.commands, size.width.to_u32(), size.height.to_u32(), p.monitors)
-    p.push(.CreateSurface { surface: SURFACE, width: size.width, height: size.height })
-    p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
+    p.make_surfaces()
     p.wrap(mut tx)
     true
+}
+
+/// Makes the surface that shows the desktop, and one out of sight for each strip of video if there are several. A client
+/// keeps one video stream for a surface.
+priv fn Pipeline.make_surfaces(mut p: Pipeline) {
+    p.push(.CreateSurface { surface: SURFACE, width: p.size.width, height: p.size.height })
+    p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
+    let parts = bands(p.size)
+    p.strips = if p.h264 && parts.len() > 1 { parts.len() } else { 0 }
+    for i in 0..p.strips { p.push(.CreateSurface { surface: strip_surface(i), width: p.size.width, height: parts[i].height.to_u16() }) }
+}
+
+priv fn strip_surface(i: u64) -> u16 { SURFACE + 1 + i.to_u16() }
+
+/// Draws the `tiles` of strip `i` from its video.
+fn Pipeline.draw_video(mut p: Pipeline, i: u64, tiles: [rdp.codec.Rect], data: [u8], mut tx: Vec<u8>) {
+    let band = bands(p.size)[i]
+    let area = rdp.codec.Rect { x: 0, y: 0, width: p.size.width.to_u64(), height: band.height }
+    if p.strips == 0 {
+        p.draw(.H264, area, data, mut tx)
+        return
+    }
+    p.enter()
+    p.push(.Draw { surface: strip_surface(i), codec: .H264, area, data })
+    let point = std.mem.take(mut p.point)
+    for part in joined(tiles) {
+        point.clear()
+        point.push_u16_le(part.x.to_u16())
+        point.push_u16_le(part.y.to_u16())
+        p.push(.Copy { from: strip_surface(i), to: SURFACE, area: rdp.codec.Rect { y: part.y - band.top, ..part }, points: point })
+    }
+    p.point = point
+    if p.commands.len() >= PIECE { p.wrap(mut tx) }
 }
 
 /// Whether a frame is open, with more to come.

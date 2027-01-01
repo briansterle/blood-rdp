@@ -57,3 +57,20 @@ test "wanted areas join neighbours and respect the limit" {
     t.wanted(2, mut areas)
     assert areas == [Rect { x: 0, y: 0, width: 128, height: 64 }]
 }
+
+test "many tiles compared side by side give what one after another does" (seed: u64, mut tape: std.Tape) {
+    let image = Image.new(1000, 700)
+    let (one, many) = (Tracker.new(1000, 700), Tracker.new(1000, 700))
+    for _ in 0..3 {
+        for _ in 0..tape.pick(30) { image.pixels[tape.pick(700_000)] = 0xFF00_0000 | tape.pick(1000).to_u32() }
+        for t in [Rect { x: 0, y: 0, width: 1000, height: 600 }, Rect { x: 900, y: 650, width: 100, height: 50 }] {
+            one.mark(t)
+            many.mark(t)
+        }
+        let (left, rest): (u64, u64) = (150, 150)
+        let (expected, got): (Vec<Rect>, Vec<Rect>) = ([], [])
+        while one.next(image, mut left) is .Some(part) { expected.push(part) }
+        provide { std.tasks.PoolTasks } { many.changes(image, mut rest, mut got) }
+        assert got == expected && rest == left && many.is_clean() == one.is_clean()
+    }
+}

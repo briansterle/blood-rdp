@@ -2,5 +2,5 @@
 Package {
     name: "rdp.codec"
     caps: []
-    test_caps: []
+    test_caps: [.Scheduler]
 }
