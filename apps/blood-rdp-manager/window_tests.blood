@@ -1,7 +1,8 @@
 /// The app without a screen: real inputs on the real window, with the outside world in memory.
 namespace blood_rdp_manager
 
-priv const FOLDER: str = "/config/blood-rdp"
+priv const FOLDER: str = if std.os.target() is .Windows { "/config\\blood-rdp" } else { "/config/blood-rdp" }
+priv const CONFIG_VARIABLE: str = if std.os.target() is .Windows { "APPDATA" } else { "XDG_CONFIG_HOME" }
 priv const ITEMS: ui.Id = ui.key("root").child("menu").child("place").child("rows")
 
 /// Stand-ins for `Outside`.
@@ -477,7 +478,7 @@ test "without a vault a password in the form is never kept" {
 
 test "a damaged list is kept aside and the user is told" {
     provide { Pretend, std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Env.Test.set(CONFIG_VARIABLE, "/config")
         std.sys.Fs.make_dir_all(FOLDER)?
         std.sys.write_text("$FOLDER/computers.json", "{\"computers\": [{\"addr")?
         let (state, folder) = load(Machine {})
@@ -501,7 +502,7 @@ test "a list that cannot be read is not replaced" {
 
 test "the same file comes back after a restart" {
     provide { Pretend, std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Env.Test.set(CONFIG_VARIABLE, "/config")
         let d = Desk.open(three())
         d.send(.Arrange(.List))
         d.send(.SortBy(.LastConnected))

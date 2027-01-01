@@ -55,4 +55,10 @@ Step 'out/blood-rdp-server.exe' @('--help')
 Step blood @('build', 'blood_rdp_manager.main', '-o', 'out/blood-rdp-manager.exe')
 Step dotnet @('tool', 'install', '--tool-path', "$deps/wix", 'wix', '--version', '5.0.2')
 Step "$deps/wix/wix.exe" @('build', 'share/blood-rdp.wxs', '-d', 'Version=0.1.0', '-d', 'BinDir=out', '-o', 'out/blood-rdp.msi')
+# The screen of this machine, shared by the server and seen by the client.
+$server = Start-Process (Resolve-Path out/blood-rdp-server.exe) '--port 33890' -PassThru -RedirectStandardError out/server.log
+Start-Sleep 3
+Step 'out/blood-rdp.exe' @('127.0.0.1', '--port', '33890', '-u', 'x', '--screenshot', 'out/screen.png')
+Stop-Process $server -ErrorAction SilentlyContinue
+Get-Content out/server.log
 if ($failed) { Write-Host "failed: $($failed -join ', ')"; exit 1 }

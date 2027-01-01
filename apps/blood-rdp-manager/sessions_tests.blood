@@ -4,6 +4,9 @@ priv fn corp(move password: str) -> Order {
     Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: .Some(Size { width: 800, height: 600 }), full_screen: true, password, accept: .Some("bb") }
 }
 
+/// The stand-in for the session program is a shell script, which Windows cannot run.
+const HAS_SHELL: bool = !(std.os.target() is .Windows)
+
 /// Puts a stand-in for the session program first on `PATH` and runs it until it ends.
 priv fn play(script: str, move password: str, secs: u64) -> Vec<Report> needs { std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, StartError } {
     play_order(script, corp(password), secs)?
@@ -43,6 +46,7 @@ priv fn fail_with(text: str) -> str { "echo \"{\\\"event\\\":\\\"failed\\\",\\\"
 priv fn failed(text: str, why: rdp.report.Why = .Other) -> Report { Report { id: 7, news: .Failed { reason: .Session(why), text: text.clone() } } }
 
 test "a session reports when it connects and when it ends" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         let reports = play("${say(.Connected)}; sleep 0.1; exit 0", "", 10)?
         assert reports == [Report { id: 7, news: .Connected }, Report { id: 7, news: .Ended }]
@@ -50,6 +54,7 @@ test "a session reports when it connects and when it ends" {
 }
 
 test "a failed session gives the program's own reason" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         let unreachable = rdp.report.Event.Failed { why: .Unreachable, text: "cannot reach build" }
         assert play("echo; echo something else; ${say(unreachable)}; exit 1", "", 10)? == [failed("cannot reach build", .Unreachable)]
@@ -59,6 +64,7 @@ test "a failed session gives the program's own reason" {
 }
 
 test "a running session is asked to show its window" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         let reports = play("${say(.Connected)}; read line; ${fail_with("$$line")}", "", 10)?
         assert reports == [Report { id: 7, news: .Connected }, failed("raise")]
@@ -66,6 +72,7 @@ test "a running session is asked to show its window" {
 }
 
 test "the password is in the child's environment and not on its command line" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         std.sys.Env.Test.set("BLOOD_RDP_PASSWORD", "stale")
         let reports = play(fail_with("$$* | $$BLOOD_RDP_PASSWORD"), "s3cret =$$", 10)?
@@ -76,6 +83,7 @@ test "the password is in the child's environment and not on its command line" {
 }
 
 test "a session goes through the gateway of its computer" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         let order = Order { gateway: .Some(Gateway { host: "gate" }), all_monitors: true, ..corp("") }
         assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --gateway gate --size 800x600 --full-screen --all-monitors -u ana -d CORP --replace-pin bb")]
@@ -83,6 +91,7 @@ test "a session goes through the gateway of its computer" {
 }
 
 test "a session with a file gets its path, and none of the secrets this program was started with" {
+    if !HAS_SHELL { return }
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         std.sys.Env.Test.set("BLOOD_RDP_GATEWAY_PASSWORD", "stale")
         std.sys.Env.Test.set("BLOOD_RDP_GATEWAY_TOKEN", "stale")
