@@ -9,13 +9,21 @@ const READ_SIZE: u64 = 256 * 1024
 const MAX_UNSENT: i32 = 16 * 1024
 
 pub linear struct Wire {
+    /// Reads from here. For an HTTP gateway tunnel this is `RDG_OUT_DATA`.
     priv fd: std.os.Fd
     /// What the kernel has not taken yet, from `sent` on.
     priv waiting: std.bytes.Bytes
     priv sent: u64
-    /// The TLS that ends at the gateway, if there is one.
+    /// The TLS that ends at the gateway (on `fd`), if there is one.
     priv outer: Option<rdp.tls.Tls>
+    /// Second connection (`RDG_IN_DATA`) when the gateway uses HTTP instead of WebSocket.
+    priv upload: Option<Upload>
     priv passage: Passage
+}
+
+priv linear struct Upload {
+    fd: std.os.Fd
+    tls: rdp.tls.Tls
 }
 
 /// What it takes to go through a gateway.
@@ -33,11 +41,20 @@ pub fn Wire.direct(move fd: std.os.Fd) -> Wire { Wire.over(move fd, .None) }
 
 fn Wire.over(move fd: std.os.Fd, move outer: Option<rdp.tls.Tls>) -> Wire {
     let passage = Passage { receiver: rdp.gateway.Receiver.new(), sealed: std.bytes.Bytes.new(), opened: [], outgoing: [], data: [], notices: [] }
-    Wire { fd, waiting: std.bytes.Bytes.new(), sent: 0, outer, passage }
+    Wire { fd, waiting: std.bytes.Bytes.new(), sent: 0, outer, upload: .None, passage }
+}
+
+fn Wire.over_http(move out_fd: std.os.Fd, move out_tls: rdp.tls.Tls, move in_fd: std.os.Fd, move in_tls: rdp.tls.Tls, chunked: bool) -> Wire {
+    let passage = Passage { receiver: rdp.gateway.Receiver.new_http(chunked), sealed: std.bytes.Bytes.new(), opened: [], outgoing: [], data: [], notices: [] }
+    Wire { fd: out_fd, waiting: std.bytes.Bytes.new(), sent: 0, outer: .Some(out_tls), upload: .Some(Upload { fd: in_fd, tls: in_tls }), passage }
 }
 
 pub fn Wire.close(move wire: Wire) needs { std.sys.Net, rdp.tls.Sys } {
-    let Wire { fd, outer, .. } = move wire
+    let Wire { fd, outer, upload, .. } = move wire
+    if move upload is .Some(Upload { fd: in_fd, tls: in_tls }) {
+        in_tls.close()
+        std.sys.Net.close_quiet(move in_fd)
+    }
     if move outer is .Some(tls) { tls.close() }
     std.sys.Net.close_quiet(move fd)
 }
@@ -51,11 +68,16 @@ pub fn Wire.send(mut wire: Wire, bytes: [u8]) needs { std.sys.Net, rdp.tls.Sys }
         wire.waiting.push_bytes(bytes)
         return wire.flush()?
     }
+    let http = wire.upload is .Some(_)
     wire.passage.data.clear()
     let at: u64 = 0
     while at < bytes.len() {
         let end = std.num.min(at + rdp.gateway.MAX_DATA, bytes.len())
-        rdp.gateway.push_data(mut wire.passage.data, bytes[at..end], mask())
+        if http {
+            rdp.gateway.push_chunked_data(mut wire.passage.data, bytes[at..end])
+        } else {
+            rdp.gateway.push_data(mut wire.passage.data, bytes[at..end], mask())
+        }
         at = end
     }
     wire.send_framed()?
@@ -63,18 +85,28 @@ pub fn Wire.send(mut wire: Wire, bytes: [u8]) needs { std.sys.Net, rdp.tls.Sys }
 
 /// Sends the messages in `passage.data` to the gateway.
 priv fn Wire.send_framed(mut wire: Wire) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
-    if wire.outer is .Some(tls) {
-        if wire.passage.data.len() > 0 { tls.seal(wire.passage.data) catch { e => fail Error.Tls(e) } }
-        wire.passage.outgoing.clear()
-        tls.drain(mut wire.passage.outgoing)
-        wire.waiting.push_bytes(wire.passage.outgoing)
+    if wire.upload is .Some(up) {
+        seal_into(up.tls, wire.passage.data, mut wire.passage.outgoing, mut wire.waiting)?
+    } else if wire.outer is .Some(tls) {
+        seal_into(tls, wire.passage.data, mut wire.passage.outgoing, mut wire.waiting)?
     }
     wire.flush()?
 }
 
+priv fn seal_into(tls: rdp.tls.Tls, plain: [u8], mut outgoing: Vec<u8>, mut waiting: std.bytes.Bytes) needs { rdp.tls.Sys } fails { Error } {
+    if plain.len() > 0 { tls.seal(plain) catch { e => fail Error.Tls(e) } }
+    outgoing.clear()
+    tls.drain(mut outgoing)
+    waiting.push_bytes(outgoing)
+}
+
 fn Wire.send_packet(mut wire: Wire, packet: rdp.gateway.Packet) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     wire.passage.data.clear()
-    rdp.gateway.push_packet(mut wire.passage.data, packet, mask())
+    if wire.upload is .Some(_) {
+        rdp.gateway.push_chunked_packet(mut wire.passage.data, packet)
+    } else {
+        rdp.gateway.push_packet(mut wire.passage.data, packet, mask())
+    }
     wire.send_framed()?
 }
 
@@ -84,15 +116,25 @@ priv fn mask() -> [u8; 4] needs { rdp.tls.Sys } {
     key
 }
 
-priv fn Wire.flush(mut wire: Wire) needs { std.sys.Net } fails { Error } {
-    while wire.sent < wire.waiting.len() {
-        wire.sent += std.sys.Net.send_from(wire.fd, wire.waiting, wire.sent) catch {
+priv fn flush_fd(fd: std.os.Fd, waiting: std.bytes.Bytes, mut sent: u64) needs { std.sys.Net } fails { Error } {
+    while sent < waiting.len() {
+        sent += std.sys.Net.send_from(fd, waiting, sent) catch {
             std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return,
             e => fail Error.Network(e),
         }
     }
-    wire.waiting.clear()
-    wire.sent = 0
+}
+
+priv fn Wire.flush(mut wire: Wire) needs { std.sys.Net } fails { Error } {
+    if wire.upload is .Some(up) {
+        flush_fd(up.fd, wire.waiting, mut wire.sent)?
+    } else {
+        flush_fd(wire.fd, wire.waiting, mut wire.sent)?
+    }
+    if wire.sent >= wire.waiting.len() {
+        wire.waiting.clear()
+        wire.sent = 0
+    }
 }
 
 /// Reads the socket once and appends what came from the other end to `into`. Returns whether there was
