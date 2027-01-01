@@ -567,7 +567,7 @@ static rw_window *finish_window(rw_window *w) {
 }
 
 rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd, int32_t orders,
-                   int32_t full_screen) {
+                   bool full_screen) {
     if (!start_video()) return NULL;
     rw_window *w = alloc_window(title, n, fd, orders);
     if (!w) return NULL;
@@ -784,6 +784,15 @@ static void locate_pane(rw_window *w, rw_pane *p, float x, float y, rw_event *ou
 static uint32_t locks(void) {
     SDL_Keymod m = SDL_GetModState();
     return ((m & SDL_KMOD_SCROLL) ? 1u : 0u) | ((m & SDL_KMOD_NUM) ? 2u : 0u) | ((m & SDL_KMOD_CAPS) ? 4u : 0u);
+}
+
+/* What Windows calls the keyboard layout, or 0 where the system has other names. */
+uint32_t rw_layout(void) {
+#if defined(_WIN32)
+    wchar_t name[KL_NAMELENGTH];
+    if (GetKeyboardLayoutNameW(name)) return (uint32_t)wcstoul(name, NULL, 16);
+#endif
+    return 0;
 }
 
 /* Tells which characters keys type, given as HID usages: `alone` keys without a modifier, then `shifted`

@@ -5,6 +5,7 @@
  * is NOT verified on its own. The caller must compare the SHA-256 fingerprint against its pin store,
  * or ask `rt_vouched`, before sending credentials. */
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,7 +70,7 @@ static rt_conn *conn_start(rt_conn *c) {
 
 /* Windows marks the certificate that it makes for Remote Desktop as not for signing. In TLS 1.3 the server always
  * signs with it, which this library refuses then, so 1.3 is only for servers that want nothing else. */
-rt_conn *rt_client(const uint8_t *host, size_t n, int32_t newest) {
+rt_conn *rt_client(const uint8_t *host, size_t n, bool newest) {
     rt_conn *c = conn_new(0);
     if (!c) return NULL;
     if (!newest && !SSL_CTX_set_max_proto_version(c->ctx, TLS1_2_VERSION)) { rt_free(c); return NULL; }

@@ -24,7 +24,7 @@ Package {
         windows: Link {
             c_sources: ["window_shim.c", "audio_shim.c", "mic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["SDL3"]
+            libs: ["SDL3", "user32"]
         }
     }
 }

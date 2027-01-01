@@ -1,5 +1,6 @@
 /* What Blood's library lacks: the room on a disk, and on Windows also new names and times for files. */
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #if defined(_WIN32)
@@ -60,7 +61,7 @@ static int32_t outcome(BOOL done) {
     }
 }
 
-int32_t rd_rename(const uint8_t *folder, size_t n, const uint8_t *from, size_t f, const uint8_t *to, size_t t, int32_t replace) {
+int32_t rd_rename(const uint8_t *folder, size_t n, const uint8_t *from, size_t f, const uint8_t *to, size_t t, bool replace) {
     wchar_t *old = locate(folder, n, from, f), *new = locate(folder, n, to, t);
     int32_t result = old && new ? outcome(MoveFileExW(old, new, replace ? MOVEFILE_REPLACE_EXISTING : 0)) : 4;
     free(old);
@@ -108,7 +109,7 @@ int32_t rd_room_path(const uint8_t *path, size_t len, uint64_t *total, uint64_t 
     return -1;
 }
 
-int32_t rd_rename(const uint8_t *folder, size_t n, const uint8_t *from, size_t f, const uint8_t *to, size_t t, int32_t replace) {
+int32_t rd_rename(const uint8_t *folder, size_t n, const uint8_t *from, size_t f, const uint8_t *to, size_t t, bool replace) {
     (void)folder; (void)n; (void)from; (void)f; (void)to; (void)t; (void)replace;
     return 4;
 }
