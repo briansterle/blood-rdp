@@ -9,7 +9,7 @@ namespace rdp.tls
 pub struct ConnHandle { priv raw: u64 }
 
 pub shareable extern service Sys {
-    priv fn client(host: [u8]) -> Option<ConnHandle> = "rt_client"
+    priv fn client(host: [u8], newest: bool) -> Option<ConnHandle> = "rt_client"
     priv fn server(cert: [u8], key: [u8]) -> Option<ConnHandle> = "rt_server"
     priv fn free(c: ConnHandle) = "rt_free"
     priv fn feed(c: ConnHandle, data: [u8]) -> i32 = "rt_feed"
@@ -27,12 +27,20 @@ pub shareable extern service Sys {
 }
 
 @derive(Copy, Eq, Show)
-pub enum TlsError { Setup, Handshake, Broken, Closed }
+pub enum TlsError {
+    Setup,
+    Handshake,
+    /// The server does not take the version of TLS that was offered.
+    Version,
+    Broken,
+    Closed,
+}
 
 pub linear struct Tls { priv h: ConnHandle }
 
-pub fn Tls.client(host: str) -> Tls needs { Sys } fails { TlsError } {
-    let .Some(h) = Sys.client(std.bytes.of_str(host)) else { fail .Setup }
+/// Offers TLS 1.2, or also 1.3 if `newest`, which does not work with the certificates that Windows makes for itself.
+pub fn Tls.client(host: str, newest: bool = false) -> Tls needs { Sys } fails { TlsError } {
+    let .Some(h) = Sys.client(std.bytes.of_str(host), newest) else { fail .Setup }
     Tls { h }
 }
 
@@ -64,7 +72,7 @@ pub fn Tls.drain(t: Tls, mut out: Vec<u8>) needs { Sys } {
 /// Advances the handshake. Drain and send after every call, on failure too.
 pub fn Tls.handshake(t: Tls) -> bool needs { Sys } fails { TlsError } {
     let r = Sys.handshake(t.h)
-    if r < 0 { fail .Handshake }
+    if r < 0 { fail if r == -4 { .Version } else { .Handshake } }
     r == 1
 }
 

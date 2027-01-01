@@ -17,13 +17,20 @@ pub enum Security {
 
 /// The security protocols a client can do.
 @derive(Copy, Eq, Show)
-pub struct Offer { pub tls: bool = true, pub nla: bool = false, pub nla_ex: bool = false, pub handover: bool = false }
+pub struct Offer {
+    pub tls: bool = true
+    pub nla: bool = false
+    pub nla_ex: bool = false
+    pub handover: bool = false
+    /// Bits for what is not known here. The server has to repeat them too, or the client suspects a forgery.
+    pub others: u32 = 0
+}
 
 pub fn Offer.bits(o: Offer) -> u32 {
-    (if o.tls { 1u32 } else { 0 }) | (if o.nla { 2u32 } else { 0 }) | (if o.nla_ex { 8u32 } else { 0 }) | (if o.handover { 4u32 } else { 0 })
+    (if o.tls { 1u32 } else { 0 }) | (if o.nla { 2u32 } else { 0 }) | (if o.nla_ex { 8u32 } else { 0 }) | (if o.handover { 4u32 } else { 0 }) | o.others
 }
 pub fn Offer.from_bits(bits: u32) -> Offer {
-    Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0, handover: bits & 4 != 0 }
+    Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0, handover: bits & 4 != 0, others: bits & ~15 }
 }
 
 pub fn Offer.allows(o: Offer, s: Security) -> bool {
@@ -84,9 +91,12 @@ pub fn ConnectRequest.decode(pdu: [u8]) -> ConnectRequest fails { Error } {
         let end = std.bytes.find_byte(body, prefix.len(), body.len(), '\r')
         std.text.from_utf8_lossy(body[prefix.len()..end])
     } else { "" }
-    // Clients older than RDP 5.2 send no negotiation request.
-    if body.len() < 8 { return ConnectRequest { user, offer: Offer { tls: false } } }
-    let r = Reader.new(body[body.len() - 8..])
+    // The request comes after the line with the user or the token, and a number for logs can follow it.
+    let end = std.bytes.find(body, 0, body.len(), b"\r\n")
+    let start = if body.len() > 0 && body[0] == 1 || end >= body.len() { 0 } else { end + 2 }
+    // Clients older than RDP 5.2 send none.
+    if body.len() - start < 8 { return ConnectRequest { user, offer: Offer { tls: false } } }
+    let r = Reader.new(body[start..])
     if r.u8()? != 1 { return ConnectRequest { user, offer: Offer { tls: false } } }
     r.skip(3)?
     ConnectRequest { user, offer: Offer.from_bits(r.u32_le()?) }

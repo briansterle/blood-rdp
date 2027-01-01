@@ -93,6 +93,7 @@ pub fn ServerHandshake.step(move h: ServerHandshake, pdu: [u8], mut tx: Vec<u8>)
                 Mcs.AttachConfirm { user: USER }.encode(mut tx)
                 .Joining { client, channels, joins: 0 }
             }
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
             _ => fail Error.Malformed { part: .Mcs },
         },
         .Joining { client, channels, joins } => match Mcs.decode(body)? {
@@ -111,6 +112,7 @@ pub fn ServerHandshake.step(move h: ServerHandshake, pdu: [u8], mut tx: Vec<u8>)
                 Share.DemandActive { share: SHARE, capabilities }.encode(sender, mut tx)
                 .Activating { client, channels, info }
             }
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
             _ => fail Error.Malformed { part: .Mcs },
         },
         .Activating { client, channels, info } => match Mcs.decode(body)? {

@@ -69,6 +69,13 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, d
 /// certificate's SHA-256 in hexadecimal, of each of the two, before anything secret is sent. `.Err` means that this server knows a better one: connect there with the options that
 /// `rdp.ClientOptions.redirected` makes.
 pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: (str, str) -> rdp.link.Trust) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    arrive(host, port, gateway, options.clone(), deadline, trust, false) catch {
+        rdp.link.Error.Tls(.Version) => arrive(host, port, gateway, options, deadline, trust, true)?,
+        e => fail e,
+    }
+}
+
+priv fn arrive(host: str, port: u16, gateway: Option<rdp.link.Gateway>, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: (str, str) -> rdp.link.Trust, newest_tls: bool) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let computer = options.data.name.clone()
     let (handover, prepared) = (options.handover.clone(), info.sealed_password.clone())
@@ -91,7 +98,7 @@ pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, m
             fail e
         }
     }
-    let tls = rdp.tls.Tls.client(host) catch {
+    let tls = rdp.tls.Tls.client(host, newest_tls) catch {
         e => {
             wire.close()
             fail rdp.link.Error.Tls(e)

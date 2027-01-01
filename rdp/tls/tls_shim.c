@@ -23,7 +23,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
-enum { RT_ERR = -1, RT_CLOSED = -2, RT_SPACE = -3 };
+enum { RT_ERR = -1, RT_CLOSED = -2, RT_SPACE = -3, RT_VERSION = -4 };
 
 typedef struct rt_conn {
     SSL_CTX *ctx;
@@ -67,11 +67,15 @@ static rt_conn *conn_start(rt_conn *c) {
     return c;
 }
 
-rt_conn *rt_client(const uint8_t *host, size_t n) {
+/* Windows marks the certificate that it makes for Remote Desktop as not for signing. In TLS 1.3 the server always
+ * signs with it, which this library refuses then, so 1.3 is only for servers that want nothing else. */
+rt_conn *rt_client(const uint8_t *host, size_t n, int32_t newest) {
     rt_conn *c = conn_new(0);
     if (!c) return NULL;
+    if (!newest && !SSL_CTX_set_max_proto_version(c->ctx, TLS1_2_VERSION)) { rt_free(c); return NULL; }
     SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, accept_any);
     if (!(c = conn_start(c))) return NULL;
+    SSL_set_enforce_rsa_key_usage(c->ssl, 0);
     if (n > 0 && n < 256) {
         char name[256];
         memcpy(name, host, n);
@@ -111,7 +115,8 @@ int32_t rt_handshake(rt_conn *c) {
     int r = SSL_do_handshake(c->ssl);
     if (r == 1) return 1;
     int e = SSL_get_error(c->ssl, r);
-    return (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) ? 0 : RT_ERR;
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
+    return ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION ? RT_VERSION : RT_ERR;
 }
 
 int64_t rt_read(rt_conn *c, uint8_t *p, size_t n) {

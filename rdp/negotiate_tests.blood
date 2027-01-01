@@ -1,0 +1,14 @@
+namespace rdp
+
+test "a server repeats all that the client offered, known or not" {
+    let asked: Vec<u8> = b"\x03\x00\x00\x00\x00\xE0\x00\x00\x00\x00\x00Cookie: mstshash=ana\r\n\x01\x08\x08\x00\x1B\x00\x00\x00".to_vec()
+    let plain = ConnectRequest.decode(asked)?
+    assert plain.user == "ana" && plain.offer.bits() == 0x1B && plain.offer.nla && plain.offer.nla_ex && !plain.offer.handover
+    // A number for logs, as Windows adds it.
+    asked.push_bytes(b"\x06\x00\x24\x00")
+    for i in 0..32u8 { asked.push_byte(i + 64) }
+    assert ConnectRequest.decode(asked)?.offer == plain.offer
+    // No user, and no request at all.
+    assert ConnectRequest.decode(b"\x03\x00\x00\x13\x0E\xE0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00")?.offer.bits() == 3
+    assert ConnectRequest.decode(b"\x03\x00\x00\x0B\x06\xE0\x00\x00\x00\x00\x00")?.offer.bits() == 0
+}
