@@ -44,6 +44,8 @@ function Step([string]$command, [string[]]$arguments) {
 }
 $null = New-Item -ItemType Directory -Force out
 Copy-Item "$sdlRoot\lib\x64\SDL3.dll" out
+# The tests run from a folder of their own and without this PATH. Only a machine that is thrown away gets this.
+if ($env:GITHUB_ACTIONS) { Copy-Item out/SDL3.dll "$env:SystemRoot\System32" }
 Step blood @('check')
 Step blood @('test')
 Step blood @('build', 'blood_rdp.main', '-o', 'out/blood-rdp.exe')
