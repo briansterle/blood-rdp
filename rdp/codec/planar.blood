@@ -1,0 +1,194 @@
+/// RDP 6.0 planar bitmaps, for 32 bits per pixel: color planes, each row coded as differences from
+/// the one above, then run-length coded ([MS-RDPEGDI] 2.2.2.5.1, 3.1.9).
+namespace rdp.codec
+
+/// Scratch planes, kept between bitmaps so steady-state decoding does not allocate.
+pub struct Planar { priv planes: Vec<u8> }
+
+pub fn Planar.new() -> Planar { Planar { planes: [] } }
+
+@derive(Copy, Eq, Show)
+pub enum RowOrder { TopDown, BottomUp }
+
+/// Decodes one run-length coded plane into `plane` and returns where the next one starts.
+priv fn decode_plane(src: [u8], from: u64, width: u64, mut plane: [u8]) -> u64 fails { Error } {
+    let at = from
+    let row: u64 = 0
+    while row < plane.len() {
+        let x = row
+        let end = row + width
+        let value: u8 = 0
+        while x < end {
+            if at >= src.len() { fail Error.Malformed }
+            let control = src[at]
+            at += 1
+            let run = (control & 0x0F).to_u64()
+            let literal = (control >> 4).to_u64()
+            if run == 1 {
+                run = 16 + literal
+                literal = 0
+            } else if run == 2 {
+                run = 32 + literal
+                literal = 0
+            }
+            if x + literal + run > end || at + literal > src.len() { fail Error.Malformed }
+            if row == 0 {
+                for i in 0..literal { plane[x + i] = src[at + i] }
+                if literal > 0 { value = src[at + literal - 1] }
+                x += literal
+                for i in 0..run { plane[x + i] = value }
+                x += run
+            } else {
+                for i in 0..literal {
+                    let coded = src[at + i]
+                    // Differences are zigzag coded: even up, odd down.
+                    value = if coded & 1 != 0 { 255 - (coded >> 1) } else { coded >> 1 }
+                    plane[x + i] = plane[x + i - width].wrapping_add(value)
+                }
+                x += literal
+                for i in 0..run { plane[x + i] = plane[x + i - width].wrapping_add(value) }
+                x += run
+            }
+            at += literal
+        }
+        row = end
+    }
+    at
+}
+
+priv fn clamp_byte(v: i32) -> u32 { std.num.clamp(v, 0, 255).to_u32() }
+
+pub fn Planar.decode(mut p: Planar, src: [u8], width: u64, height: u64, order: RowOrder, mut image: Image) fails { Error } {
+    if src.len() == 0 { fail Error.Malformed }
+    let header = src[0]
+    let loss = header & 7
+    let subsampled = header & 8 != 0
+    let packed = header & 0x10 != 0
+    let has_alpha = header & 0x20 == 0
+    let area = width * height
+    let half_width = (width + 1) / 2
+    let (chroma_width, chroma_area) = if subsampled { (half_width, half_width * ((height + 1) / 2)) } else { (width, area) }
+    let needed = area + 2 * chroma_area
+    if p.planes.len() < needed { p.planes.resize_u8(needed, 0) }
+    let at: u64 = 1
+    if packed {
+        // Alpha is always opaque on a desktop: decode it over the first plane, then overwrite it.
+        if has_alpha { at = decode_plane(src, at, width, mut p.planes.slice_mut(0, area))? }
+        at = decode_plane(src, at, width, mut p.planes.slice_mut(0, area))?
+        at = decode_plane(src, at, chroma_width, mut p.planes.slice_mut(area, area + chroma_area))?
+        let _ = decode_plane(src, at, chroma_width, mut p.planes.slice_mut(area + chroma_area, needed))?
+    } else {
+        if has_alpha { at += area }
+        if at + needed > src.len() { fail Error.Malformed }
+        p.planes.copy_from_slice(0, src, at, needed)
+    }
+
+    image.reset(width, height)
+    let planes = p.planes.view_of()
+    for y in 0..height {
+        let to = (match order {
+            .TopDown => y,
+            .BottomUp => height - 1 - y,
+        }) * width
+        let first = planes[y * width..(y + 1) * width]
+        let out = image.pixels.slice_mut(to, to + width)
+        if loss == 0 {
+            let second = planes[area + y * width..area + (y + 1) * width]
+            let third = planes[2 * area + y * width..2 * area + (y + 1) * width]
+            for x in 0..width {
+                out[x] = OPAQUE | (first[x].to_u32() << 16) | (second[x].to_u32() << 8) | third[x].to_u32()
+            }
+        } else {
+            // Luma, orange chroma and green chroma, with `loss` low bits dropped from the chroma.
+            let shift = (loss - 1).to_u32()
+            let row = area + (if subsampled { y / 2 } else { y }) * chroma_width
+            for x in 0..width {
+                let c = row + (if subsampled { x / 2 } else { x })
+                let luma = first[x].to_i32()
+                let orange = (planes[c].to_u32() << shift).to_u8().to_i8().to_i32()
+                let green = (planes[c + chroma_area].to_u32() << shift).to_u8().to_i8().to_i32()
+                let base = luma - green
+                out[x] = OPAQUE | (clamp_byte(base + orange) << 16) | (clamp_byte(luma + green) << 8) | clamp_byte(base - orange)
+            }
+        }
+    }
+}
+
+/// Codes one plane's rows. `plane` holds `width`-byte rows in wire order.
+priv fn encode_plane(plane: [u8], width: u64, mut out: Vec<u8>) {
+    let row: u64 = 0
+    while row < plane.len() {
+        let x: u64 = 0
+        let previous: u8 = 0
+        while x < width {
+            // Gather literals until a run of at least 3 repeats the last literal.
+            let from = x
+            let run: u64 = 0
+            let value = previous
+            while x < width && x - from < 15 {
+                value = coded_at(plane, row, x, width)
+                x += 1
+                run = run_at(plane, row, x, width, value)
+                if run >= 3 { break }
+                run = 0
+            }
+            // A run may also carry on from before this segment.
+            let lead = run_at(plane, row, from, width, previous)
+            if lead >= 3 {
+                let length = std.num.min(lead, 47)
+                push_run(mut out, length)
+                x = from + length
+                continue
+            }
+            let literal = x - from
+            let inline_run = std.num.min(run, 15)
+            if inline_run < 3 { inline_run = 0 }
+            out.push_byte(((literal << 4) | inline_run).to_u8())
+            for i in from..from + literal { out.push_byte(coded_at(plane, row, i, width)) }
+            previous = coded_at(plane, row, from + literal - 1, width)
+            x = from + literal + inline_run
+        }
+        row += width
+    }
+}
+
+priv fn push_run(mut out: Vec<u8>, length: u64) requires length >= 3 && length <= 47 {
+    out.push_byte((if length < 16 { length } else if length < 32 { ((length - 16) << 4) | 1 } else { ((length - 32) << 4) | 2 }).to_u8())
+}
+
+@inline
+priv fn coded_at(plane: [u8], row: u64, x: u64, width: u64) -> u8 {
+    let value = plane[row + x]
+    if row == 0 { return value }
+    let difference = value.wrapping_sub(plane[row + x - width])
+    if difference >= 0x80 { ((255 - difference) << 1) | 1 } else { difference << 1 }
+}
+
+@inline
+priv fn run_at(plane: [u8], row: u64, from: u64, width: u64, value: u8) -> u64 {
+    let x = from
+    while x < width && coded_at(plane, row, x, width) == value { x += 1 }
+    x - from
+}
+
+/// Appends `area` of `image` as a planar bitmap without alpha or color loss.
+pub fn Planar.encode(mut p: Planar, image: Image, area: Rect, order: RowOrder, mut out: Vec<u8>) {
+    let size = area.width * area.height
+    if p.planes.len() < 3 * size { p.planes.resize_u8(3 * size, 0) }
+    for y in 0..area.height {
+        let line = match order {
+            .TopDown => y,
+            .BottomUp => area.height - 1 - y,
+        }
+        let from = (area.y + line) * image.width + area.x
+        let pixels = image.pixels.view_of()[from..from + area.width]
+        for plane in 0..3u64 {
+            let shift = (16 - 8 * plane).to_u32()
+            let to = plane * size + y * area.width
+            let row = p.planes.slice_mut(to, to + area.width)
+            for x in 0..area.width { row[x] = ((pixels[x] >> shift) & 0xFF).to_u8() }
+        }
+    }
+    out.push_byte(0x30)
+    for plane in 0..3u64 { encode_plane(p.planes.view_of()[plane * size..(plane + 1) * size], area.width, mut out) }
+}

@@ -1,0 +1,60 @@
+namespace rdp.codec
+
+/// Text-like content: flat areas, edges and some noise.
+priv fn desktop(width: u64, height: u64, mut tape: std.Tape) -> Image {
+    let image = Image.new(width, height)
+    let noise = tape.pick(40)
+    for i in 0..width * height {
+        let block = (i % width / 7 + i / width / 5) % 3
+        image.pixels[i] = if noise > 0 && tape.pick(40) < noise { OPAQUE | tape.pick(0x100_0000).to_u32() } else { [0xFF20_2020u32, 0xFFFF_FFFF, 0xFF33_66CC][block] }
+    }
+    image
+}
+
+test "planar bitmaps survive the round trip in both row orders" (seed: u64, mut tape: std.Tape) {
+    let width = tape.pick(70) + 1
+    let height = tape.pick(12) + 1
+    let image = desktop(width, height, mut tape)
+    let planar = Planar.new()
+    let got = Image.new(0, 0)
+    for order in [RowOrder.TopDown, RowOrder.BottomUp] {
+        let wire: Vec<u8> = []
+        planar.encode(image, Rect { x: 0, y: 0, width, height }, order, mut wire)
+        planar.decode(wire, width, height, order, mut got)?
+        assert got.pixels == image.pixels
+    }
+}
+
+test "interleaved orders draw what the specification says" {
+    // Two rows of four 16-bit pixels: a white run, then a background run that repeats it.
+    let image = Image.new(0, 0)
+    let raw: Vec<u32> = []
+    decode_interleaved(b"\x64\xFF\xFF\x04", .Bpp16, 4, 2, mut raw, mut image)?
+    assert image.pixels == Vec.filled(8, 0xFFFF_FFFF)
+    // Black, white, then literal red and blue; the second row is the first one inverted.
+    decode_interleaved(b"\xFE\xFD\x82\x00\xF8\x1F\x00\x24", .Bpp16, 4, 2, mut raw, mut image)?
+    assert image.pixels.view_of()[4..8] == [0xFF00_0000u32, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_00FF]
+    assert image.pixels.view_of()[0..4] == [0xFFFF_FFFFu32, 0xFF00_0000, 0xFF00_FFFF, 0xFFFF_FF00]
+}
+
+test "blits clip to the destination" {
+    let screen = Image.new(4, 4)
+    let tile = Image { width: 3, height: 3, pixels: Vec.filled(9, 7) }
+    let changed = screen.blit(Rect { x: 2, y: 3, width: 3, height: 3 }, tile)
+    assert changed == Rect { x: 2, y: 3, width: 2, height: 1 }
+    assert [i for i in 0..16u64 if screen.pixels[i] == 7] == [14, 15]
+}
+
+test "no bitmap decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let wire = [tape.pick(256).to_u8() for _ in 0..tape.pick(300)]
+    let width = tape.pick(40) + 1
+    let height = tape.pick(10) + 1
+    let image = Image.new(0, 0)
+    let raw: Vec<u32> = []
+    let _ = try decode_interleaved(wire, .Bpp16, width, height, mut raw, mut image)
+    let _ = try decode_interleaved(wire, .Bpp24, width, height, mut raw, mut image)
+    let _ = try decode_raw(wire, 24, width, height, mut image)
+    let planar = Planar.new()
+    let _ = try planar.decode(wire, width, height, .TopDown, mut image)
+    assert image.pixels.len() == image.width * image.height
+}

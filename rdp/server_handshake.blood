@@ -1,0 +1,140 @@
+/// The server's half of accepting a connection: the mirror of `ClientHandshake`, and as free of I/O.
+namespace rdp
+
+/// What a server offers.
+@derive(Copy, Eq, Show)
+pub struct ServerOptions {
+    /// Refuse clients that cannot do network level authentication.
+    pub require_nla: bool = true
+    /// The desktop size to impose; `.None` takes the client's.
+    pub desktop: Option<Desktop> = .None
+}
+
+priv enum ServerPhase {
+    Negotiating,
+    Securing,
+    Conferencing,
+    Attaching { client: ClientData, channels: Vec<Channel> },
+    Joining { client: ClientData, channels: Vec<Channel> },
+    Activating { client: ClientData, channels: Vec<Channel>, info: ClientInfo },
+    Finishing { client: ClientData, channels: Vec<Channel>, info: ClientInfo, peer: Capabilities },
+}
+
+pub struct ServerHandshake { priv options: ServerOptions, priv offer: Offer, priv phase: ServerPhase }
+
+pub enum ServerProgress {
+    Continue(ServerHandshake),
+    /// Secure the connection, then call `secured`.
+    Secure { handshake: ServerHandshake, security: Security },
+    /// The client was turned down. Send `tx`, then close.
+    Rejected(Refusal),
+    Active { session: Session, client: ClientData, info: ClientInfo },
+}
+
+/// The share id servers conventionally use.
+const SHARE: u32 = 0x0001_03EA
+const USER: UserId = UserId(1007)
+
+pub fn ServerHandshake.new(options: ServerOptions) -> ServerHandshake {
+    ServerHandshake { options, offer: Offer {}, phase: .Negotiating }
+}
+
+pub fn ServerHandshake.secured(move h: ServerHandshake) -> ServerHandshake {
+    ServerHandshake { options: h.options, offer: h.offer, phase: .Conferencing }
+}
+
+priv fn choose(options: ServerOptions, offer: Offer) -> ConnectConfirm {
+    if offer.nla { .Selected(.Nla) }
+    else if options.require_nla { .Refused(.NlaRequired) }
+    else if offer.tls { .Selected(.Tls) }
+    else { .Refused(.TlsRequired) }
+}
+
+priv fn desktop_of(options: ServerOptions, client: ClientData) -> Desktop {
+    options.desktop ?? Desktop { width: client.width, height: client.height }
+}
+
+priv fn server_sender() -> Sender { Sender { side: .Server, user: USER, share: SHARE } }
+
+/// Consumes one whole TPKT and appends the replies it calls for.
+pub fn ServerHandshake.step(move h: ServerHandshake, pdu: [u8], mut tx: Vec<u8>) -> ServerProgress fails { Error } {
+    let ServerHandshake { options, offer, phase } = move h
+    if phase is .Negotiating {
+        let request = ConnectRequest.decode(pdu)?
+        let confirm = choose(options, request.offer)
+        confirm.encode(mut tx)
+        return match confirm {
+            .Selected(security) => .Secure { handshake: ServerHandshake { options, offer: request.offer, phase: .Securing }, security },
+            .Refused(refusal) => .Rejected(refusal),
+        }
+    }
+    let body = data_payload(pdu)?
+    let sender = server_sender()
+    let next: ServerPhase = match move phase {
+        .Negotiating | .Securing => fail Error.Malformed { part: .Negotiation },
+        .Conferencing => {
+            let client = ClientData.decode(body)?
+            let channels = [
+                Channel { name: client.channels[i].name.clone(), id: ChannelId { raw: IO_CHANNEL.raw + 1 + i.to_u16() } }
+                for i in 0..client.channels.len()
+            ]
+            ServerData { channels: [channel.id for channel in channels] }.encode(offer, mut tx)
+            .Attaching { client, channels }
+        }
+        .Attaching { client, channels } => match Mcs.decode(body)? {
+            .ErectDomain => .Attaching { client, channels },
+            .AttachRequest => {
+                Mcs.AttachConfirm { user: USER }.encode(mut tx)
+                .Joining { client, channels }
+            }
+            _ => fail Error.Malformed { part: .Mcs },
+        },
+        .Joining { client, channels } => match Mcs.decode(body)? {
+            .JoinRequest { user, channel } => {
+                if user != USER { fail Error.Malformed { part: .Mcs } }
+                Mcs.JoinConfirm { user, channel }.encode(mut tx)
+                .Joining { client, channels }
+            }
+            .Data { channel, payload } if channel == IO_CHANNEL => {
+                let info = ClientInfo.decode(payload)?
+                let at = begin_send(mut tx, .Server, USER, IO_CHANNEL)
+                push_license_granted(mut tx)
+                end_send(mut tx, at)
+                let desktop = desktop_of(options, client)
+                let capabilities = Capabilities { width: desktop.width, height: desktop.height, surface_commands: true }
+                Share.DemandActive { share: SHARE, capabilities }.encode(sender, mut tx)
+                .Activating { client, channels, info }
+            }
+            _ => fail Error.Malformed { part: .Mcs },
+        },
+        .Activating { client, channels, info } => match Mcs.decode(body)? {
+            .Data { channel, payload } if channel == IO_CHANNEL => match Share.decode(payload)? {
+                .Some(.ConfirmActive { capabilities: peer, .. }) => {
+                    Share.Synchronize.encode(sender, mut tx)
+                    Share.Control(.Cooperate).encode(sender, mut tx)
+                    .Finishing { client, channels, info, peer }
+                }
+                _ => .Activating { client, channels, info },
+            },
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
+            _ => .Activating { client, channels, info },
+        },
+        .Finishing { client, channels, info, peer } => match Mcs.decode(body)? {
+            .Data { channel, payload } if channel == IO_CHANNEL => match Share.decode(payload)? {
+                .Some(.Control(.RequestControl)) => {
+                    Share.Control(.GrantedControl).encode(sender, mut tx)
+                    .Finishing { client, channels, info, peer }
+                }
+                .Some(.FontList) => {
+                    Share.FontMap.encode(sender, mut tx)
+                    let desktop = desktop_of(options, client)
+                    return .Active { session: Session { sender, channels, peer, desktop }, client, info }
+                }
+                _ => .Finishing { client, channels, info, peer },
+            },
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
+            _ => .Finishing { client, channels, info, peer },
+        },
+    }
+    .Continue(ServerHandshake { options, offer, phase: next })
+}

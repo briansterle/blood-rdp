@@ -1,0 +1,112 @@
+namespace rdp
+
+enum ClientEnd { Running(ClientHandshake), Active(Session) }
+enum ServerEnd { Running(ServerHandshake), Active(Session, ClientInfo) }
+
+/// Length of the whole TPKT at the front of `rx`, or `.None`.
+priv fn whole(rx: [u8]) -> Option<u64> fails { Error } {
+    match Frame.peek(rx)? {
+        .Slow { len } => .Some(len),
+        .Incomplete | .Fast { .. } => .None,
+    }
+}
+
+/// Connects both halves through memory. Returns the sessions and the client's flights, the
+/// round trips a real network would charge for.
+priv fn connect(move options: ClientOptions, server: ServerOptions) -> (Session, Session, ClientInfo, u64) fails { Error } {
+    let up: Vec<u8> = []
+    let down: Vec<u8> = []
+    let client: ClientEnd = .Running(ClientHandshake.start(move options, mut up))
+    let host: ServerEnd = .Running(ServerHandshake.new(server))
+    let flights: u64 = 0
+    while flights < 20 {
+        flights += 1
+        while whole(up)? is .Some(len) {
+            let pdu = up.view_range(0, len).to_vec()
+            up.consume(len)
+            host = match move host {
+                .Active => fail Error.Malformed { part: .ShareControl },
+                .Running(h) => match h.step(pdu, mut down)? {
+                    .Continue(next) => .Running(next),
+                    .Secure { handshake, .. } => .Running(handshake.secured()),
+                    .Rejected(refusal) => fail Error.Refused(refusal),
+                    .Active { session, info, .. } => .Active(session, info),
+                },
+            }
+        }
+        while whole(down)? is .Some(len) {
+            let pdu = down.view_range(0, len).to_vec()
+            down.consume(len)
+            client = match move client {
+                .Active => fail Error.Malformed { part: .ShareControl },
+                .Running(h) => match h.step(pdu, mut up)? {
+                    .Continue(next) => .Running(next),
+                    .Secure { handshake, .. } => .Running(handshake.secured(mut up)),
+                    .Active(session) => .Active(session),
+                },
+            }
+        }
+        if client is .Active && host is .Active { break }
+    }
+    match (move client, move host) {
+        (.Active(a), .Active(b, info)) => (a, b, info, flights),
+        _ => fail Error.Malformed { part: .ShareControl },
+    }
+}
+
+priv fn options(offer: Offer) -> ClientOptions {
+    ClientOptions {
+        offer
+        data: ClientData { width: 1280, height: 720, name: "test", channels: [ChannelRequest { name: "drdynvc" }, ChannelRequest { name: "cliprdr" }, ChannelRequest { name: "rdpsnd" }] }
+        info: ClientInfo { user: "brian", password: "secret", auto_logon: true }
+    }
+}
+
+test "our client and server agree on a session" {
+    let (client, server, info, _) = connect(options(Offer { nla: true }), ServerOptions {})?
+    assert client.channels == server.channels
+    assert client.channels.len() == 3
+    assert client.desktop == Desktop { width: 1280, height: 720 }
+    assert server.desktop == client.desktop
+    assert client.sender.share == server.sender.share
+    assert info.user == "brian" && info.password == "secret"
+}
+
+test "a server can impose its desktop size" {
+    let desktop = Desktop { width: 3840, height: 2160 }
+    let (client, _, _, _) = connect(options(Offer { nla: true }), ServerOptions { desktop: .Some(desktop) })?
+    assert client.desktop == desktop
+}
+
+test "connecting takes six flights however many channels are requested" {
+    let (_, _, _, flights) = connect(options(Offer { nla: true }), ServerOptions {})?
+    assert flights == 6
+}
+
+test "a server that requires NLA turns TLS-only clients down" {
+    let got = try connect(options(Offer {}), ServerOptions {})
+    assert got.err() == .Some(.Refused(.NlaRequired))
+}
+
+test "a handshake never traps when the peer sends garbage at any point" (seed: u64, mut tape: std.Tape) {
+    let tx: Vec<u8> = []
+    let client: Option<ClientHandshake> = .Some(ClientHandshake.start(options(Offer {}), mut tx).secured(mut tx))
+    let server: Option<ServerHandshake> = .Some(ServerHandshake.new(ServerOptions {}).secured())
+    for _ in 0..4u64 {
+        let pdu: Vec<u8> = [3, 0, 0, 40, 2, 0xF0, 0x80, (tape.pick(64) * 4).to_u8()]
+        for _ in 0..32u64 { pdu.push(tape.pick(256).to_u8()) }
+        if move client is .Some(h) {
+            client = match try h.step(pdu, mut tx) {
+                .Ok(.Continue(next)) => .Some(next),
+                _ => .None,
+            }
+        } else { client = .None }
+        if move server is .Some(h) {
+            server = match try h.step(pdu, mut tx) {
+                .Ok(.Continue(next)) => .Some(next),
+                _ => .None,
+            }
+        } else { server = .None }
+    }
+    assert true
+}

@@ -1,0 +1,246 @@
+/// Interleaved run-length coding, the classic RDP bitmap compression at 15, 16 and 24 bits per
+/// pixel ([MS-RDPBCGR] 3.1.9).
+namespace rdp.codec
+
+@derive(Copy, Eq, Show)
+pub enum Depth { Bpp15, Bpp16, Bpp24 }
+
+pub fn Depth.from_bits(bits: u16) -> Depth fails { Error } {
+    match bits {
+        15 => .Bpp15,
+        16 => .Bpp16,
+        24 => .Bpp24,
+        _ => fail Error.Unsupported,
+    }
+}
+
+priv fn Depth.bytes(d: Depth) -> u64 {
+    match d {
+        .Bpp15 | .Bpp16 => 2,
+        .Bpp24 => 3,
+    }
+}
+priv fn Depth.white(d: Depth) -> u32 {
+    match d {
+        .Bpp15 => 0x7FFF,
+        .Bpp16 => 0xFFFF,
+        .Bpp24 => 0xFF_FFFF,
+    }
+}
+
+/// Widens a wire pixel, repeating the top bits so that full intensity stays full.
+@inline
+pub fn Depth.to_pixel(d: Depth, raw: u32) -> u32 {
+    match d {
+        .Bpp24 => OPAQUE | raw,
+        .Bpp16 => {
+            let r = (raw >> 11) & 0x1F
+            let g = (raw >> 5) & 0x3F
+            let b = raw & 0x1F
+            OPAQUE | (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2))
+        }
+        .Bpp15 => {
+            let r = (raw >> 10) & 0x1F
+            let g = (raw >> 5) & 0x1F
+            let b = raw & 0x1F
+            OPAQUE | (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2))
+        }
+    }
+}
+
+@inline
+priv fn load(src: [u8], at: u64, d: Depth) -> u32 fails { Error } {
+    if at + d.bytes() > src.len() { fail Error.Malformed }
+    match d {
+        .Bpp15 | .Bpp16 => std.bytes.load_u16_le(src, at).to_u32(),
+        .Bpp24 => src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16),
+    }
+}
+
+/// What an order does with its run.
+@derive(Copy, Eq)
+priv enum Order { Background, Foreground, Dithered, Color, Mask, Literal, White, Black, Mask3, Mask5 }
+
+/// One decoded order header. `next` is where its operands start.
+@derive(Copy)
+priv struct Header { order: Order, run: u64, sets_foreground: bool, next: u64 }
+
+priv fn Header.decode(src: [u8], at: u64) -> Header fails { Error } {
+    let first = src[at]
+    let long = first & 0xF0 == 0xF0
+    let lite = first & 0xC0 == 0xC0 && !long
+    let (order, sets_foreground): (Order, bool) = if long {
+        match first {
+            0xF0 => (.Background, false),
+            0xF1 => (.Foreground, false),
+            0xF2 => (.Mask, false),
+            0xF3 => (.Color, false),
+            0xF4 => (.Literal, false),
+            0xF6 => (.Foreground, true),
+            0xF7 => (.Mask, true),
+            0xF8 => (.Dithered, false),
+            0xF9 => return Header { order: .Mask3, run: 8, sets_foreground: false, next: at + 1 },
+            0xFA => return Header { order: .Mask5, run: 8, sets_foreground: false, next: at + 1 },
+            0xFD => return Header { order: .White, run: 1, sets_foreground: false, next: at + 1 },
+            0xFE => return Header { order: .Black, run: 1, sets_foreground: false, next: at + 1 },
+            _ => fail Error.Malformed,
+        }
+    } else if lite {
+        match first >> 4 {
+            0xC => (.Foreground, true),
+            0xD => (.Mask, true),
+            _ => (.Dithered, false),
+        }
+    } else {
+        match first >> 5 {
+            0 => (.Background, false),
+            1 => (.Foreground, false),
+            2 => (.Mask, false),
+            3 => (.Color, false),
+            4 => (.Literal, false),
+            _ => fail Error.Malformed,
+        }
+    }
+    if long {
+        if at + 3 > src.len() { fail Error.Malformed }
+        return Header { order, run: std.bytes.load_u16_le(src, at + 1).to_u64(), sets_foreground, next: at + 3 }
+    }
+    let (short, bias): (u64, u64) = if lite { ((first & 0x0F).to_u64(), 16) } else { ((first & 0x1F).to_u64(), 32) }
+    let masked = order is .Mask
+    if short != 0 { return Header { order, run: if masked { short * 8 } else { short }, sets_foreground, next: at + 1 } }
+    if at + 2 > src.len() { fail Error.Malformed }
+    let extra = src[at + 1].to_u64()
+    Header { order, run: if masked { extra + 1 } else { extra + bias }, sets_foreground, next: at + 2 }
+}
+
+/// Decodes a `width` by `height` bitmap into `image`. Wire rows run bottom up; the image's do not.
+pub fn decode_interleaved(src: [u8], d: Depth, width: u64, height: u64, mut raw: Vec<u32>, mut image: Image) fails { Error } {
+    let total = width * height
+    raw.truncate(total)
+    while raw.len() < total { raw.push(0) }
+    let px = raw.slice_mut(0, total)
+    let size = d.bytes()
+    let white = d.white()
+    let foreground = white
+    let at: u64 = 0
+    let pos: u64 = 0
+    let first_row = true
+    let after_background = false
+
+    while at < src.len() && pos < total {
+        if first_row && pos >= width {
+            first_row = false
+            after_background = false
+        }
+        let h = Header.decode(src, at)?
+        at = h.next
+        if h.sets_foreground {
+            foreground = load(src, at, d)?
+            at += size
+        }
+        let pairs = h.order is .Dithered
+        let end = pos + (if pairs { h.run * 2 } else { h.run })
+        if end > total { fail Error.Malformed }
+        let was_background = after_background
+        after_background = false
+        match h.order {
+            .Background => {
+                if was_background && pos < end {
+                    px[pos] = if first_row { foreground } else { px[pos - width] ^ foreground }
+                    pos += 1
+                }
+                if first_row {
+                    while pos < end {
+                        px[pos] = 0
+                        pos += 1
+                    }
+                } else {
+                    while pos < end {
+                        px[pos] = px[pos - width]
+                        pos += 1
+                    }
+                }
+                after_background = true
+            }
+            .Foreground => while pos < end {
+                px[pos] = if first_row { foreground } else { px[pos - width] ^ foreground }
+                pos += 1
+            },
+            .Dithered => {
+                let a = load(src, at, d)?
+                let b = load(src, at + size, d)?
+                at += size * 2
+                while pos < end {
+                    px[pos] = a
+                    px[pos + 1] = b
+                    pos += 2
+                }
+            }
+            .Color => {
+                let color = load(src, at, d)?
+                at += size
+                while pos < end {
+                    px[pos] = color
+                    pos += 1
+                }
+            }
+            .Literal => {
+                if at + h.run * size > src.len() { fail Error.Malformed }
+                while pos < end {
+                    px[pos] = load(src, at, d)?
+                    at += size
+                    pos += 1
+                }
+            }
+            .Mask | .Mask3 | .Mask5 => while pos < end {
+                let bits: u8 = match h.order {
+                    .Mask3 => 0x03,
+                    .Mask5 => 0x05,
+                    _ => {
+                        if at >= src.len() { fail Error.Malformed }
+                        at += 1
+                        src[at - 1]
+                    }
+                }
+                let stop = std.num.min(end, pos + 8)
+                while pos < stop {
+                    let above = if first_row { 0u32 } else { px[pos - width] }
+                    px[pos] = if bits & 1 != 0 { above ^ foreground } else { above }
+                    bits = bits >> 1
+                    pos += 1
+                }
+            },
+            .White => {
+                px[pos] = white
+                pos += 1
+            }
+            .Black => {
+                px[pos] = 0
+                pos += 1
+            }
+        }
+    }
+    if pos != total { fail Error.Malformed }
+    image.reset(width, height)
+    for row in 0..height {
+        let from = (height - 1 - row) * width
+        for x in 0..width { image.pixels[row * width + x] = d.to_pixel(raw[from + x]) }
+    }
+}
+
+/// Decodes uncompressed rows, bottom up and padded to 4 bytes.
+pub fn decode_raw(src: [u8], bits_per_pixel: u16, width: u64, height: u64, mut image: Image) fails { Error } {
+    let size: u64 = if bits_per_pixel == 32 { 4 } else { Depth.from_bits(bits_per_pixel)?.bytes() }
+    let stride = (width * size + 3) / 4 * 4
+    if src.len() < stride * height { fail Error.Malformed }
+    image.reset(width, height)
+    for row in 0..height {
+        let line = src[(height - 1 - row) * stride..]
+        for x in 0..width {
+            image.pixels[row * width + x] = if size == 4 { OPAQUE | std.bytes.load_u32_le(line, x * 4) } else {
+                let d = Depth.from_bits(bits_per_pixel)?
+                d.to_pixel(load(line, x * size, d)?)
+            }
+        }
+    }
+}

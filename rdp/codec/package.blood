@@ -1,0 +1,6 @@
+/// `rdp.codec`: the bitmap formats of RDP, decoded and encoded in caller-owned buffers.
+Package {
+    name: "rdp.codec"
+    caps: []
+    test_caps: []
+}

@@ -1,0 +1,176 @@
+/// Screen updates from server to client, on the fast path and the slow path ([MS-RDPBCGR] 2.2.9).
+namespace rdp
+
+@derive(Copy, Eq, Show)
+pub enum UpdateKind {
+    Orders,
+    Bitmap,
+    Palette,
+    Synchronize,
+    Surface,
+    PointerHidden,
+    PointerDefault,
+    PointerPosition,
+    PointerColor,
+    PointerCached,
+    PointerNew,
+    PointerLarge,
+}
+
+pub fn UpdateKind.code(kind: UpdateKind) -> u8 {
+    match kind {
+        .Orders => 0,
+        .Bitmap => 1,
+        .Palette => 2,
+        .Synchronize => 3,
+        .Surface => 4,
+        .PointerHidden => 5,
+        .PointerDefault => 6,
+        .PointerPosition => 8,
+        .PointerColor => 9,
+        .PointerCached => 10,
+        .PointerNew => 11,
+        .PointerLarge => 12,
+    }
+}
+
+pub fn UpdateKind.from_code(code: u8) -> UpdateKind fails { Error } {
+    match code {
+        0 => .Orders,
+        1 => .Bitmap,
+        2 => .Palette,
+        3 => .Synchronize,
+        4 => .Surface,
+        5 => .PointerHidden,
+        6 => .PointerDefault,
+        8 => .PointerPosition,
+        9 => .PointerColor,
+        10 => .PointerCached,
+        11 => .PointerNew,
+        12 => .PointerLarge,
+        _ => fail Error.Malformed { part: .Update },
+    }
+}
+
+/// How an update is split over fast-path PDUs, by wire value.
+@derive(Copy, Eq, Show)
+pub enum Fragment { Single, Last, First, Next }
+
+/// Most update bytes one fast-path PDU carries, as servers conventionally limit them.
+pub const MAX_FAST_PAYLOAD: u64 = 16_000
+
+/// Rejoins fragmented updates. Whole updates pass through without a copy.
+pub struct Assembler { priv pending: Vec<u8>, priv limit: u64 }
+
+pub fn Assembler.new(limit: u64) -> Assembler { Assembler { pending: [], limit } }
+
+/// Calls `each` with every update `pdu` completes. `head` comes from `Frame.Fast`.
+pub fn Assembler.feed(mut a: Assembler, pdu: [u8], head: u64, each: (UpdateKind, [u8]) -> () fails E) fails { Error, E } {
+    if pdu[0] >> 6 != 0 { fail Error.Unsupported { part: .Security } }
+    let r = Reader.new(pdu)
+    r.skip(head)?
+    while r.remaining() > 0 {
+        let first = r.u8()?
+        if first & 0x80 != 0 {
+            // Bulk compression is never advertised, so only the flag byte may be present.
+            if r.u8()? & 0x20 != 0 { fail Error.Unsupported { part: .Update } }
+        }
+        let size = r.u16_le()?.to_u64()
+        let at = r.pos()
+        r.skip(size)?
+        let kind = UpdateKind.from_code(first & 0x0F)?
+        let body = pdu[at..at + size]
+        match (first >> 4) & 3 {
+            0 => each(kind, body)?,
+            2 => {
+                a.pending.clear()
+                a.pending.push_bytes(body)
+            }
+            part => {
+                if a.pending.len() + size > a.limit { fail Error.Malformed { part: .Update } }
+                a.pending.push_bytes(body)
+                if part == 1 {
+                    each(kind, a.pending)?
+                    a.pending.clear()
+                }
+            }
+        }
+    }
+}
+
+/// Appends `body` as one update, split over as many fast-path PDUs as it needs.
+pub fn push_update(mut out: Vec<u8>, kind: UpdateKind, body: [u8]) {
+    let total = body.len()
+    let from: u64 = 0
+    loop {
+        let size = std.num.min(total - from, MAX_FAST_PAYLOAD)
+        let last = from + size == total
+        let fragment: u8 = if from == 0 && last { 0 } else if from == 0 { 2 } else if last { 1 } else { 3 }
+        out.push_byte(0)
+        out.push_u16_be((0x8000 | (size + 6)).to_u16())
+        out.push_byte(kind.code() | (fragment << 4))
+        out.push_u16_le(size.to_u16())
+        out.push_bytes(body[from..from + size])
+        from += size
+        if last { return }
+        continue()
+    }
+}
+
+/// An inclusive rectangle, as RDP writes them in bitmap updates.
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub left: u16, pub top: u16, pub right: u16, pub bottom: u16 }
+
+/// One rectangle of a bitmap update. `width` and `height` describe `data`, which may be padded
+/// past `bounds`. Rows run bottom up.
+@derive(Copy, Eq)
+pub struct BitmapPart {
+    pub bounds: Bounds
+    pub width: u16
+    pub height: u16
+    pub bits_per_pixel: u16
+    pub compressed: bool
+    pub data: [u8]
+}
+
+/// Calls `each` with every rectangle of a bitmap update's body.
+pub fn decode_bitmaps(body: [u8], each: BitmapPart -> () fails E) fails { Error, E } {
+    let r = Reader.new(body)
+    if r.u16_le()? != 1 { fail Error.Malformed { part: .Update } }
+    let count = r.u16_le()?
+    for _ in 0..count {
+        let bounds = Bounds { left: r.u16_le()?, top: r.u16_le()?, right: r.u16_le()?, bottom: r.u16_le()? }
+        let width = r.u16_le()?
+        let height = r.u16_le()?
+        let bits_per_pixel = r.u16_le()?
+        let flags = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        let compressed = flags & 1 != 0
+        if compressed && flags & 0x0400 == 0 {
+            if len < 8 { fail Error.Malformed { part: .Update } }
+            r.skip(8)?
+            len -= 8
+        }
+        if bounds.right < bounds.left || bounds.bottom < bounds.top { fail Error.Malformed { part: .Update } }
+        let at = r.pos()
+        r.skip(len)?
+        each(BitmapPart { bounds, width, height, bits_per_pixel, compressed, data: body[at..at + len] })?
+    }
+}
+
+/// Opens a bitmap update body. Add rectangles with `push_bitmap`, then patch in how many.
+pub fn begin_bitmaps(mut out: Vec<u8>) {
+    out.push_u16_le(1)
+    out.push_u16_le(0)
+}
+
+/// Appends one rectangle and counts it in the body `begin_bitmaps` opened at the start of `out`.
+pub fn push_bitmap(mut out: Vec<u8>, part: BitmapPart) requires part.data.len() <= 0xFFFF {
+    let b = part.bounds
+    for v in [b.left, b.top, b.right, b.bottom, part.width, part.height, part.bits_per_pixel] { out.push_u16_le(v) }
+    out.push_u16_le(if part.compressed { 0x0401 } else { 0 })
+    out.push_u16_le(part.data.len().to_u16())
+    out.push_bytes(part.data)
+    let count = std.bytes.load_u16_le(out, 2)
+    out.put_u16_le(2, count + 1)
+}

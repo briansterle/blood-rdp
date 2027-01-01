@@ -1,0 +1,165 @@
+/// The client's half of connecting, as a state machine over whole PDUs. It does no I/O: the
+/// caller moves bytes, runs TLS when told to, and runs CredSSP if the security chosen needs it.
+namespace rdp
+
+/// What a client asks for.
+pub struct ClientOptions {
+    pub offer: Offer = Offer {}
+    pub data: ClientData
+    pub info: ClientInfo
+}
+
+/// A server channel, paired with the name the client requested it by.
+@derive(Eq, Show)
+pub struct Channel { pub name: str, pub id: ChannelId }
+
+/// An active session.
+@derive(Eq, Show)
+pub struct Session {
+    /// Addresses outgoing PDUs.
+    pub sender: Sender
+    pub channels: Vec<Channel>
+    /// What the peer can do.
+    pub peer: Capabilities
+    pub desktop: Desktop
+}
+
+@derive(Copy, Eq, Show)
+pub struct Desktop { pub width: u16, pub height: u16 }
+
+priv enum ClientPhase {
+    Negotiating,
+    Securing,
+    Conferencing,
+    Attaching { channels: Vec<Channel>, io: ChannelId },
+    Joining { sender: Sender, channels: Vec<Channel>, waiting: u64 },
+    Licensing { sender: Sender, channels: Vec<Channel> },
+    Activating { sender: Sender, channels: Vec<Channel> },
+    Finishing { session: Session },
+}
+
+pub struct ClientHandshake { priv options: ClientOptions, priv phase: ClientPhase }
+
+pub enum ClientProgress {
+    /// Give `step` the next PDU.
+    Continue(ClientHandshake),
+    /// Secure the connection, then call `secured`.
+    Secure { handshake: ClientHandshake, security: Security },
+    Active(Session),
+}
+
+/// Starts a connection by asking for security.
+pub fn ClientHandshake.start(move options: ClientOptions, mut tx: Vec<u8>) -> ClientHandshake {
+    ConnectRequest { user: options.info.user.clone(), offer: options.offer }.encode(mut tx)
+    ClientHandshake { options, phase: .Negotiating }
+}
+
+/// Goes on once TLS, and CredSSP if chosen, have finished.
+pub fn ClientHandshake.secured(move h: ClientHandshake, mut tx: Vec<u8>) -> ClientHandshake {
+    h.options.data.encode(mut tx)
+    ClientHandshake { options: h.options, phase: .Conferencing }
+}
+
+/// The desktop this client wants, as capabilities.
+priv fn ClientOptions.capabilities(o: ClientOptions, peer: Capabilities) -> Capabilities {
+    Capabilities {
+        width: peer.width
+        height: peer.height
+        keyboard_layout: o.data.keyboard_layout
+        surface_commands: false
+    }
+}
+
+/// Answers a demand-active PDU, at the start of a session or when the server restarts it.
+pub fn push_activation(mut tx: Vec<u8>, sender: Sender, capabilities: Capabilities) {
+    let all: [Share; 5] = [
+        .ConfirmActive { share: sender.share, capabilities },
+        .Synchronize,
+        .Control(.Cooperate),
+        .Control(.RequestControl),
+        .FontList,
+    ]
+    for pdu in all { pdu.encode(sender, mut tx) }
+}
+
+/// Consumes one whole TPKT and appends the replies it calls for.
+pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>) -> ClientProgress fails { Error } {
+    let ClientHandshake { options, phase } = move h
+    if phase is .Negotiating {
+        return match ConnectConfirm.decode(pdu)? {
+            .Selected(.Legacy) => fail Error.Unsupported { part: .Security },
+            .Selected(security) => {
+                options.data.security = security.bits()
+                .Secure { handshake: ClientHandshake { options, phase: .Securing }, security }
+            }
+            .Refused(refusal) => fail Error.Refused(refusal),
+        }
+    }
+    let body = data_payload(pdu)?
+    let next: ClientPhase = match move phase {
+        .Negotiating | .Securing => fail Error.Malformed { part: .Negotiation },
+        .Conferencing => {
+            let server = ServerData.decode(body)?
+            if server.channels.len() > options.data.channels.len() { fail Error.Malformed { part: .Gcc } }
+            let channels = [
+                Channel { name: options.data.channels[i].name.clone(), id: server.channels[i] }
+                for i in 0..server.channels.len()
+            ]
+            Mcs.ErectDomain.encode(mut tx)
+            Mcs.AttachRequest.encode(mut tx)
+            .Attaching { channels, io: server.io_channel }
+        }
+        .Attaching { channels, io } => {
+            let .AttachConfirm { user } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }
+            let sender = Sender { side: .Client, user, channel: io }
+            // All joins go out at once, so a far server costs one round trip rather than one each.
+            Mcs.JoinRequest { user, channel: ChannelId { raw: user } }.encode(mut tx)
+            Mcs.JoinRequest { user, channel: io }.encode(mut tx)
+            for channel in channels { Mcs.JoinRequest { user, channel: channel.id }.encode(mut tx) }
+            let waiting = channels.len() + 2
+            .Joining { sender, channels, waiting }
+        }
+        .Joining { sender, channels, waiting } => {
+            let .JoinConfirm { .. } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }
+            if waiting > 1 {
+                .Joining { sender, channels, waiting: waiting - 1 }
+            } else {
+                let at = begin_send(mut tx, .Client, sender.user, sender.channel)
+                options.info.encode(mut tx)
+                end_send(mut tx, at)
+                .Licensing { sender, channels }
+            }
+        }
+        .Licensing { sender, channels } => {
+            let .Data { payload, channel } = Mcs.decode(body)? else { fail Error.Malformed { part: .Mcs } }
+            if channel != sender.channel { .Licensing { sender, channels } } else {
+                match License.decode(payload)? {
+                    .Granted => .Activating { sender, channels },
+                    .Requested => fail Error.Unsupported { part: .License },
+                }
+            }
+        }
+        .Activating { sender, channels } => match Mcs.decode(body)? {
+            .Data { channel, payload } if channel == sender.channel => match Share.decode(payload)? {
+                .Some(.DemandActive { share, capabilities: peer }) => {
+                    sender.share = share
+                    push_activation(mut tx, sender, options.capabilities(peer))
+                    let desktop = Desktop { width: peer.width, height: peer.height }
+                    .Finishing { session: Session { sender, channels, peer, desktop } }
+                }
+                _ => .Activating { sender, channels },
+            },
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
+            _ => .Activating { sender, channels },
+        },
+        .Finishing { session } => match Mcs.decode(body)? {
+            .Data { channel, payload } if channel == session.sender.channel => {
+                if Share.decode(payload)? == .Some(.FontMap) { return .Active(session) }
+                .Finishing { session }
+            }
+            .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
+            _ => .Finishing { session },
+        },
+    }
+    .Continue(ClientHandshake { options, phase: next })
+}

@@ -1,0 +1,61 @@
+namespace rdp.codec
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data ended early or wrote past the image.
+    Malformed,
+    Unsupported,
+}
+
+/// A picture of `0xFFRRGGBB` pixels, top row first, with no padding between rows.
+pub struct Image { pub width: u64, pub height: u64, pub pixels: Vec<u32> }
+
+pub const OPAQUE: u32 = 0xFF00_0000
+
+/// A black image.
+pub fn Image.new(width: u64, height: u64) -> Image { Image { width, height, pixels: Vec.filled(width * height, OPAQUE) } }
+
+/// Resizes without keeping the content, reusing the allocation where it can.
+pub fn Image.reset(mut image: Image, width: u64, height: u64) {
+    let count = width * height
+    image.width = width
+    image.height = height
+    image.pixels.truncate(count)
+    while image.pixels.len() < count { image.pixels.push(OPAQUE) }
+}
+
+/// A half-open rectangle.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.width == 0 || r.height == 0 }
+
+/// The smallest rectangle that holds both; an empty one adds nothing.
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    let right = std.num.max(a.x + a.width, b.x + b.width)
+    let bottom = std.num.max(a.y + a.height, b.y + b.height)
+    Rect { x, y, width: right - x, height: bottom - y }
+}
+
+/// The part of `r` inside `image`.
+pub fn Image.clip(image: Image, r: Rect) -> Rect {
+    let x = std.num.min(r.x, image.width)
+    let y = std.num.min(r.y, image.height)
+    Rect { x, y, width: std.num.min(r.width, image.width - x), height: std.num.min(r.height, image.height - y) }
+}
+
+/// Copies the top left of `source` to `to`, clipped to both images. Returns what changed.
+pub fn Image.blit(mut image: Image, to: Rect, source: Image) -> Rect {
+    let area = image.clip(Rect { width: std.num.min(to.width, source.width), height: std.num.min(to.height, source.height), ..to })
+    for row in 0..area.height {
+        let at = (area.y + row) * image.width + area.x
+        let from = row * source.width
+        let line = image.pixels.slice_mut(at, at + area.width)
+        line.copy_from(source.pixels.view_of()[from..from + area.width])
+    }
+    area
+}
