@@ -11,8 +11,13 @@ test "a name alone is enough" {
     let p = plan(["desk"])?
     assert (p.host, p.port, p.title) == ("desk", 3389, "desk")
     assert p.size == rdp.Desktop { width: 1280, height: 720 }
-    assert p.sound && !p.microphone && p.clipboard && !p.full_screen
+    assert p.sound && !p.microphone && p.clipboard && !p.full_screen && !p.all_monitors
     assert p.gateway == .None
+}
+
+test "all-monitors turns on full screen" {
+    let p = plan(["desk", "--all-monitors"])?
+    assert p.all_monitors && p.full_screen
 }
 
 test "a file fills in what the command line leaves open" {

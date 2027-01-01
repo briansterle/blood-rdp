@@ -359,6 +359,13 @@ pub fn Client.request(mut c: Client, layout: rdp.MonitorLayout) -> bool needs { 
     true
 }
 
+/// Asks the server for a monitor layout over DisplayControl.
+pub fn Client.request_monitors(mut c: Client, layouts: [rdp.MonitorLayout]) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if !c.pipeline.resize_monitors(layouts, mut c.link.tx) { return false }
+    c.link.flush()?
+    true
+}
+
 priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
     match rdp.Mcs.decode(body)? {

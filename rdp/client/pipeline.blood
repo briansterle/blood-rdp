@@ -25,7 +25,7 @@ linear struct Pipeline {
     priv disp_parts: Vec<u8>
     priv disp_expected: u64
     /// Latest resize asked before the server sent display control caps.
-    priv pending_resize: Option<rdp.MonitorLayout>
+    priv pending_resize: Option<Vec<rdp.MonitorLayout>>
     /// Dynamic audio playback channel (`AUDIO_PLAYBACK_DVC`), when enabled.
     sound_enabled: bool
     priv sound_channel: Option<u32>
@@ -234,15 +234,22 @@ fn Pipeline.take_mic_closed(mut p: Pipeline) -> bool {
 
 /// Asks the server to resize the desktop over DisplayControl, or remembers it until caps arrive.
 fn Pipeline.resize(mut p: Pipeline, layout: rdp.MonitorLayout, mut tx: Vec<u8>) -> bool {
+    p.resize_monitors([layout], mut tx)
+}
+
+/// Asks the server for a multi-monitor layout over DisplayControl, or remembers it until caps arrive.
+fn Pipeline.resize_monitors(mut p: Pipeline, layouts: [rdp.MonitorLayout], mut tx: Vec<u8>) -> bool {
+    if layouts.len() == 0 { return false }
     let .Some(via) = p.via else { return false }
     let .Some(channel) = p.disp_channel else { return false }
     let .Some(caps) = p.disp_caps else {
-        p.pending_resize = .Some(layout)
+        p.pending_resize = .Some(layouts.to_vec())
         return false
     }
     if caps.max_monitors == 0 { return false }
+    let count = std.num.min(layouts.len(), caps.max_monitors.to_u64())
     let message: Vec<u8> = []
-    rdp.encode_monitor_layout([layout], mut message)
+    rdp.encode_monitor_layout(layouts[0..count], mut message)
     rdp.push_dynamic(mut tx, p.from, via, channel, message)
     true
 }
@@ -258,7 +265,7 @@ priv fn Pipeline.finish_display_parts(mut p: Pipeline, mut tx: Vec<u8>) {
 priv fn Pipeline.receive_display(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) {
     let .Ok(caps) = (try rdp.DisplayCaps.decode(message)) else { return }
     p.disp_caps = .Some(caps)
-    if std.mem.take(mut p.pending_resize) is .Some(layout) { let _ = p.resize(layout, mut tx) }
+    if std.mem.take(mut p.pending_resize) is .Some(layouts) { let _ = p.resize_monitors(layouts, mut tx) }
 }
 
 priv fn Pipeline.answer(p: Pipeline, message: [u8], mut tx: Vec<u8>) { if p.via is .Some(via) { rdp.push_message(mut tx, p.from, via, message) } }

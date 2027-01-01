@@ -11,6 +11,7 @@ pub struct Cli {
     @cli.Command(last_wins: true, value_name: "NAME", help: "user to log on to the gateway as, if it is another one") pub gateway_user: Option<str>
     @cli.Command(last_wins: true, value_name: "WxH", help: "desktop size [default: 1280x720]") pub size: Option<str>
     @cli.Command(help: "fill the screen; Ctrl+Alt+Enter leaves it and comes back") pub full_screen: bool
+    @cli.Command(help: "fill all monitors, each with its own window") pub all_monitors: bool
     @cli.Command(last_wins: true, value_name: "TEXT", help: "what to call the window") pub title: Option<str>
     @cli.Command(last_wins: true, value_name: "FILE", help: "save the screen as PNG and exit") pub screenshot: Option<str>
     @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") pub settle_ms: u64
@@ -38,6 +39,8 @@ pub struct Plan {
     pub routing: str
     pub size: rdp.Desktop
     pub full_screen: bool
+    pub all_monitors: bool
+    pub selected_monitors: Vec<u32>
     pub title: str
     pub screenshot: Option<str>
     pub settle_ms: u64
@@ -82,7 +85,9 @@ pub fn Plan.of(cli: Cli, file: rdp.profile.Profile) -> Plan fails { Stop } {
         gateway: between
         routing: file.routing.clone()
         size
-        full_screen: cli.full_screen || (file.full_screen && cli.size is .None)
+        full_screen: cli.full_screen || cli.all_monitors || (file.full_screen && cli.size is .None) || (file.multimon && cli.size is .None)
+        all_monitors: cli.all_monitors || (file.multimon && cli.size is .None)
+        selected_monitors: file.selected_monitors.clone()
         screenshot: cli.screenshot.clone()
         settle_ms: cli.settle_ms
         limit_ms: cli.timeout.saturating_mul(1000)
