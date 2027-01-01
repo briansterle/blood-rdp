@@ -1,0 +1,41 @@
+namespace rdp.nla
+
+/// Why a server turned a login down.
+@derive(Copy, Eq, Show)
+pub enum Denial {
+    WrongPassword,
+    /// The account may not log on here or now.
+    Restricted,
+    PasswordExpired,
+    Disabled,
+    LockedOut,
+    /// The server hung up without a reason, which older ones do for a wrong password.
+    Unexplained,
+    /// Any other NTSTATUS.
+    Other { status: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Denied(Denial),
+    /// The peer broke the protocol, or its messages were changed on the way.
+    Tampered,
+    /// The peer saw another TLS certificate: someone sits in between.
+    Intercepted,
+    /// The peer lacks something required here, such as NTLMv2 or the 2018 CredSSP fix.
+    Unsupported,
+}
+
+pub fn Denial.from_status(status: u32) -> Denial {
+    match status {
+        0xC000_006A | 0xC000_006D | 0xC000_0064 => .WrongPassword,
+        0xC000_006E | 0xC000_006F | 0xC000_0070 | 0xC000_015B => .Restricted,
+        0xC000_0071 | 0xC000_0224 | 0xC000_0193 => .PasswordExpired,
+        0xC000_0072 => .Disabled,
+        0xC000_0234 => .LockedOut,
+        _ => .Other { status },
+    }
+}
+
+/// STATUS_LOGON_FAILURE, which does not say whether the user exists.
+const LOGON_FAILURE: u32 = 0xC000_006D

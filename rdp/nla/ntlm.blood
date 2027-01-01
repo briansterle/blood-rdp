@@ -1,0 +1,255 @@
+/// The three NTLM messages and the NTLMv2 proof ([MS-NLMP] 2.2.1, 3.3.2).
+namespace rdp.nla
+
+const SIGNATURE: [u8; 8] = [0x4E, 0x54, 0x4C, 0x4D, 0x53, 0x53, 0x50, 0]
+
+/// Unicode, target name, sign, seal, NTLM, always sign, extended session security, version,
+/// 128-bit keys, key exchange, 56-bit keys.
+const CLIENT_FLAGS: u32 = 0xE208_8235
+/// What neither side may leave out.
+const REQUIRED_FLAGS: u32 = 0x6008_0231
+const TARGET_INFO: u32 = 0x0080_0000
+const TARGET_IS_SERVER: u32 = 0x0002_0000
+
+/// Windows 10.0.19041, NTLM revision 15. Some servers expect a version they know.
+const VERSION: [u8; 8] = [10, 0, 0x61, 0x4A, 0, 0, 0, 15]
+
+/// Identifiers of the pairs in the server's target information.
+const PAIR_END: u16 = 0
+const PAIR_COMPUTER: u16 = 1
+const PAIR_DOMAIN: u16 = 2
+const PAIR_DNS_COMPUTER: u16 = 3
+const PAIR_DNS_DOMAIN: u16 = 4
+const PAIR_FLAGS: u16 = 6
+const PAIR_TIME: u16 = 7
+const PAIR_TARGET: u16 = 9
+const PAIR_BINDINGS: u16 = 10
+
+/// MD4 of a password. It is as good as the password itself, so keep it secret.
+@derive(Copy, Eq)
+pub struct NtHash { bytes: [u8; 16] }
+
+pub fn NtHash.of(password: str) -> NtHash {
+    let text: Vec<u8> = []
+    rdp.push_utf16(mut text, password)
+    NtHash { bytes: md4(text) }
+}
+
+/// The NTLMv2 key of one user.
+priv fn user_key(hash: NtHash, user: str, domain: str) -> [u8; 16] {
+    let upper = ""
+    for c in user.chars() { upper.push_char(std.text.upper_char(c)) }
+    let text: Vec<u8> = []
+    rdp.push_utf16(mut text, upper)
+    rdp.push_utf16(mut text, domain)
+    hmac_md5(hash.bytes, text)
+}
+
+priv fn push_field(mut out: Vec<u8>, len: u64, offset: u64) {
+    out.push_u16_le(len.to_u16())
+    out.push_u16_le(len.to_u16())
+    out.push_u32_le(offset.to_u32())
+}
+
+/// The bytes a field at `at` points to.
+priv fn field(message: [u8], at: u64) -> Vec<u8> fails { rdp.Error } {
+    let r = rdp.Reader.new(message)
+    r.skip(at)?
+    let len = r.u16_le()?.to_u64()
+    r.skip(2)?
+    let offset = r.u32_le()?.to_u64()
+    let body = rdp.Reader.new(message)
+    body.skip(offset)?
+    body.take(len)?.to_vec()
+}
+
+priv fn push_pair(mut out: Vec<u8>, id: u16, value: [u8]) {
+    out.push_u16_le(id)
+    out.push_u16_le(value.len().to_u16())
+    out.push_bytes(value)
+}
+
+/// The value of pair `id`, if `info` has one.
+priv fn find_pair(info: [u8], id: u16) -> Option<Vec<u8>> fails { rdp.Error } {
+    let r = rdp.Reader.new(info)
+    while true {
+        let found = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        let value = r.take(len)?
+        if found == id { return .Some(value.to_vec()) }
+        if found == PAIR_END { return .None }
+    }
+    .None
+}
+
+/// Checks the header of a message and returns its flags, which sit at `flags_at`.
+priv fn open_message(message: [u8], kind: u32, flags_at: u64) -> u32 fails { Error, rdp.Error } {
+    let r = rdp.Reader.new(message)
+    if r.take(8)? != SIGNATURE || r.u32_le()? != kind { fail Error.Tampered }
+    r.skip(flags_at - 12)?
+    let flags = r.u32_le()?
+    if flags & REQUIRED_FLAGS != REQUIRED_FLAGS { fail Error.Unsupported }
+    flags
+}
+
+priv fn negotiate_message() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(SIGNATURE)
+    out.push_u32_le(1)
+    out.push_u32_le(CLIENT_FLAGS)
+    push_field(mut out, 0, 0)
+    push_field(mut out, 0, 0)
+    out.push_bytes(VERSION)
+    out
+}
+
+/// What the server sends to be proven against.
+priv struct Challenge { flags: u32, nonce: Vec<u8>, info: Vec<u8> }
+
+priv fn decode_challenge(message: [u8]) -> Challenge fails { Error, rdp.Error } {
+    let flags = open_message(message, 2, 20)?
+    let r = rdp.Reader.new(message)
+    r.skip(24)?
+    let nonce = r.take(8)?.to_vec()
+    Challenge { flags, nonce, info: field(message, 40)? }
+}
+
+/// `time` counts 100 ns steps since 1601.
+priv fn challenge_message(client_flags: u32, nonce: [u8; 8], computer: str, time: u64) -> Vec<u8> {
+    let name: Vec<u8> = []
+    rdp.push_utf16(mut name, computer)
+    let info: Vec<u8> = []
+    for id in [PAIR_DOMAIN, PAIR_COMPUTER, PAIR_DNS_DOMAIN, PAIR_DNS_COMPUTER] { push_pair(mut info, id, name) }
+    let stamp: Vec<u8> = []
+    stamp.push_u64_le(time)
+    push_pair(mut info, PAIR_TIME, stamp)
+    push_pair(mut info, PAIR_END, [])
+    let out: Vec<u8> = []
+    out.push_bytes(SIGNATURE)
+    out.push_u32_le(2)
+    push_field(mut out, name.len(), 56)
+    out.push_u32_le((CLIENT_FLAGS & client_flags) | TARGET_INFO | TARGET_IS_SERVER)
+    out.push_bytes(nonce)
+    out.push_u64_le(0)
+    push_field(mut out, info.len(), 56 + name.len())
+    out.push_bytes(VERSION)
+    out.push_bytes(name)
+    out.push_bytes(info)
+    out
+}
+
+/// Who is logging in.
+@derive(Eq)
+pub struct Login { pub user: str, pub domain: str = "", pub password: str }
+
+/// The client's proof, and the key both sides now share.
+priv struct Proof { message: Vec<u8>, session: [u8; 16] }
+
+const PROOF_HEAD: u64 = 88
+const MIC_AT: u64 = 72
+
+/// Answers `challenge`. `negotiate` and `challenge` are the earlier messages as they were sent.
+priv fn prove(login: Login, host: str, negotiate: [u8], challenge: [u8], client_nonce: [u8; 8], session: [u8; 16]) -> Proof fails { Error, rdp.Error } {
+    let server = decode_challenge(challenge)?
+    // Every server since Vista sends its time. Without it, nothing would protect this message.
+    let .Some(time) = find_pair(server.info, PAIR_TIME)? else { fail Error.Unsupported }
+    let info = answer_info(server.info, host)?
+    let blob: Vec<u8> = []
+    blob.push_bytes([1, 1, 0, 0, 0, 0, 0, 0])
+    blob.push_bytes(time)
+    blob.push_bytes(client_nonce)
+    blob.push_u32_le(0)
+    blob.push_bytes(info)
+    blob.push_u32_le(0)
+    let key = user_key(NtHash.of(login.password), login.user, login.domain)
+    let signature = hmac_md5(key, joined([server.nonce, blob]))
+    let response = joined([signature, blob])
+    let wrapped = session.to_vec()
+    let stream = rc4(hmac_md5(key, signature))
+    rc4_apply(mut stream, mut wrapped)
+
+    let domain: Vec<u8> = []
+    rdp.push_utf16(mut domain, login.domain)
+    let user: Vec<u8> = []
+    rdp.push_utf16(mut user, login.user)
+    let no_lm: Vec<u8> = Vec.filled(24, 0)
+    let out: Vec<u8> = []
+    out.push_bytes(SIGNATURE)
+    out.push_u32_le(3)
+    let at = PROOF_HEAD
+    for part in [no_lm.view_of(), response, domain, user, [], wrapped] {
+        push_field(mut out, part.len(), at)
+        at += part.len()
+    }
+    out.push_u32_le((server.flags & CLIENT_FLAGS) | TARGET_INFO)
+    out.push_bytes(VERSION)
+    out.resize_u8(PROOF_HEAD, 0)
+    for part in [no_lm.view_of(), response, domain, user, wrapped] { out.push_bytes(part) }
+    let check = hmac_md5(session, joined([negotiate, challenge, out]))
+    for i in 0..16u64 { out[MIC_AT + i] = check[i] }
+    Proof { message: out, session }
+}
+
+/// The server's target information, with what the client adds to it.
+priv fn answer_info(info: [u8], host: str) -> Vec<u8> fails { rdp.Error } {
+    let out: Vec<u8> = []
+    let r = rdp.Reader.new(info)
+    while true {
+        let id = r.u16_le()?
+        let len = r.u16_le()?.to_u64()
+        let value = r.take(len)?
+        if id == PAIR_END { break }
+        if id != PAIR_FLAGS && id != PAIR_TARGET && id != PAIR_BINDINGS { push_pair(mut out, id, value) }
+    }
+    push_pair(mut out, PAIR_FLAGS, [2, 0, 0, 0]) // the proof carries a check over all three messages
+    push_pair(mut out, PAIR_BINDINGS, [0; 16])
+    let target: Vec<u8> = []
+    rdp.push_utf16(mut target, "TERMSRV/$host")
+    push_pair(mut out, PAIR_TARGET, target)
+    push_pair(mut out, PAIR_END, [])
+    out
+}
+
+/// A proof as the server reads it.
+priv struct Claim { user: str, domain: str, response: Vec<u8>, wrapped: Vec<u8>, check: Vec<u8> }
+
+priv fn decode_proof(message: [u8]) -> Claim fails { Error, rdp.Error } {
+    let _ = open_message(message, 3, 60)?
+    if message.len() < PROOF_HEAD { fail Error.Unsupported }
+    Claim {
+        user: rdp.utf16_to_str(field(message, 36)?)
+        domain: rdp.utf16_to_str(field(message, 28)?)
+        response: field(message, 20)?
+        wrapped: field(message, 52)?
+        check: message[MIC_AT..MIC_AT + 16].to_vec()
+    }
+}
+
+/// Checks a proof against the user's password hash, and returns the shared key.
+priv fn verify(claim: Claim, hash: NtHash, negotiate: [u8], challenge: [u8], nonce: [u8; 8], proof: [u8]) -> [u8; 16] fails { Error, rdp.Error } {
+    // 16 bytes of signature, 28 of header and an empty list. NTLMv1 responses are 24 bytes long.
+    if claim.response.len() < 48 || claim.wrapped.len() != 16 { fail Error.Denied(.WrongPassword) }
+    let response = claim.response.view_of()
+    let key = user_key(hash, claim.user, claim.domain)
+    let signature = hmac_md5(key, joined([nonce, response[16..]]))
+    if !std.crypto.ct_eq(signature, response[0..16]) { fail Error.Denied(.WrongPassword) }
+    let session: [u8; 16] = [0; 16]
+    let stream = rc4(hmac_md5(key, signature))
+    let unwrapped = claim.wrapped.clone()
+    rc4_apply(mut stream, mut unwrapped)
+    for i in 0..16u64 { session[i] = unwrapped[i] }
+    // The signature covers this flag, so nobody can strip the check on the way.
+    let flags = find_pair(response[44..], PAIR_FLAGS)? ?? []
+    if flags.len() == 4 && flags[0] & 2 != 0 {
+        let blank = proof.to_vec()
+        for i in 0..16u64 { blank[MIC_AT + i] = 0 }
+        if !std.crypto.ct_eq(hmac_md5(session, joined([negotiate, challenge, blank])), claim.check) { fail Error.Tampered }
+    }
+    session
+}
+
+priv fn joined(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}

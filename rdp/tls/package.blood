@@ -1,4 +1,4 @@
-/// `rdp.tls`: TLS 1.2/1.3 for RDP and the digests NTLM mandates, over pinned AWS-LC archives.
+/// `rdp.tls`: TLS 1.2/1.3 for RDP, over pinned AWS-LC archives.
 ///
 /// The only foreign code in the protocol stack. `tls_shim.c` runs as trusted native code.
 Package {

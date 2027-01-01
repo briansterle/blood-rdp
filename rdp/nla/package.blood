@@ -1,0 +1,9 @@
+/// `rdp.nla`: network level authentication, which is CredSSP over NTLMv2 ([MS-CSSP], [MS-NLMP]).
+///
+/// Both sides are state machines without I/O. Randomness and time are arguments.
+Package {
+    name: "rdp.nla"
+    caps: []
+    deps: [Dep { name: "rdp" }]
+    test_caps: []
+}

@@ -4,6 +4,7 @@ Package {
     caps: [.Net, .Random]
     deps: [
         Dep { name: "rdp" },
+        Dep { name: "rdp.nla" },
         Dep { name: "rdp.tls", allow_ffi: true, caps: [.Random] },
     ]
 }

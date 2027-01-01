@@ -37,11 +37,13 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -
 }
 
 /// Connects to `host`. `trust` sees the certificate's SHA-256 before anything secret is sent.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    let info = options.info
+    let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
     let fd = rdp.link.dial(host, port)?
     let hello: Vec<u8> = []
     let handshake = rdp.ClientHandshake.start(options, mut hello)
-    let (secured, _) = negotiate(fd, move handshake, hello) catch {
+    let (secured, security) = negotiate(fd, move handshake, hello) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             fail e
@@ -57,6 +59,7 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, tru
     errdefer link.close()
     let fingerprint = link.fingerprint()?
     if !trust(fingerprint) { fail rdp.link.Error.Untrusted { fingerprint: std.enc.hex_str(fingerprint) } }
+    if security == .Nla { link.log_in(login, host)? }
     let session = activate(mut link, move secured)?
     let screen = Screen.new(session.desktop)
     Client { link, assembler: rdp.Assembler.new(0x100_0000), session, screen, reason: 0 }

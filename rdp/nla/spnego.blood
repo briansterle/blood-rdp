@@ -1,0 +1,72 @@
+/// SPNEGO, the wrapper in which Windows clients offer NTLM next to Kerberos ([MS-SPNG], RFC 4178).
+namespace rdp.nla
+
+const NTLM_OID: [u8; 12] = [0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A]
+const SPNEGO_OID: [u8; 8] = [0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02]
+
+/// A login token as a client sends it.
+priv enum Token {
+    /// NTLM without a wrapper.
+    Bare(Vec<u8>),
+    /// The first wrapped token. `mechanisms` is the list as it was encoded, which is signed later.
+    Opening { mechanisms: Vec<u8>, ntlm_first: bool, token: Vec<u8> },
+    Following { token: Vec<u8>, signature: Vec<u8> },
+}
+
+@derive(Copy, Eq)
+priv enum State { Completed, Incomplete, SignatureNeeded }
+
+priv fn decode_token(bytes: [u8]) -> Token fails { Error, rdp.Error } {
+    if bytes.len() >= 8 && bytes[0..8] == SIGNATURE { return .Bare(bytes.to_vec()) }
+    if bytes.len() > 0 && bytes[0] == 0xA1 {
+        let fields = opened(opened(bytes, 0xA1)?, 0x30)?
+        let body = rdp.Reader.new(fields)
+        let _ = body.ber_optional(0xA0)?
+        let _ = body.ber_optional(0xA1)?
+        let token = octets(body.ber_optional(0xA2)?)?
+        return .Following { token, signature: octets(body.ber_optional(0xA3)?)? }
+    }
+    let opening = opened(bytes, 0x60)?
+    let outer = rdp.Reader.new(opening)
+    if outer.take(8)? != SPNEGO_OID { fail Error.Unsupported }
+    let fields = opened(outer.rest(), 0xA0)?
+    let sequence = opened(fields, 0x30)?
+    let body = rdp.Reader.new(sequence)
+    let mechanisms = body.ber(0xA0)?.to_vec()
+    let _ = body.ber_optional(0xA1)?
+    let token = octets(body.ber_optional(0xA2)?)?
+    let names = opened(mechanisms, 0x30)?
+    let list = rdp.Reader.new(names)
+    let index: u64 = 0
+    while list.remaining() > 0 {
+        if list.ber(0x06)? == NTLM_OID[2..] { return .Opening { mechanisms, ntlm_first: index == 0, token } }
+        index += 1
+    }
+    fail Error.Unsupported
+}
+
+priv fn octets(element: Option<[u8]>) -> Vec<u8> fails { rdp.Error } {
+    let .Some(body) = element else { return [] }
+    opened(body, 0x04)?
+}
+
+/// A server's answer. Empty parts are left out.
+priv fn encode_answer(state: State, name_ntlm: bool, token: [u8], signature: [u8]) -> Vec<u8> {
+    let code: u8 = match state {
+        .Completed => 0,
+        .Incomplete => 1,
+        .SignatureNeeded => 3,
+    }
+    let fields: Vec<u8> = []
+    rdp.push_ber(mut fields, 0xA0, [0x0A, 1, code])
+    if name_ntlm { rdp.push_ber(mut fields, 0xA1, NTLM_OID) }
+    if token.len() > 0 { rdp.push_ber(mut fields, 0xA2, element(0x04, token)) }
+    if signature.len() > 0 { rdp.push_ber(mut fields, 0xA3, element(0x04, signature)) }
+    element(0xA1, element(0x30, fields))
+}
+
+priv fn element(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    rdp.push_ber(mut out, tag, body)
+    out
+}

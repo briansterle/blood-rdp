@@ -1,0 +1,72 @@
+/// NTLM session security: what protects everything after the login ([MS-NLMP] 3.4).
+namespace rdp.nla
+
+@derive(Copy, Eq, Show)
+priv enum Origin { Client, Server }
+
+/// One direction of a sealed session.
+priv struct Seal { signing: [u8; 16], sealing: [u8; 16], stream: Rc4, sequence: u32 }
+
+priv fn derive(session: [u8; 16], purpose: str) -> [u8; 16] {
+    let input: Vec<u8> = []
+    input.push_bytes(session)
+    input.push_str(purpose)
+    input.push_byte(0)
+    std.crypto.md5(input)
+}
+
+/// The direction that carries what `from` sends.
+priv fn seal_from(session: [u8; 16], from: Origin) -> Seal {
+    let (signing, sealing) = match from {
+        .Client => (
+            derive(session, "session key to client-to-server signing key magic constant"),
+            derive(session, "session key to client-to-server sealing key magic constant"),
+        ),
+        .Server => (
+            derive(session, "session key to server-to-client signing key magic constant"),
+            derive(session, "session key to server-to-client sealing key magic constant"),
+        ),
+    }
+    Seal { signing, sealing, stream: rc4(sealing), sequence: 0 }
+}
+
+/// The 16-byte signature of `message`, which uses up one sequence number.
+priv fn sign(mut s: Seal, message: [u8]) -> [u8; 16] {
+    let numbered: Vec<u8> = []
+    numbered.push_u32_le(s.sequence)
+    numbered.push_bytes(message)
+    let digest = hmac_md5(s.signing, numbered)
+    let checksum = digest[0..8].to_vec()
+    rc4_apply(mut s.stream, mut checksum)
+    let out: [u8; 16] = [0; 16]
+    out[0] = 1
+    for i in 0..8u64 { out[4 + i] = checksum[i] }
+    for i in 0..4u64 { out[12 + i] = ((s.sequence >> (i * 8).to_u32()) & 0xFF).to_u8() }
+    s.sequence += 1
+    out
+}
+
+priv fn seal(mut s: Seal, message: [u8]) -> Vec<u8> {
+    let body = message.to_vec()
+    rc4_apply(mut s.stream, mut body)
+    let out: Vec<u8> = []
+    out.push_bytes(sign(mut s, message))
+    out.push_bytes(body)
+    out
+}
+
+priv fn unseal(mut s: Seal, sealed: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len() < 16 { fail .Tampered }
+    let message = sealed[16..].to_vec()
+    rc4_apply(mut s.stream, mut message)
+    if !std.crypto.ct_eq(sign(mut s, message), sealed[0..16]) { fail .Tampered }
+    message
+}
+
+/// Signs or checks the list of SPNEGO mechanisms. The key stream then starts over, but the sequence
+/// number does not ([MS-SPNG] 3.3.5.1).
+priv fn sign_mechanisms(mut s: Seal, mechanisms: [u8]) -> [u8; 16] {
+    let signature = sign(mut s, mechanisms)
+    s.stream = rc4(s.sealing)
+    signature
+}

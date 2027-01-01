@@ -66,6 +66,11 @@ pub fn Link.fingerprint(link: Link) -> [u8; 32] needs { rdp.tls.Sys } fails { Er
     link.tls.fingerprint() catch { e => fail Error.Tls(e) }
 }
 
+/// The public key in the server's certificate, which both ends see alike.
+pub fn Link.server_key(link: Link) -> Vec<u8> needs { rdp.tls.Sys } fails { Error } {
+    link.tls.server_key() catch { e => fail Error.Tls(e) }
+}
+
 priv fn Link.send_sealed(mut link: Link) needs { std.sys.Net, rdp.tls.Sys } fails { Error } {
     link.outgoing.clear()
     link.tls.drain(mut link.outgoing)

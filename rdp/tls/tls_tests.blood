@@ -34,16 +34,3 @@ test "self-signed TLS loopback exposes one public key to both ends" {
         assert fp != [0; 32]
     }
 }
-
-test "legacy digests match RFC vectors" {
-    provide { Sys } {
-        assert std.enc.hex_str(md4(b"abc")) == "a448017aaf21d8525fc10ae87aa6729d"
-        assert std.enc.hex_str(md5(b"abc")) == "900150983cd24fb0d6963f7d28e17f72"
-        assert std.enc.hex_str(hmac_md5(b"Jefe", b"what do ya want for nothing?")) == "750c783e6ab0b503eaa86e310a5db738"
-        let d: Vec<u8> = std.bytes.of_str("Plaintext")
-        let r = Rc4.new(b"Key")?
-        r.xor(mut d)
-        r.free()
-        assert std.enc.hex_str(d) == "bbf316e8d940af0ad3"
-    }
-}

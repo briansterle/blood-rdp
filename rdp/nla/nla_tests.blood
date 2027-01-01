@@ -1,0 +1,172 @@
+namespace rdp.nla
+
+const KEY: [u8; 6] = [1, 2, 3, 4, 5, 6]
+
+priv fn seeds() -> ClientSeeds { ClientSeeds { nonce: [0xAA; 8], session: [0x55; 16], binding: [7; 32] } }
+priv fn ann() -> Login { Login { user: "ann", domain: "HOME", password: "pässword" } }
+priv fn accounts(user: str, _domain: str) -> Option<NtHash> { if user == "ann" { .Some(NtHash.of("pässword")) } else { .None } }
+
+/// Runs a login between both halves. The client connects to a server that owns `client_sees`.
+priv fn log_in(login: Login, client_sees: [u8]) -> Login fails { Error, rdp.Error } {
+    let up: Vec<u8> = []
+    let client = ClientLogin.start(login.clone(), "desk", client_sees, seeds(), mut up)
+    let server = ServerLogin.new("DESK", KEY, [9; 8], 133_000_000_000_000_000)
+    while true {
+        let down: Vec<u8> = []
+        let .Continue(next) = server.step(up, accounts, mut down)? else { fail Error.Tampered }
+        up.clear()
+        match client.step(down, mut up)? {
+            .Continue(more) => client = more,
+            .Done => {
+                let .Granted(delegated) = next.step(up, accounts, mut down)? else { fail Error.Tampered }
+                return delegated
+            }
+        }
+        server = next
+    }
+    fail Error.Tampered
+}
+
+/// `log_in`, for logins that must fail.
+priv fn refusal(login: Login, client_sees: [u8]) -> Option<Error> fails { rdp.Error } {
+    let _ = log_in(login, client_sees) catch {
+        Error.Denied(denial) => return .Some(.Denied(denial)),
+        Error.Tampered => return .Some(.Tampered),
+        Error.Intercepted => return .Some(.Intercepted),
+        Error.Unsupported => return .Some(.Unsupported),
+        _ => ?,
+    }
+    .None
+}
+
+test "digests match RFC 1320, RFC 2202 and the usual RC4 vector" {
+    assert std.enc.hex_str(md4(b"")) == "31d6cfe0d16ae931b73c59d7e0c089c0"
+    assert std.enc.hex_str(md4(b"abc")) == "a448017aaf21d8525fc10ae87aa6729d"
+    assert std.enc.hex_str(md4(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")) == "e33b4ddc9c38f2199c3e7b164fcc0536"
+    assert std.enc.hex_str(hmac_md5(b"Jefe", b"what do ya want for nothing?")) == "750c783e6ab0b503eaa86e310a5db738"
+    let text = b"Plaintext".to_vec()
+    let stream = rc4(b"Key")
+    rc4_apply(mut stream, mut text)
+    assert std.enc.hex_str(text) == "bbf316e8d940af0ad3"
+}
+
+test "keys match the worked example in MS-NLMP 4.2" {
+    let hash = NtHash.of("Password")
+    assert std.enc.hex_str(hash.bytes) == "a4f49c406510bdcab6824ee7c30fd852"
+    assert std.enc.hex_str(user_key(hash, "User", "Domain")) == "0c868a403bfd7a93a3001ef22ef02e3f"
+}
+
+test "sealing matches the worked example in MS-NLMP 4.2.4.4" {
+    let s = seal_from([0x55; 16], .Client)
+    assert std.enc.hex_str(s.signing) == "4788dc861b4782f35d43fd98fe1a2d39"
+    assert std.enc.hex_str(s.sealing) == "59f600973cc4960a25480a7c196e4c58"
+    let text: Vec<u8> = []
+    rdp.push_utf16(mut text, "Plaintext")
+    assert std.enc.hex_str(seal(mut s, text)) == "010000007fb38ec5c55d49760000000054e50165bf1936dc996020c1811b0f06fb5f"
+}
+
+test "the right password logs in and delivers the credentials" {
+    assert log_in(ann(), KEY)? == ann()
+}
+
+test "a wrong password is refused" {
+    assert refusal(Login { password: "password", ..ann() }, KEY)? == .Some(.Denied(.WrongPassword))
+}
+
+test "the server's refusal tells the client why" {
+    let tx: Vec<u8> = []
+    let client = ClientLogin.start(ann(), "desk", KEY, seeds(), mut tx)
+    let refusal: Vec<u8> = []
+    encode_request(Request { status: LOGON_FAILURE }, mut refusal)
+    let told = false
+    let _ = client.step(refusal, mut tx) catch {
+        Error.Denied(.WrongPassword) => {
+            told = true
+            .Done
+        }
+        _ => ?,
+    }
+    assert told
+}
+
+test "an unknown user gets the same answer as a wrong password" {
+    assert refusal(Login { user: "bob", ..ann() }, KEY)? == .Some(.Denied(.WrongPassword))
+}
+
+test "a man in the middle with his own certificate is caught" {
+    assert refusal(ann(), [6, 5, 4, 3, 2, 1])? == .Some(.Intercepted)
+}
+
+test "servers without the 2018 CredSSP fix are refused before anything secret is sent" {
+    let tx: Vec<u8> = []
+    let client = ClientLogin.start(ann(), "desk", KEY, seeds(), mut tx)
+    let old: Vec<u8> = []
+    encode_request(Request { version: 4, token: challenge_message(CLIENT_FLAGS, [9; 8], "DESK", 1) }, mut old)
+    tx.clear()
+    let refused = false
+    let _ = client.step(old, mut tx) catch {
+        Error.Unsupported => {
+            refused = true
+            .Done
+        }
+        _ => ?,
+    }
+    assert refused
+    assert tx.len() == 0
+}
+
+test "a changed message breaks the proof" {
+    let negotiate = negotiate_message()
+    let challenge = challenge_message(CLIENT_FLAGS, [9; 8], "DESK", 1)
+    let proof = prove(ann(), "desk", negotiate, challenge, [1; 8], [2; 16])?
+    let claim = decode_proof(proof.message)?
+    let hash = NtHash.of("pässword")
+    assert verify(claim, hash, negotiate, challenge, [9; 8], proof.message)? == [2; 16]
+    negotiate[12] = negotiate[12] ^ 1
+    let caught = false
+    let _ = verify(claim, hash, negotiate, challenge, [9; 8], proof.message) catch {
+        Error.Tampered => {
+            caught = true
+            [0u8; 16]
+        }
+        _ => ?,
+    }
+    assert caught
+}
+
+test "request lengths wait for the whole request" {
+    let bytes: Vec<u8> = []
+    encode_request(Request { token: Vec.filled(300, 1) }, mut bytes)
+    for n in 0..bytes.len() { assert request_len(bytes.view_range(0, n))? == .None }
+    assert request_len(bytes)? == .Some(bytes.len())
+    assert (try request_len([0x30, 0x83, 0xFF, 0xFF, 0xFF])) is .Err(Error.Tampered)
+}
+
+test "requests survive a round trip" {
+    let request = Request { token: [1, 2], credentials: [3], binding: [4, 5, 6], status: 0xC000_006D, nonce: Vec.filled(32, 7) }
+    let bytes: Vec<u8> = []
+    encode_request(request, mut bytes)
+    assert decode_request(bytes)? == request
+}
+
+test "no login step traps on a damaged message" (seed: u64, mut tape: std.Tape) {
+    let negotiate = negotiate_message()
+    let challenge = challenge_message(CLIENT_FLAGS, [9; 8], "DESK", 1)
+    let proof = prove(ann(), "desk", negotiate, challenge, [1; 8], [2; 16])?.message
+    let request: Vec<u8> = []
+    encode_request(Request { token: negotiate.clone(), binding: [1, 2, 3], nonce: [4] }, mut request)
+    let login = encode_login(ann())
+    for message in [negotiate.clone(), challenge.clone(), proof, request, login] {
+        let damaged = message.clone()
+        for _ in 0..tape.pick(4) + 1 { damaged[tape.pick(damaged.len())] = tape.pick(256).to_u8() }
+        damaged.truncate(tape.pick(damaged.len()) + 1)
+        let tx: Vec<u8> = []
+        let _: Option<Request> = try decode_request(damaged)
+        let _: Option<Login> = try decode_login(damaged)
+        let _: Option<Challenge> = try decode_challenge(damaged)
+        let _: Option<Token> = try decode_token(damaged)
+        let claim: Option<Claim> = try decode_proof(damaged)
+        if claim is .Some(claim) { let _: Option<[u8; 16]> = try verify(claim, NtHash.of(""), negotiate, challenge, [9; 8], damaged) }
+        let _: Option<ServerStep> = try ServerLogin.new("DESK", KEY, [9; 8], 1).step(damaged, accounts, mut tx)
+    }
+}

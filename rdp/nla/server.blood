@@ -1,0 +1,118 @@
+namespace rdp.nla
+
+/// How the client wraps its tokens, which the server has to match.
+priv enum Wrapping {
+    Bare,
+    Spnego { mechanisms: Vec<u8>, ntlm_first: bool },
+}
+
+priv enum ServerPhase {
+    Opening,
+    /// The client led with another mechanism and was told to use NTLM.
+    Redirected { wrapping: Wrapping },
+    Challenged { wrapping: Wrapping, negotiate: Vec<u8>, challenge: Vec<u8> },
+    Bound { receiving: Seal },
+}
+
+/// The server's side of a login.
+pub struct ServerLogin {
+    priv computer: str
+    priv server_key: Vec<u8>
+    priv nonce: [u8; 8]
+    priv time: u64
+    priv phase: ServerPhase
+}
+
+pub enum ServerStep {
+    Continue(ServerLogin),
+    /// The password was right. `Login` is what the client delegated.
+    Granted(Login),
+}
+
+/// Waits for a login. `server_key` is the public key in the TLS certificate shown to the client,
+/// `nonce` is random, and `time` counts 100 ns steps since 1601.
+pub fn ServerLogin.new(computer: str, server_key: [u8], nonce: [u8; 8], time: u64) -> ServerLogin {
+    ServerLogin { computer: computer.clone(), server_key: server_key.to_vec(), nonce, time, phase: .Opening }
+}
+
+/// Consumes one whole request and appends the reply it calls for. `lookup` gives a user's password
+/// hash by user and domain. Send `tx` after a failure too: it tells the client why.
+pub fn ServerLogin.step(move s: ServerLogin, bytes: [u8], lookup: (str, str) -> Option<NtHash>, mut tx: Vec<u8>) -> ServerStep fails { Error, rdp.Error } {
+    let ServerLogin { computer, server_key, nonce, time, phase } = move s
+    let request = decode_request(bytes)?
+    if request.version < SAFE_VERSION { fail Error.Unsupported }
+    let next: ServerPhase = match move phase {
+        .Opening => match decode_token(request.token)? {
+            .Bare(negotiate) => challenge_client(computer, nonce, time, .Bare, negotiate, mut tx)?,
+            .Opening { mechanisms, ntlm_first, token } => {
+                let wrapping: Wrapping = .Spnego { mechanisms, ntlm_first }
+                if ntlm_first && token.len() > 0 {
+                    challenge_client(computer, nonce, time, move wrapping, token, mut tx)?
+                } else {
+                    encode_request(Request { token: encode_answer(.SignatureNeeded, true, [], []) }, mut tx)
+                    .Redirected { wrapping }
+                }
+            }
+            .Following { .. } => fail Error.Tampered,
+        },
+        .Redirected { wrapping } => {
+            let .Following { token, .. } = decode_token(request.token)? else { fail Error.Tampered }
+            challenge_client(computer, nonce, time, move wrapping, token, mut tx)?
+        }
+        .Challenged { wrapping, negotiate, challenge } => {
+            let (proof, signature): (Vec<u8>, Vec<u8>) = match decode_token(request.token)? {
+                .Bare(token) => (token, []),
+                .Following { token, signature } => (token, signature),
+                .Opening { .. } => fail Error.Tampered,
+            }
+            let claim = decode_proof(proof)?
+            let known = lookup(claim.user, claim.domain)
+            // An unknown user takes as long as a wrong password, and gets the same answer.
+            let session = verify(claim, known ?? NtHash { bytes: [0; 16] }, negotiate, challenge, nonce, proof) catch {
+                Error.Denied(denial) => {
+                    encode_request(Request { status: LOGON_FAILURE }, mut tx)
+                    fail Error.Denied(denial)
+                }
+                e => fail e,
+            }
+            if known is .None {
+                encode_request(Request { status: LOGON_FAILURE }, mut tx)
+                fail Error.Denied(.WrongPassword)
+            }
+            let receiving = seal_from(session, .Client)
+            let sending = seal_from(session, .Server)
+            let token = finish_wrapping(wrapping, signature, mut receiving, mut sending)?
+            if request.nonce.len() != 32 { fail Error.Tampered }
+            let bound = unseal(mut receiving, request.binding)?
+            if !std.crypto.ct_eq(bound, binding(.Client, request.nonce, server_key)) { fail Error.Intercepted }
+            let answer = seal(mut sending, binding(.Server, request.nonce, server_key))
+            encode_request(Request { token, binding: answer }, mut tx)
+            .Bound { receiving }
+        }
+        .Bound { receiving } => return .Granted(decode_login(unseal(mut receiving, request.credentials)?)?),
+    }
+    .Continue(ServerLogin { computer, server_key, nonce, time, phase: next })
+}
+
+priv fn challenge_client(computer: str, nonce: [u8; 8], time: u64, move wrapping: Wrapping, negotiate: [u8], mut tx: Vec<u8>) -> ServerPhase fails { Error, rdp.Error } {
+    let flags = open_message(negotiate, 1, 12)?
+    let challenge = challenge_message(flags, nonce, computer, time)
+    let token = match wrapping {
+        .Bare => challenge.clone(),
+        .Spnego { ntlm_first, .. } => encode_answer(.Incomplete, ntlm_first, challenge, []),
+    }
+    encode_request(Request { token }, mut tx)
+    .Challenged { wrapping, negotiate: negotiate.to_vec(), challenge }
+}
+
+/// Checks that nobody changed the client's list of mechanisms, and returns the last token.
+priv fn finish_wrapping(wrapping: Wrapping, signature: [u8], mut receiving: Seal, mut sending: Seal) -> Vec<u8> fails { Error } {
+    let .Spnego { mechanisms, ntlm_first } = wrapping else { return [] }
+    if signature.len() == 0 {
+        // RFC 4178 lets a client skip the signature only if it got its first choice.
+        if !ntlm_first { fail .Tampered }
+        return encode_answer(.Completed, false, [], [])
+    }
+    if !std.crypto.ct_eq(sign_mechanisms(mut receiving, mechanisms), signature) { fail .Tampered }
+    encode_answer(.Completed, false, [], sign_mechanisms(mut sending, mechanisms))
+}

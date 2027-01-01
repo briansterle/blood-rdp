@@ -1,0 +1,122 @@
+/// `TSRequest`, the one message of CredSSP, and the credentials it delivers ([MS-CSSP] 2.2.1).
+namespace rdp.nla
+
+const CREDSSP_VERSION: u64 = 6
+/// The first version that binds the login to the TLS key safely (CVE-2018-0886).
+const SAFE_VERSION: u64 = 5
+/// Far more than any request needs.
+const MAX_REQUEST: u64 = 0x1_0000
+
+/// Empty fields are absent ones.
+@derive(Eq)
+priv struct Request {
+    version: u64 = CREDSSP_VERSION
+    token: Vec<u8> = []
+    credentials: Vec<u8> = []
+    binding: Vec<u8> = []
+    status: u32 = 0
+    nonce: Vec<u8> = []
+}
+
+priv fn encode_request(request: Request, mut out: Vec<u8>) {
+    let fields: Vec<u8> = []
+    let version: Vec<u8> = []
+    rdp.push_ber_uint(mut version, request.version)
+    rdp.push_ber(mut fields, 0xA0, version)
+    if request.token.len() > 0 {
+        rdp.push_ber(mut fields, 0xA1, element(0x30, element(0x30, element(0xA0, element(0x04, request.token)))))
+    }
+    if request.credentials.len() > 0 { rdp.push_ber(mut fields, 0xA2, element(0x04, request.credentials)) }
+    if request.binding.len() > 0 { rdp.push_ber(mut fields, 0xA3, element(0x04, request.binding)) }
+    if request.status != 0 {
+        // Windows reads this INTEGER as four signed bytes.
+        let status: Vec<u8> = []
+        status.push_u32_be(request.status)
+        rdp.push_ber(mut fields, 0xA4, element(0x02, status))
+    }
+    if request.nonce.len() > 0 { rdp.push_ber(mut fields, 0xA5, element(0x04, request.nonce)) }
+    rdp.push_ber(mut out, 0x30, fields)
+}
+
+priv fn decode_request(bytes: [u8]) -> Request fails { rdp.Error } {
+    let fields = opened(bytes, 0x30)?
+    let r = rdp.Reader.new(fields)
+    let version = number(r.ber(0xA0)?)?
+    let token: Vec<u8> = match r.ber_optional(0xA1)? {
+        .None => [],
+        // A list of tokens, of which only the first has ever been used.
+        .Some(tokens) => opened(opened(opened(opened(tokens, 0x30)?, 0x30)?, 0xA0)?, 0x04)?,
+    }
+    let credentials = octets(r.ber_optional(0xA2)?)?
+    let binding = octets(r.ber_optional(0xA3)?)?
+    let status: u32 = match r.ber_optional(0xA4)? {
+        .None => 0,
+        .Some(body) => (number(body)? & 0xFFFF_FFFF).to_u32(),
+    }
+    let nonce = octets(r.ber_optional(0xA5)?)?
+    Request { version, token, credentials, binding, status, nonce }
+}
+
+/// The body of the element with `tag` that `bytes` starts with.
+priv fn opened(bytes: [u8], tag: u8) -> Vec<u8> fails { rdp.Error } {
+    let r = rdp.Reader.new(bytes)
+    r.ber(tag)?.to_vec()
+}
+
+priv fn number(bytes: [u8]) -> u64 fails { rdp.Error } {
+    let r = rdp.Reader.new(bytes)
+    r.ber_uint()?
+}
+
+/// The length of the request `bytes` starts with, or `.None` until enough has arrived.
+pub fn request_len(bytes: [u8]) -> Option<u64> fails { Error } {
+    if bytes.len() == 0 { return .None }
+    if bytes[0] != 0x30 { fail .Tampered }
+    if bytes.len() < 2 { return .None }
+    let count = if bytes[1] < 0x80 { 0u64 } else { (bytes[1] & 0x7F).to_u64() }
+    if count > 3 || bytes[1] == 0x80 { fail .Tampered }
+    if bytes.len() < 2 + count { return .None }
+    let len = if count == 0 { bytes[1].to_u64() } else { 0 }
+    for i in 0..count { len = (len << 8) | bytes[2 + i].to_u64() }
+    if len > MAX_REQUEST { fail .Tampered }
+    if bytes.len() < 2 + count + len { return .None }
+    .Some(2 + count + len)
+}
+
+priv fn encode_login(login: Login) -> Vec<u8> {
+    let parts: Vec<u8> = []
+    let texts: [view str; 3] = [login.domain, login.user, login.password]
+    for i in 0..3u64 {
+        let wide: Vec<u8> = []
+        rdp.push_utf16(mut wide, texts[i])
+        rdp.push_ber(mut parts, 0xA0 + i.to_u8(), element(0x04, wide))
+    }
+    let fields: Vec<u8> = []
+    rdp.push_ber(mut fields, 0xA0, [2, 1, 1]) // a password, not a smart card
+    rdp.push_ber(mut fields, 0xA1, element(0x04, element(0x30, parts)))
+    element(0x30, fields)
+}
+
+priv fn decode_login(bytes: [u8]) -> Login fails { Error, rdp.Error } {
+    let fields = opened(bytes, 0x30)?
+    let r = rdp.Reader.new(fields)
+    if number(r.ber(0xA0)?)? != 1 { fail Error.Unsupported }
+    let parts = opened(opened(r.ber(0xA1)?, 0x04)?, 0x30)?
+    let p = rdp.Reader.new(parts)
+    let domain = rdp.utf16_to_str(opened(p.ber(0xA0)?, 0x04)?)
+    let user = rdp.utf16_to_str(opened(p.ber(0xA1)?, 0x04)?)
+    Login { user, domain, password: rdp.utf16_to_str(opened(p.ber(0xA2)?, 0x04)?) }
+}
+
+/// What ties the login to one TLS connection: a hash over the server's public key.
+priv fn binding(from: Origin, nonce: [u8], server_key: [u8]) -> [u8; 32] {
+    let input: Vec<u8> = []
+    input.push_str(match from {
+        .Client => "CredSSP Client-To-Server Binding Hash",
+        .Server => "CredSSP Server-To-Client Binding Hash",
+    })
+    input.push_byte(0)
+    input.push_bytes(nonce)
+    input.push_bytes(server_key)
+    std.crypto.sha256(input)
+}

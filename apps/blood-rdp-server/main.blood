@@ -4,14 +4,34 @@ namespace blood_rdp_server
 priv struct Cli {
     @cli.Command(last_wins: true, default: "127.0.0.1", value_name: "ADDRESS", help: "address to listen on") bind: str
     @cli.Command(last_wins: true, default: "3389", value_name: "PORT", help: "port to listen on") port: u16
+    @cli.Command(short: "u", last_wins: true, default: "", value_name: "USER", help: "who may connect, with the password in BLOOD_RDP_PASSWORD; without it, anyone may") user: str
     @cli.Command(help: "stop after the first client leaves") once: bool
 }
 
 priv struct Stop { message: str }
 
+/// The one user who may connect.
+priv struct Account { user: str, hash: rdp.nla.NtHash }
+
+priv fn account(args: Cli) -> Option<Account> needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    if args.user.is_empty() {
+        std.sys.Stdio.eprintln("no --user given: anyone who can reach ${args.bind}:${args.port} may connect")
+        return .None
+    }
+    let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
+    if password.is_empty() { fail Stop { message: "set BLOOD_RDP_PASSWORD for ${args.user}" } }
+    .Some(Account { user: args.user.clone(), hash: rdp.nla.NtHash.of(password) })
+}
+
 /// Serves one client until it leaves. Returns frames sent and bytes used.
-priv fn serve(move fd: std.os.Fd, identity: rdp.tls.Identity) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
-    let peer = rdp.server.Peer.accept(move fd, identity, rdp.ServerOptions { require_nla: false })?
+priv fn serve(move fd: std.os.Fd, identity: rdp.tls.Identity, account: Option<Account>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    let options = rdp.ServerOptions { require_nla: account is .Some(_) }
+    let peer = rdp.server.Peer.accept(move fd, identity, options) { user, _ =>
+        match account {
+            .Some(known) if known.user.eq_ignore_ascii_case(user) => .Some(known.hash),
+            _ => .None,
+        }
+    }?
     defer peer.close()
     let size = peer.session.desktop
     std.sys.Stdio.eprintln("client ${peer.info.user} at ${size.width}x${size.height}")
@@ -38,7 +58,8 @@ priv fn gave_up(reason: str) -> (u64, u64) needs { std.sys.Stdio } {
     (0, 0)
 }
 
-priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, rdp.tls.Sys } fails { Stop } {
+priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, rdp.tls.Sys } fails { Stop } {
+    let account = account(args)?
     let identity = rdp.tls.Identity.selfsigned("blood-rdp") catch { e => fail Stop { message: "cannot make a certificate: $e" } }
     let ip = std.sys.IpAddr.parse(args.bind) catch { _ => fail Stop { message: "--bind must be an IP address" } }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, args.port), std.sys.ListenOptions {}) catch { e => fail Stop { message: "cannot listen: $e" } }
@@ -46,11 +67,15 @@ priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, rdp.tls
     std.sys.Stdio.eprintln("listening on ${args.bind}:${args.port}")
     while true {
         let fd = std.sys.Net.accept(listener) catch { e => fail Stop { message: "cannot accept: $e" } }
-        let (frames, bytes): (u64, u64) = try { serve(move fd, identity)? } catch {
+        let (frames, bytes): (u64, u64) = try { serve(move fd, identity, account)? } catch {
             rdp.link.Error.Closed => (0, 0),
             rdp.link.Error.Network(e) => gave_up("network: $e"),
             rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
             rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
+            rdp.nla.Error.Denied(denial) => gave_up("login refused: $denial"),
+            rdp.nla.Error.Intercepted => gave_up("the client saw another certificate"),
+            rdp.nla.Error.Tampered => gave_up("broken login"),
+            rdp.nla.Error.Unsupported => gave_up("the client only offers login methods that are not safe"),
             rdp.Error.Refused(refusal) => gave_up("turned down: $refusal"),
             rdp.Error.Truncated { at } => gave_up("PDU cut short at byte $at"),
             rdp.Error.Malformed { part } => gave_up("broken $part"),

@@ -3,9 +3,7 @@
  * RDP needs three things `tls.awslc` deliberately refuses: TLS 1.2 (Windows Server 2012-2019),
  * self-signed server certificates, and the peer's public key (CredSSP binds to it). So the chain
  * is NOT verified here. The caller must compare the SHA-256 fingerprint against its pin store
- * before sending credentials.
- *
- * Also exposes MD4, MD5, HMAC-MD5 and RC4, which NTLMv2 mandates. No other use is acceptable. */
+ * before sending credentials. */
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,13 +14,9 @@
 #include <openssl/bn.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/md4.h>
-#include <openssl/md5.h>
 #include <openssl/mem.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
-#include <openssl/rc4.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
@@ -221,21 +215,4 @@ done:
     return rc;
 }
 
-/* `out` sizes are checked by the Blood wrappers. */
-void rt_md4(const uint8_t *p, size_t n, uint8_t *out) { MD4(p, n, out); }
-void rt_md5(const uint8_t *p, size_t n, uint8_t *out) { MD5(p, n, out); }
-void rt_hmac_md5(const uint8_t *k, size_t kn, const uint8_t *p, size_t n, uint8_t *out) {
-    unsigned len = 16;
-    HMAC(EVP_md5(), k, kn, p, n, out, &len);
-}
 void rt_random(uint8_t *p, size_t n) { RAND_bytes(p, n); }
-
-RC4_KEY *rt_rc4_new(const uint8_t *k, size_t n) {
-    RC4_KEY *r = malloc(sizeof *r);
-    if (r) RC4_set_key(r, (unsigned)n, k);
-    return r;
-}
-void rt_rc4_xor(RC4_KEY *r, uint8_t *p, size_t n) { RC4(r, n, p, p); }
-void rt_rc4_free(RC4_KEY *r) {
-    if (r) { OPENSSL_cleanse(r, sizeof *r); free(r); }
-}

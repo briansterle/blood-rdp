@@ -1,0 +1,83 @@
+/// The old algorithms NTLM is built on. They are broken in general, and used here only because the
+/// protocol requires them, inside TLS.
+namespace rdp.nla
+
+@overflow(wrap)
+priv fn md4(data: [u8]) -> [u8; 16] {
+    let padded = data.to_vec()
+    padded.push_byte(0x80)
+    while padded.len() % 64 != 56 { padded.push_byte(0) }
+    padded.push_u64_le(data.len() * 8)
+    let h: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476]
+    let order: [u64; 48] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
+    ]
+    let shifts: [u32; 12] = [3, 7, 11, 19, 3, 5, 9, 13, 3, 9, 11, 15]
+    for block in 0..padded.len() / 64 {
+        let words = padded.view_range(block * 64, block * 64 + 64)
+        let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+        for i in 0..48u64 {
+            let round = i / 16
+            let mixed = match round {
+                0 => (b & c) | (~b & d),
+                1 => ((b & c) | (b & d) | (c & d)) + 0x5A82_7999,
+                _ => (b ^ c ^ d) + 0x6ED9_EBA1,
+            }
+            let word = std.bytes.load_u32_le(words, order[i] * 4)
+            let next = (a + mixed + word).rotate_left(shifts[round * 4 + i % 4])
+            a = d
+            d = c
+            c = b
+            b = next
+        }
+        h = [h[0] + a, h[1] + b, h[2] + c, h[3] + d]
+    }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = ((h[i / 4] >> ((i % 4) * 8).to_u32()) & 0xFF).to_u8() }
+    out
+}
+
+/// RFC 2104. NTLM keys are always shorter than a block.
+priv fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] requires key.len() <= 64 {
+    let inner: Vec<u8> = Vec.filled(64, 0x36)
+    let outer: Vec<u8> = Vec.filled(64, 0x5C)
+    for i in 0..key.len() {
+        inner[i] = inner[i] ^ key[i]
+        outer[i] = outer[i] ^ key[i]
+    }
+    inner.push_bytes(data)
+    outer.push_bytes(std.crypto.md5(inner))
+    std.crypto.md5(outer)
+}
+
+priv struct Rc4 { state: [u8; 256], i: u8, j: u8 }
+
+@overflow(wrap)
+priv fn rc4(key: [u8]) -> Rc4 requires key.len() > 0 {
+    let state: [u8; 256] = [0; 256]
+    for i in 0..256u64 { state[i] = i.to_u8() }
+    let j: u8 = 0
+    for i in 0..256u64 {
+        j = j + state[i] + key[i % key.len()]
+        let held = state[i]
+        state[i] = state[j.to_u64()]
+        state[j.to_u64()] = held
+    }
+    Rc4 { state, i: 0, j: 0 }
+}
+
+/// Encrypts or decrypts `data` in place, and moves the key stream on.
+@overflow(wrap)
+priv fn rc4_apply(mut r: Rc4, mut data: [u8]) {
+    for at in 0..data.len() {
+        r.i = r.i + 1
+        let a = r.state[r.i.to_u64()]
+        r.j = r.j + a
+        let b = r.state[r.j.to_u64()]
+        r.state[r.i.to_u64()] = b
+        r.state[r.j.to_u64()] = a
+        data[at] = data[at] ^ r.state[(a + b).to_u64()]
+    }
+}

@@ -1,4 +1,4 @@
-/// TLS 1.2/1.3 and the legacy digests NTLM mandates, over `tls_shim.c`.
+/// TLS 1.2/1.3 over `tls_shim.c`.
 ///
 /// The chain is not verified: callers must check `Tls.fingerprint` against a pin before sending
 /// credentials.
@@ -7,10 +7,6 @@ namespace rdp.tls
 @derive(Copy)
 @repr(transparent)
 pub struct ConnHandle { priv raw: u64 }
-
-@derive(Copy)
-@repr(transparent)
-pub struct Rc4Handle { priv raw: u64 }
 
 pub shareable extern service Sys {
     priv fn client(host: [u8]) -> Option<ConnHandle> = "rt_client"
@@ -25,13 +21,7 @@ pub shareable extern service Sys {
     priv fn server_key(c: ConnHandle, mut out: [u8]) -> i64 = "rt_server_key"
     priv fn fingerprint(c: ConnHandle, mut out: [u8]) -> i32 = "rt_peer_fingerprint"
     priv fn selfsigned(cn: [u8], mut cert: [u8], mut key: [u8], mut cert_len: u64, mut key_len: u64) -> i32 = "rt_selfsigned"
-    priv fn md4_raw(data: [u8], @ptr mut out: [u8]) = "rt_md4"
-    priv fn md5_raw(data: [u8], @ptr mut out: [u8]) = "rt_md5"
-    priv fn hmac_md5_raw(key: [u8], data: [u8], @ptr mut out: [u8]) = "rt_hmac_md5"
     priv fn random_raw(mut out: [u8]) = "rt_random"
-    priv fn rc4_new(key: [u8]) -> Option<Rc4Handle> = "rt_rc4_new"
-    priv fn rc4_xor(h: Rc4Handle, mut data: [u8]) = "rt_rc4_xor"
-    priv fn rc4_free(h: Rc4Handle) = "rt_rc4_free"
 }
 
 @derive(Copy, Eq, Show)
@@ -123,34 +113,4 @@ pub fn Identity.selfsigned(name: str) -> Identity needs { Sys } fails { TlsError
     Identity { cert, key }
 }
 
-pub fn md4(data: [u8]) -> [u8; 16] needs { Sys } {
-    let out: [u8; 16] = [0; 16]
-    Sys.md4_raw(data, mut out)
-    out
-}
-
-pub fn md5(data: [u8]) -> [u8; 16] needs { Sys } {
-    let out: [u8; 16] = [0; 16]
-    Sys.md5_raw(data, mut out)
-    out
-}
-
-pub fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] needs { Sys } {
-    let out: [u8; 16] = [0; 16]
-    Sys.hmac_md5_raw(key, data, mut out)
-    out
-}
-
 pub fn random(mut out: [u8]) needs { Sys } { Sys.random_raw(mut out) }
-
-pub linear struct Rc4 { priv h: Rc4Handle }
-
-pub fn Rc4.new(key: [u8]) -> Rc4 needs { Sys } fails { TlsError } {
-    let .Some(h) = Sys.rc4_new(key) else { fail .Setup }
-    Rc4 { h }
-}
-pub fn Rc4.xor(r: Rc4, mut data: [u8]) needs { Sys } { Sys.rc4_xor(r.h, mut data) }
-pub fn Rc4.free(move r: Rc4) needs { Sys } {
-    let Rc4 { h } = move r
-    Sys.rc4_free(h)
-}

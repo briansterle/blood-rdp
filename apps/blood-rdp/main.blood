@@ -33,10 +33,12 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
 }
 
 /// Connects, unless the server's certificate changed since it was first seen.
-priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error } {
+priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
     let options = rdp.ClientOptions {
+        // Without a password there is nothing to log in with, so let the server ask on its own screen.
+        offer: rdp.Offer { nla: !password.is_empty() }
         data: rdp.ClientData { width: size.width, height: size.height, name: "blood-rdp" }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
@@ -61,7 +63,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
     client
 }
 
-priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
     let client = connect(args)?
     defer client.close()
     let drawing = std.time.Timer.start()
@@ -71,7 +73,7 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
 }
 
 /// Runs the session in a window until the user closes it or the server ends it.
-priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let client = connect(args)?
     defer client.close()
     let size = client.session.desktop
@@ -129,10 +131,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
             rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, remove its line from known_hosts. New one: $fingerprint"),
             rdp.link.Error.Network(e) => complain("network error: $e"),
             rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
+            rdp.Error.Refused(.NlaRequired) => complain("the server wants a user name and password: give -u and set BLOOD_RDP_PASSWORD"),
             rdp.Error.Refused(refusal) => complain("the server refused: $refusal"),
             rdp.Error.Truncated { at } => complain("the server sent a PDU cut short at byte $at"),
             rdp.Error.Malformed { part } => complain("the server broke the protocol in $part"),
             rdp.Error.Unsupported { part } => complain("the server needs an unsupported feature of $part"),
+            rdp.nla.Error.Denied(.WrongPassword) => complain("wrong user name or password"),
+            rdp.nla.Error.Denied(.PasswordExpired) => complain("the password has expired and must be changed first"),
+            rdp.nla.Error.Denied(.Disabled) => complain("the account is disabled"),
+            rdp.nla.Error.Denied(.LockedOut) => complain("the account is locked"),
+            rdp.nla.Error.Denied(.Restricted) => complain("the account may not log on to this computer"),
+            rdp.nla.Error.Denied(.Unexplained) => complain("the server hung up during the login, which often means a wrong password"),
+            rdp.nla.Error.Denied(.Other { status }) => complain("the server refused the login with status $status"),
+            rdp.nla.Error.Intercepted => complain("someone sits between you and the server: its key is not the one it logged in with"),
+            rdp.nla.Error.Tampered => complain("the login was corrupted on the way"),
+            rdp.nla.Error.Unsupported => complain("the server only offers login methods that are not safe"),
             rdp.window.Error.NoDisplay => complain("cannot open a window"),
             rdp.window.Error.Lost => complain("the window was lost"),
             rdp.codec.Error.Malformed => complain("the server sent a broken picture"),

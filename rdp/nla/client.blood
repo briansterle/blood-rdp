@@ -1,0 +1,52 @@
+namespace rdp.nla
+
+/// Random values for one login. Never use them twice.
+@derive(Copy)
+pub struct ClientSeeds { pub nonce: [u8; 8], pub session: [u8; 16], pub binding: [u8; 32] }
+
+priv enum ClientPhase {
+    Negotiating { negotiate: Vec<u8> },
+    Binding { sending: Seal, receiving: Seal },
+}
+
+/// The client's side of a login.
+pub struct ClientLogin {
+    priv login: Login
+    priv host: str
+    priv server_key: Vec<u8>
+    priv seeds: ClientSeeds
+    priv phase: ClientPhase
+}
+
+pub enum ClientStep { Continue(ClientLogin), Done }
+
+/// Starts a login to `host`, whose TLS certificate holds `server_key`.
+pub fn ClientLogin.start(move login: Login, host: str, server_key: [u8], seeds: ClientSeeds, mut tx: Vec<u8>) -> ClientLogin {
+    let negotiate = negotiate_message()
+    encode_request(Request { token: negotiate.clone() }, mut tx)
+    ClientLogin { login, host: host.clone(), server_key: server_key.to_vec(), seeds, phase: .Negotiating { negotiate } }
+}
+
+/// Consumes one whole request and appends the reply it calls for. Send `tx` before acting on `Done`.
+pub fn ClientLogin.step(move c: ClientLogin, bytes: [u8], mut tx: Vec<u8>) -> ClientStep fails { Error, rdp.Error } {
+    let ClientLogin { login, host, server_key, seeds, phase } = move c
+    let request = decode_request(bytes)?
+    if request.status != 0 { fail Error.Denied(Denial.from_status(request.status)) }
+    if request.version < SAFE_VERSION { fail Error.Unsupported }
+    match move phase {
+        .Negotiating { negotiate } => {
+            let proof = prove(login, host, negotiate, request.token, seeds.nonce, seeds.session)?
+            let sending = seal_from(proof.session, .Client)
+            let receiving = seal_from(proof.session, .Server)
+            let bound = seal(mut sending, binding(.Client, seeds.binding, server_key))
+            encode_request(Request { token: proof.message, binding: bound, nonce: seeds.binding.to_vec() }, mut tx)
+            .Continue(ClientLogin { login, host, server_key, seeds, phase: .Binding { sending, receiving } })
+        }
+        .Binding { sending, receiving } => {
+            let bound = unseal(mut receiving, request.binding)?
+            if !std.crypto.ct_eq(bound, binding(.Server, seeds.binding, server_key)) { fail Error.Intercepted }
+            encode_request(Request { credentials: seal(mut sending, encode_login(login)) }, mut tx)
+            .Done
+        }
+    }
+}
