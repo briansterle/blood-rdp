@@ -115,6 +115,26 @@ test "a client refuses a security mode it did not offer" {
     assert (try h.step(confirm, mut tx)) is .Err(.Unsupported { part: .Security })
 }
 
+test "a server limits MCS join requests before ClientInfo" {
+    let tx: Vec<u8> = []
+    let h = ServerHandshake.new(ServerOptions {}).secured()
+    let data: Vec<u8> = []
+    ClientData { width: 800, height: 600, name: "t" }.encode(mut data)
+    let .Continue(h) = h.step(data, mut tx)? else { assert false; return }
+    let attach: Vec<u8> = []
+    Mcs.AttachRequest.encode(mut attach)
+    let .Continue(h) = h.step(attach, mut tx)? else { assert false; return }
+    for i in 0u16..64 {
+        let join: Vec<u8> = []
+        Mcs.JoinRequest { user: USER, channel: ChannelId { raw: 1003 + i } }.encode(mut join)
+        let .Continue(next) = h.step(join, mut tx)? else { assert false; return }
+        h = next
+    }
+    let extra: Vec<u8> = []
+    Mcs.JoinRequest { user: USER, channel: ChannelId { raw: 2000 } }.encode(mut extra)
+    assert (try h.step(extra, mut tx)) is .Err(.Malformed { part: .Mcs })
+}
+
 test "monitor blocks are sent only when the server allows extended client data" {
     let left = MonitorLayout { flags: 0, left: -800, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
     let main = MonitorLayout { flags: DISPLAY_MONITOR_PRIMARY, left: 0, top: 0, width: 1280, height: 720, physical_width: 430, physical_height: 240, orientation: 0, desktop_scale: 100, device_scale: 100 }

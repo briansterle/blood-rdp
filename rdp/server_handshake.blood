@@ -12,12 +12,15 @@ pub struct ServerOptions {
     pub resizable: bool = false
 }
 
+/// Most MCS channel joins allowed before ClientInfo (user + io + 31 channels = 33).
+const MAX_JOINS: u64 = 64
+
 priv enum ServerPhase {
     Negotiating,
     Securing,
     Conferencing,
     Attaching { client: ClientData, channels: Vec<Channel> },
-    Joining { client: ClientData, channels: Vec<Channel> },
+    Joining { client: ClientData, channels: Vec<Channel>, joins: u64 },
     Activating { client: ClientData, channels: Vec<Channel>, info: ClientInfo },
     Finishing { client: ClientData, channels: Vec<Channel>, info: ClientInfo, peer: Capabilities },
 }
@@ -88,15 +91,15 @@ pub fn ServerHandshake.step(move h: ServerHandshake, pdu: [u8], mut tx: Vec<u8>)
             .ErectDomain => .Attaching { client, channels },
             .AttachRequest => {
                 Mcs.AttachConfirm { user: USER }.encode(mut tx)
-                .Joining { client, channels }
+                .Joining { client, channels, joins: 0 }
             }
             _ => fail Error.Malformed { part: .Mcs },
         },
-        .Joining { client, channels } => match Mcs.decode(body)? {
+        .Joining { client, channels, joins } => match Mcs.decode(body)? {
             .JoinRequest { user, channel } => {
-                if user != USER { fail Error.Malformed { part: .Mcs } }
+                if user != USER || joins >= MAX_JOINS { fail Error.Malformed { part: .Mcs } }
                 Mcs.JoinConfirm { user, channel }.encode(mut tx)
-                .Joining { client, channels }
+                .Joining { client, channels, joins: joins + 1 }
             }
             .Data { channel, payload } if channel == IO_CHANNEL => {
                 let info = ClientInfo.decode(payload)?
