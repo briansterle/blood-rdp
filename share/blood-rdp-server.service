@@ -1,0 +1,10 @@
+[Unit]
+Description=Remote desktop server
+
+[Service]
+EnvironmentFile=%h/.config/blood-rdp/server.conf
+ExecStart=@BINDIR@/blood-rdp-server $OPTIONS
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

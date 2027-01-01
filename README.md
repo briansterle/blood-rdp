@@ -16,13 +16,17 @@ Blood 0.0.29 is required. On Fedora, the libraries come from
 
 Then:
 
-    blood build blood_rdp.main -o out/blood-rdp
-    blood build blood_rdp_server.main -o out/blood-rdp-server
-    blood build blood_rdp_manager.main -o out/blood-rdp-manager
+    make
+    sudo make install
 
-`blood test` runs the tests. OpenH264 is loaded when it is first needed. Without
-it the server sends everything without loss, and the client does not offer H.264.
-The manager needs wgpu-native 29 in /usr/local.
+installs to /usr/local, or elsewhere with PREFIX. `make client`, `make server` and
+`make manager` build only one of the programs, and `make test` runs the tests. The
+programs need a processor with AVX2, which most have since 2013. For others, build
+with BLOOD_CPU=generic.
+
+OpenH264 is loaded when it is first needed. Without it the server sends everything
+without loss, and the client does not offer H.264. The manager needs wgpu-native 29
+in /usr/local.
 
 bench/bench.py compares clients and servers over emulated links. Run it with
 `uv run bench/bench.py --help` to see what it measures and how.
@@ -83,6 +87,15 @@ xorg-x11-server-Xvfb on Fedora. The desktop starts at the first login, and its
 size follows the window of the client that last asked for one. It stays when the
 clients leave, and ends with COMMAND or with the server. Its keyboard gets the
 layout of the client that came last, if setxkbmap is installed.
+
+To run it whenever you are logged in, put its options into
+~/.config/blood-rdp/server.conf, which only you should be able to read:
+
+    BLOOD_RDP_PASSWORD=...
+    OPTIONS=-u NAME --start startxfce4
+
+and start it with `systemctl --user enable --now blood-rdp-server`. After
+`loginctl enable-linger` it also runs while you are not logged in.
 
 Its certificate and key are made on the first start and kept in
 ~/.config/blood-rdp/server.pem. Remove the file to get new ones.

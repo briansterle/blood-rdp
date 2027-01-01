@@ -54,9 +54,13 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         defer screen.close()
         // Another client may have asked for its own size by now.
         if screen.size() != peer.session.desktop { peer.resize(screen.size())? }
+        let begun = std.time.Timer.start()
         attach(mut peer, mut screen, place, true, sound_hub, mut totals) catch {
-            // This desktop ends with its command, which is how people log off.
-            rdp.screen.Error.Lost => peer.log_off(),
+            // This desktop ends with its command, which is how people log off. Nobody does that at once.
+            rdp.screen.Error.Lost => {
+                if begun.elapsed_ms() < MIN_VISIT_MS { fail rdp.desktop.Failed { reason: "the command of --start ended at once" } }
+                peer.log_off()
+            }
             e => fail e,
         }
         return
@@ -127,6 +131,9 @@ priv fn own_host(args: Cli) -> Option<rdp.desktop.Host> needs { std.sys.Env, std
 /// Most clients at a time, and how many more may be logging in, so that those who never do keep nobody out.
 const MAX_CLIENTS: u64 = 32
 const MAX_LOGINS: u64 = 96
+
+/// A desktop that is gone sooner than this after the login did not work.
+const MIN_VISIT_MS: u64 = 2000
 
 /// How long a login may take. Some clients ask their user about the certificate meanwhile.
 const LOGIN_MS: u64 = 60_000
