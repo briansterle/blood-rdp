@@ -83,6 +83,35 @@ pub fn Seat.fd(s: Seat) -> i32 needs { Sys } { if s.is_x11() { s.screens[0].fd()
 /// Becomes readable when something happens on a clipboard that `fd` does not speak for.
 pub fn Seat.clipboard_fd(s: Seat) -> Option<i32> needs { Sys } { if s.selection is .Some(one) { .Some(one.fd()) } else { .None } }
 
+/// Waiter handles for Windows, where `std.sys.Poll` cannot watch Win32 event handles directly.
+pub fn Seat.screen_waiter(s: Seat) -> Option<rdp.screen.ScreenWait> {
+    if s.is_x11() { .Some(s.screens[0].waiter()) } else { .None }
+}
+
+pub fn Seat.clipboard_waiter(s: Seat) -> Option<rdp.selection.SelectionWait> {
+    if s.selection is .Some(one) { .Some(one.waiter()) } else { .None }
+}
+
+/// Blocks on `screen` until changes arrive or `stop` is set, waking `waker` each time.
+pub fn watch_screen(screen: Option<rdp.screen.ScreenWait>, waker: std.sys.Waker, stop: std.sync.Atomic<u64>) needs { Sys } {
+    let .Some(one) = screen else { return }
+    while stop.load(.Acquire) == 0 {
+        let got = one.wait(-1)
+        if stop.load(.Acquire) != 0 || got < 0 { break }
+        if got > 0 { waker.wake() }
+    }
+}
+
+/// Blocks on `clip` until clipboard events arrive or `stop` is set, waking `waker` each time.
+pub fn watch_clipboard(clip: Option<rdp.selection.SelectionWait>, waker: std.sys.Waker, stop: std.sync.Atomic<u64>) needs { Sys } {
+    let .Some(one) = clip else { return }
+    while stop.load(.Acquire) == 0 {
+        let got = one.wait(-1)
+        if stop.load(.Acquire) != 0 || got < 0 { break }
+        if got > 0 { waker.wake() }
+    }
+}
+
 /// Replaces `areas` with what changed since the last call.
 pub fn Seat.changes(mut s: Seat, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
     if s.is_x11() { s.screens[0].changes(mut areas) catch { e => fail from_x11(e) } }

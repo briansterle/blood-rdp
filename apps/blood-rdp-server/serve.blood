@@ -12,6 +12,7 @@ const SOUND: std.sys.Token = std.sys.Token { raw: 3 }
 const FILES: std.sys.Token = std.sys.Token { raw: 4 }
 const MIC: std.sys.Token = std.sys.Token { raw: 5 }
 const FOLDERS: std.sys.Token = std.sys.Token { raw: 6 }
+const WAKE: std.sys.Token = std.sys.Token { raw: 7 }
 
 /// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
 const SOUND_CHUNK_BYTES: u64 = 3528
@@ -80,26 +81,72 @@ priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Blocks on a sound listener until audio arrives or `stop` is set, waking `waker` each time.
+priv fn watch_sound(sound: Option<rdp.sound.ListenerWait>, waker: std.sys.Waker, stop: std.sync.Atomic<u64>) needs { rdp.sound.Sys } {
+    let .Some(one) = sound else { return }
+    while stop.load(.Acquire) == 0 {
+        let got = one.wait(-1)
+        if stop.load(.Acquire) != 0 || got < 0 { break }
+        if got > 0 { waker.wake() }
+    }
+}
+
 /// Shows the real screen until the client leaves.
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it. A screen of our `own` takes the size the client asks for.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
+    let poller = std.sys.Poll.open() catch { e => fail rdp.link.Error.Network(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    if std.os.target() is .Windows {
+        let base_waker = std.sys.Poller.waker(mut poller, WAKE) catch { e => fail rdp.link.Error.Network(e) }
+        defer base_waker.release()
+        let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let screen_w = screen.screen_waiter()
+        let clip_w = screen.clipboard_waiter()
+        let sound_w: Option<rdp.sound.ListenerWait> = match sound_listener {
+            .Some(sl) => .Some(sl.waiter()),
+            .None => .None,
+        }
+        scope {
+            let watchers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            if screen_w is .Some(_) {
+                watchers.push_linear(fork { rdp.seat.watch_screen(screen_w, base_waker, stop) })
+            }
+            if clip_w is .Some(_) {
+                watchers.push_linear(fork { rdp.seat.watch_clipboard(clip_w, base_waker, stop) })
+            }
+            if sound_w is .Some(_) {
+                watchers.push_linear(fork { watch_sound(sound_w, base_waker, stop) })
+            }
+            defer {
+                stop.store(1, .Release)
+                if screen_w is .Some(w) { w.wake() }
+                if clip_w is .Some(w) { w.wake() }
+                if sound_w is .Some(w) { w.wake() }
+                watchers.drain_with { move task => task.join_ok() }
+            }
+            share_loop(mut peer, mut screen, own, sound_hub, sound_listener, mut poller, mut totals)?
+        }
+    } else {
+        std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        if screen.clipboard_fd() is .Some(fd) {
+            std.sys.Poll.register(mut poller, fd, CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        }
+        if sound_listener is .Some(sl) {
+            std.sys.Poll.register(mut poller, sl.fd(), SOUND, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+        }
+        share_loop(mut peer, mut screen, own, sound_hub, sound_listener, mut poller, mut totals)?
+    }
+}
+
+priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut poller: std.sys.Poller, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
     let areas: Vec<rdp.codec.Rect> = []
     let pcm_buf: Vec<u8> = Vec.filled(SOUND_CHUNK_BYTES, 0)
-    let poller = std.sys.Poll.open() catch { e => fail rdp.link.Error.Network(e) }
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
-    std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
-    if screen.clipboard_fd() is .Some(fd) {
-        std.sys.Poll.register(mut poller, fd, CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
-    }
-    if sound_listener is .Some(sl) {
-        std.sys.Poll.register(mut poller, sl.fd(), SOUND, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
-    }
     let mount = rdp.mount.Mount.new()
     defer mount.close()
     let watches_mount = false
