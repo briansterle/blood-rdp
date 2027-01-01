@@ -52,14 +52,17 @@ pub struct ConnectRequest { pub user: str, pub token: Vec<u8> = [], pub offer: O
 
 /// Longest part of the user's name to send, in bytes. Windows sends 9 letters.
 const MAX_COOKIE: u64 = 64
+/// Longest routing token that fits in X.224's single-byte length indicator.
+const MAX_CONNECT_TOKEN: u64 = 220
 
 pub fn ConnectRequest.encode(request: ConnectRequest, mut out: Vec<u8>) {
     let at = out.len()
     out.push_bytes(b"\x03\x00\x00\x00\x00\xE0\x00\x00\x00\x00\x00")
     if !request.token.is_empty() {
-        out.push_bytes(request.token)
-        let size = request.token.len()
-        if size < 2 || request.token[size - 2..] != b"\r\n" { out.push_str("\r\n") }
+        let token = request.token[..std.num.min(request.token.len(), MAX_CONNECT_TOKEN)]
+        out.push_bytes(token)
+        let size = token.len()
+        if size < 2 || token[size - 2..] != b"\r\n" { out.push_str("\r\n") }
     } else if !request.user.is_empty() {
         out.push_str("Cookie: mstshash=")
         let user = std.bytes.of_str(request.user)

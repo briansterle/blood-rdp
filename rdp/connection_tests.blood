@@ -8,6 +8,13 @@ test "a connect request survives the wire" {
     assert ConnectRequest.decode(wire)? == sent
 }
 
+test "an oversized routing token does not wrap the X.224 length byte" {
+    let wire: Vec<u8> = []
+    ConnectRequest { user: "", token: Vec.filled<u8>(300, 'a'), offer: Offer { nla: true } }.encode(mut wire)
+    assert wire[4].to_u64() == wire.len() - 5
+    assert ConnectRequest.decode(wire)?.offer == Offer { nla: true }
+}
+
 test "every connect confirm survives the wire" {
     let all: Vec<ConnectConfirm> = [
         .Selected(.Legacy), .Selected(.Tls), .Selected(.Nla), .Selected(.NlaEx),
