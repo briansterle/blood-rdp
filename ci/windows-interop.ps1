@@ -59,10 +59,11 @@ $env:BLOOD_RDP_PASSWORD = 'certainly wrong'
 & "$out/blood-rdp.exe" 127.0.0.2 -u rdptry --screenshot "$out/interop-wrong.png"
 Tell ($LASTEXITCODE -ne 0) 'a wrong password is refused'
 $env:BLOOD_RDP_PASSWORD = $password
+# A window here learns what was copied when it gets the focus, so this comes first.
+Set-Clipboard 'from outside'
 $client = Start-Process "$out/blood-rdp.exe" @('127.0.0.2', '-u', 'rdptry', '--size', '900x600', '--drive', "try=$shared") -PassThru -RedirectStandardError "$out/interop-client.log"
 Start-Sleep 20
 Look 'interop-signing-in'
-Set-Clipboard 'from outside'
 $done = Wait-For 100 { Test-Path "$work\result.txt" }
 Tell $done 'the new user has signed in and tried everything'
 if ($done) { Get-Content "$work\result.txt" }

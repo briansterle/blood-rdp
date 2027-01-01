@@ -198,7 +198,10 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
             if c.role == .Client {
                 c.ready = true
                 out.push(encode_caps())
+                // The server begins anew, and Windows shares nothing before it has a list, even an empty one.
+                c.known = false
                 c.announce(mut out)
+                if !c.known { out.push(encode_header(CB_FORMAT_LIST, 0, [])) }
             }
         }
         CB_FORMAT_LIST => {

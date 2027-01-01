@@ -51,6 +51,26 @@ test "client and server exchange text both ways with long format names" {
     assert to_server.len() == 0
 }
 
+test "a client always answers the greeting with a list" {
+    let greeting = b"\x01\x00\x00\x00\x00\x00\x00\x00"
+    let empty = Clipboard.new(.Client)
+    let sent: Vec<Vec<u8>> = []
+    let _ = empty.receive(greeting, false, mut sent)?
+    assert sent.len() == 2 && sent[1] == b"\x02\x00\x00\x00\x00\x00\x00\x00"
+    // Files cannot go to a server that has not said that it takes them.
+    let full = Clipboard.new(.Client)
+    sent.clear()
+    full.set_local(.Files(["/a"]), mut sent)
+    let _ = full.receive(greeting, false, mut sent)?
+    assert sent.len() == 2 && sent[1] == b"\x02\x00\x00\x00\x00\x00\x00\x00"
+    // A server that greets again knows nothing any more.
+    let again = Clipboard.new(.Client)
+    sent.clear()
+    again.set_local(.Text("x"), mut sent)
+    for _ in 0..2 { let _ = again.receive(greeting, false, mut sent)? }
+    assert sent.len() == 4 && sent[1] == sent[3] && sent[1].len() > 8
+}
+
 test "the same text can be copied again after the peer copied something else" {
     let client = Clipboard.new(.Client)
     let to_server: Vec<Vec<u8>> = []
@@ -100,7 +120,7 @@ test "short format names work when a peer omits long name support" {
     let to_server: Vec<Vec<u8>> = []
     // Monitor ready without prior caps: peer does not support long format names.
     assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", false, mut to_server)? == .None
-    assert to_server.len() == 1 // client caps
+    assert to_server.len() == 2 // capabilities and an empty list
     to_server.clear()
 
     // Short format list announcing CF_UNICODETEXT (13) in a 36-byte entry.
@@ -126,7 +146,7 @@ test "xrdp trailing zero padding on caps and monitor ready is accepted" {
     let ready = b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     assert client.receive(caps, false, mut to_server)? == .None
     assert client.receive(ready, false, mut to_server)? == .None
-    assert to_server.len() == 1
+    assert to_server.len() == 2
     // Long format names must be active: 6-byte entry.
     to_server.clear()
     client.set_local(.Text("ok"), mut to_server)
