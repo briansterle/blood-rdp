@@ -522,6 +522,11 @@ int32_t rw_set_monitors(rw_window *w, const int32_t *layout, size_t cap, uint32_
         if (!p->window) return -1;
         p->window_id = SDL_GetWindowID(p->window);
         if (prepare_pane(p) != 0) return -1;
+        /* Wayland compositors wait for a surface commit before completing fullscreen mapping. */
+        if (wayland && p->renderer) {
+            SDL_RenderClear(p->renderer);
+            SDL_RenderPresent(p->renderer);
+        }
         w->pane_count++;
     }
     if (w->panes[0].window) {

@@ -179,11 +179,22 @@ int32_t rk_set_monitors(const uint8_t *name, size_t n, const uint8_t *cookie, si
     xcb_window_t root = xcb_setup_roots_iterator(xcb_get_setup(x)).data->root;
     now = xcb_get_geometry_reply(x, xcb_get_geometry(x, root), NULL);
     if (!now) goto done;
+    xcb_randr_get_screen_resources_current_reply_t *res =
+        xcb_randr_get_screen_resources_current_reply(x, xcb_randr_get_screen_resources_current(x, root), NULL);
+    xcb_randr_output_t only_output = XCB_NONE;
+    if (res && res->num_outputs == 1) {
+        only_output = *xcb_randr_get_screen_resources_current_outputs(res);
+    }
+    free(res);
     xcb_grab_server(x);
     delete_our_monitors(x, root);
     size_t count = cap / 7;
     if (count > 16) count = 16;
     if (count >= 2) {
+        size_t owner = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (rects[i * 7 + 6]) { owner = i; break; }
+        }
         for (size_t i = 0; i < count; i++) {
             const int32_t *m = rects + i * 7;
             if (m[0] < 0 || m[1] < 0 || m[2] <= 0 || m[3] <= 0) continue;
@@ -195,19 +206,26 @@ int32_t rk_set_monitors(const uint8_t *name, size_t n, const uint8_t *cookie, si
             if (!atom) continue;
             uint32_t pw = m[4] > 0 ? (uint32_t)m[4] : millimeters((uint32_t)m[2]);
             uint32_t ph = m[5] > 0 ? (uint32_t)m[5] : millimeters((uint32_t)m[3]);
-            xcb_randr_monitor_info_t info = {
-                .name = atom->atom,
-                .primary = m[6] ? 1 : 0,
-                .automatic = 0,
-                .nOutput = 0,
-                .x = (int16_t)m[0],
-                .y = (int16_t)m[1],
-                .width = (uint16_t)m[2],
-                .height = (uint16_t)m[3],
-                .width_in_millimeters = pw,
-                .height_in_millimeters = ph,
+            /* Assigning Xvfb's single output to the primary monitor hides the spanning default monitor. */
+            struct {
+                xcb_randr_monitor_info_t info;
+                xcb_randr_output_t output;
+            } packet = {
+                .info = {
+                    .name = atom->atom,
+                    .primary = m[6] ? 1 : 0,
+                    .automatic = 0,
+                    .nOutput = (only_output != XCB_NONE && i == owner) ? 1 : 0,
+                    .x = (int16_t)m[0],
+                    .y = (int16_t)m[1],
+                    .width = (uint16_t)m[2],
+                    .height = (uint16_t)m[3],
+                    .width_in_millimeters = pw,
+                    .height_in_millimeters = ph,
+                },
+                .output = only_output,
             };
-            free(xcb_request_check(x, xcb_randr_set_monitor_checked(x, root, &info)));
+            free(xcb_request_check(x, xcb_randr_set_monitor_checked(x, root, &packet.info)));
             free(atom);
         }
     }
