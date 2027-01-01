@@ -99,6 +99,7 @@ pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>)
         return match ConnectConfirm.decode(pdu)? {
             .Selected(.Legacy) => fail Error.Unsupported { part: .Security },
             .Selected(security) => {
+                if !options.offer.allows(security) { fail Error.Unsupported { part: .Security } }
                 options.data.security = security.bits()
                 // Only send monitor blocks when the server allows extended client data.
                 if flags & EXTENDED_CLIENT_DATA_SUPPORTED == 0 {

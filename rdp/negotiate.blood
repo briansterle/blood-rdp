@@ -26,6 +26,16 @@ pub fn Offer.from_bits(bits: u32) -> Offer {
     Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0, handover: bits & 4 != 0 }
 }
 
+pub fn Offer.allows(o: Offer, s: Security) -> bool {
+    match s {
+        .Legacy => false,
+        .Tls => o.tls,
+        .Nla => o.nla,
+        .NlaEx => o.nla_ex,
+        .Handover => o.handover,
+    }
+}
+
 pub fn Security.bits(s: Security) -> u32 {
     match s {
         .Legacy => 0,

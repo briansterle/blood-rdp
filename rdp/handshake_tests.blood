@@ -100,6 +100,21 @@ test "a server that requires NLA turns TLS-only clients down" {
     assert got.err() == .Some(.Refused(.NlaRequired))
 }
 
+test "a client refuses a security mode it did not offer" {
+    for chosen in [Security.Nla, .NlaEx, .Handover] {
+        let tx: Vec<u8> = []
+        let h = ClientHandshake.start(options(Offer { tls: true }), NO_SEEDS.clone(), mut tx)
+        let confirm: Vec<u8> = []
+        ConnectConfirm.Selected(chosen).encode(mut confirm)
+        assert (try h.step(confirm, mut tx)) is .Err(.Unsupported { part: .Security })
+    }
+    let tx: Vec<u8> = []
+    let h = ClientHandshake.start(options(Offer { tls: false, nla: true }), NO_SEEDS.clone(), mut tx)
+    let confirm: Vec<u8> = []
+    ConnectConfirm.Selected(.Tls).encode(mut confirm)
+    assert (try h.step(confirm, mut tx)) is .Err(.Unsupported { part: .Security })
+}
+
 test "monitor blocks are sent only when the server allows extended client data" {
     let left = MonitorLayout { flags: 0, left: -800, top: 0, width: 800, height: 600, physical_width: 270, physical_height: 200, orientation: 0, desktop_scale: 100, device_scale: 100 }
     let main = MonitorLayout { flags: DISPLAY_MONITOR_PRIMARY, left: 0, top: 0, width: 1280, height: 720, physical_width: 430, physical_height: 240, orientation: 0, desktop_scale: 100, device_scale: 100 }

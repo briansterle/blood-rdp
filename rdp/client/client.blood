@@ -103,7 +103,8 @@ pub fn Client.connect(host: str, port: u16, gateway: Option<rdp.link.Gateway>, m
     match security {
         .Nla => link.log_in(login, host, deadline)?,
         .Handover => link.take_over(login, handover, prepared, deadline)?,
-        .Legacy | .Tls | .NlaEx => {}
+        .Tls => {}
+        .Legacy | .NlaEx => fail rdp.Error.Unsupported { part: .Security },
     }
     let session = match activate(mut link, move secured, deadline)? {
         .Active(session) => session,
