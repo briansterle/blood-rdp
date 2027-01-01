@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -125,6 +126,15 @@ int32_t rw_resize(rw_window *w, uint32_t width, uint32_t height) {
     return prepare(w);
 }
 
+/* SDL asks D-Bus for the desktop's theme. Where no session bus runs, as over ssh, that would start one,
+ * with a whole desktop portal behind it, and the window would wait for them. */
+static void leave_bus_alone(void) {
+    char path[256];
+    const char *folder = getenv("XDG_RUNTIME_DIR");
+    if (folder && snprintf(path, sizeof path, "%s/bus", folder) < (int)sizeof path && access(path, F_OK) == 0) return;
+    SDL_setenv_unsafe("DBUS_SESSION_BUS_ADDRESS", "disabled:", 0); /* an address that is set already stays */
+}
+
 rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
     char name[256];
     size_t len = n < sizeof name - 1 ? n : sizeof name - 1;
@@ -132,6 +142,7 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     name[len] = 0;
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    leave_bus_alone();
     if (!SDL_Init(SDL_INIT_VIDEO)) return NULL;
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
