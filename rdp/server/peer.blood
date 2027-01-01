@@ -367,9 +367,12 @@ priv fn Peer.on_mic_message(mut p: Peer, message: [u8]) {
     }
 }
 
+/// Upper bound on cached cursor shapes kept per client.
+const MAX_POINTER_SLOTS: u64 = 25
+
 /// Changes what the client's pointer looks like.
 pub fn Peer.point(mut p: Peer, pointer: rdp.Pointer) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    let slots = p.session.peer.pointer_slots.to_u64()
+    let slots = std.num.min(p.session.peer.pointer_slots.to_u64(), MAX_POINTER_SLOTS)
     if slots == 0 { return }
     let update: rdp.PointerUpdate = match pointer {
         .Hidden => .Hidden,
@@ -382,10 +385,11 @@ pub fn Peer.point(mut p: Peer, pointer: rdp.Pointer) needs { std.sys.Net, rdp.tl
 
 /// The shortest update that shows `shape`, which the client then keeps.
 priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64) -> rdp.PointerUpdate {
-    for slot in 0..p.pointers.len() { if p.pointers[slot] == shape { return .Cached { slot: slot.to_u16() } } }
-    let slot = p.next_pointer
+    let limit = std.num.min(p.pointers.len(), slots)
+    for slot in 0..limit { if p.pointers[slot] == shape { return .Cached { slot: slot.to_u16() } } }
+    let slot = p.next_pointer % slots
     p.next_pointer = (slot + 1) % slots
-    if slot == p.pointers.len() { p.pointers.push(shape.clone()) } else { p.pointers[slot] = shape.clone() }
+    if slot < p.pointers.len() { p.pointers[slot] = shape.clone() } else { p.pointers.push(shape.clone()) }
     .Shape { slot: slot.to_u16(), shape }
 }
 
