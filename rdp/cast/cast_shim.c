@@ -12,7 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, MOST_TURNS = 16 };
+enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, MOST_TURNS = 16, BAND = 64 };
 
 typedef struct { uint32_t x, y, w, h; } rect;
 
@@ -102,6 +102,52 @@ static int has_picture(const cast *c, const struct spa_buffer *b) {
     return (uint64_t)d->chunk->offset + (uint64_t)d->chunk->stride * (c->height - 1) + c->width * 4 <= d->maxsize;
 }
 
+static const uint32_t *row_of(const struct pw_buffer *b, uint32_t y) {
+    const struct spa_data *d = &b->buffer->datas[0];
+    return (const uint32_t *)SPA_PTROFF(d->data, d->chunk->offset + (size_t)d->chunk->stride * y, uint8_t);
+}
+
+/* Notes where `b` differs from the picture before, one rectangle for each row of BAND pixels. */
+static void note_differences(cast *c, const struct pw_buffer *b) {
+    for (uint32_t top = 0; top < c->height; top += BAND) {
+        uint32_t first = UINT32_MAX, last = 0, left = c->width, right = 0;
+        for (uint32_t y = top; y < SPA_MIN(top + BAND, c->height); y++) {
+            const uint32_t *old = row_of(c->newest, y), *now = row_of(b, y);
+            if (memcmp(old, now, c->width * 4) == 0) continue;
+            first = SPA_MIN(first, y);
+            last = y;
+            uint32_t x = 0, end = c->width;
+            while (x < left && old[x] == now[x]) x++;
+            while (end > right && old[end - 1] == now[end - 1]) end--;
+            left = SPA_MIN(left, x);
+            right = SPA_MAX(right, end);
+        }
+        if (first != UINT32_MAX) note(c, left, first, right - left, last - first + 1);
+    }
+}
+
+static void note_damage(cast *c, const struct pw_buffer *b) {
+    struct spa_meta *damage = spa_buffer_find_meta(b->buffer, SPA_META_VideoDamage);
+    if (c->is_new || !damage) {
+        note_all(c);
+        c->is_new = 0;
+        return;
+    }
+    struct spa_meta_region *r;
+    spa_meta_for_each(r, damage) {
+        if (!spa_meta_region_is_valid(r)) break;
+        int64_t x = r->region.position.x, y = r->region.position.y, w = r->region.size.width, h = r->region.size.height;
+        /* A desktop that always draws everything also says that everything changed, as GNOME does without a real
+         * monitor. Looking for what did is cheaper than to copy all of it. */
+        if (x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height && c->newest) {
+            note_differences(c, b);
+            return;
+        }
+        int64_t left = SPA_MAX(x, 0), top = SPA_MAX(y, 0);
+        if (x + w > left && y + h > top) note(c, (uint32_t)left, (uint32_t)top, (uint32_t)(x + w - left), (uint32_t)(y + h - top));
+    }
+}
+
 static void on_process(void *user) {
     cast *c = user;
     struct pw_buffer *b;
@@ -111,19 +157,7 @@ static void on_process(void *user) {
             pw_stream_queue_buffer(c->stream, b);
             continue;
         }
-        struct spa_meta *damage = spa_buffer_find_meta(b->buffer, SPA_META_VideoDamage);
-        if (c->is_new || !damage) {
-            note_all(c);
-            c->is_new = 0;
-        } else {
-            struct spa_meta_region *r;
-            spa_meta_for_each(r, damage) {
-                if (!spa_meta_region_is_valid(r)) break;
-                int32_t x = r->region.position.x, y = r->region.position.y;
-                if (x >= 0 && y >= 0) note(c, (uint32_t)x, (uint32_t)y, r->region.size.width, r->region.size.height);
-                else note_all(c);
-            }
-        }
+        note_damage(c, b);
         if (c->newest) pw_stream_queue_buffer(c->stream, c->newest);
         c->newest = b;
     }
@@ -288,14 +322,10 @@ static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint3
 /* Copies rectangles of the newest picture to the same places in `pixels`. */
 void rc_grab(cast *c, const uint32_t *rects, size_t n, uint32_t *pixels, size_t room) {
     if (!c->newest || room < (size_t)c->width * c->height) return;
-    const struct spa_data *d = &c->newest->buffer->datas[0];
-    const uint8_t *picture = SPA_PTROFF(d->data, d->chunk->offset, uint8_t);
-    size_t stride = (size_t)d->chunk->stride;
     for (size_t i = 0; i + 4 <= n; i += 4) {
         uint32_t x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
         if (x > c->width || w > c->width - x || y > c->height || h > c->height - y) continue;
-        for (uint32_t row = y; row < y + h; row++)
-            copy_row(pixels + (size_t)row * c->width + x, (const uint32_t *)(picture + row * stride) + x, w, c->format);
+        for (uint32_t row = y; row < y + h; row++) copy_row(pixels + (size_t)row * c->width + x, row_of(c->newest, row) + x, w, c->format);
     }
 }
 
