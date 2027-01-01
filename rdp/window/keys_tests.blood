@@ -16,3 +16,23 @@ test "unknown keys send nothing" {
     assert key_input(0, .Down) == .None
     assert key_input(9999, .Down) == .None
 }
+
+test "ctrl, alt and enter stay here, however long enter is down" {
+    let keys = Keys {}
+    assert keys.stroke(224, .Down) == .Send && keys.stroke(230, .Down) == .Send
+    assert keys.stroke(40, .Down) == .Toggle
+    assert keys.stroke(40, .Down) == .Drop // it repeats
+    assert keys.stroke(40, .Up) == .Drop
+    assert keys.stroke(40, .Down) == .Toggle
+    assert keys.stroke(40, .Up) == .Drop
+    assert keys.stroke(230, .Up) == .Send
+    assert keys.stroke(40, .Down) == .Send && keys.stroke(40, .Up) == .Send
+}
+
+test "the server hears of no release without a press" {
+    let keys = Keys {}
+    assert keys.stroke(40, .Up) == .Drop
+    assert keys.stroke(4, .Down) == .Send && keys.stroke(4, .Down) == .Send
+    assert keys.release() == [4u32]
+    assert keys.stroke(4, .Up) == .Drop
+}

@@ -23,3 +23,50 @@ pub fn key_input(usage: u32, key: rdp.Key) -> Option<rdp.Input> {
     if code == 0 { return .None }
     .Some(.Scancode { code: (code & 0xFF).to_u8(), extended: code & 0x100 != 0, key })
 }
+
+const ENTER: u32 = 40
+const CTRLS: [u32; 2] = [224, 228]
+const ALTS: [u32; 2] = [226, 230]
+
+/// What to do about a key.
+@derive(Copy, Eq, Show)
+pub enum Stroke {
+    Send
+    /// Ctrl+Alt+Enter, which stays here: enter or leave full screen.
+    Toggle
+    Drop
+}
+
+/// The keys held down in the window.
+pub struct Keys {
+    priv held: Vec<u32> = []
+    /// Whether the Enter that is down now was for this window.
+    priv taken: bool = false
+}
+
+priv fn Keys.holds(k: Keys, usages: [u32]) -> bool { k.held.contains(usages[0]) || k.held.contains(usages[1]) }
+
+pub fn Keys.stroke(mut k: Keys, usage: u32, key: rdp.Key) -> Stroke {
+    if usage == ENTER && k.taken {
+        k.taken = key == .Down
+        return .Drop
+    }
+    let held = k.held.contains(usage)
+    if key == .Up {
+        k.held.retain { other => other != usage }
+        // It went down in another window, such as the one that started this session.
+        return if held { .Send } else { .Drop }
+    }
+    if usage == ENTER && !held && k.holds(CTRLS) && k.holds(ALTS) {
+        k.taken = true
+        return .Toggle
+    }
+    if !held { k.held.push(usage) }
+    .Send
+}
+
+/// Lets go of everything, as the window does when it loses the focus.
+pub fn Keys.release(mut k: Keys) -> Vec<u32> {
+    k.taken = false
+    std.mem.take(mut k.held)
+}

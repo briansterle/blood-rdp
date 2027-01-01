@@ -7,17 +7,20 @@ priv struct Cli {
     @cli.Command(short: "u", last_wins: true, default: "", value_name: "NAME", help: "user to log on as") user: str
     @cli.Command(short: "d", last_wins: true, default: "", value_name: "DOMAIN", help: "the user's domain") domain: str
     @cli.Command(last_wins: true, default: "1280x720", value_name: "WxH", help: "desktop size") size: str
+    @cli.Command(help: "fill the screen; Ctrl+Alt+Enter leaves it and comes back") full_screen: bool
+    @cli.Command(last_wins: true, value_name: "TEXT", help: "what to call the window") title: Option<str>
     @cli.Command(last_wins: true, value_name: "FILE", help: "save the screen as PNG and exit") screenshot: Option<str>
     @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") settle_ms: u64
     @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") timeout: u64
-    @cli.Command(help: "accept a changed server certificate and remember it") replace_pin: bool
+    @cli.Command(last_wins: true, value_name: "SHA256", help: "accept this certificate instead of the one seen before") replace_pin: Option<str>
     @cli.Command(help: "disable sound playback") no_sound: bool
     @cli.Command(value_name: "NAME=FOLDER", help: "share a folder with the server; may be given again") drive: Vec<str>
     @cli.Command(help: "let the server only read the shared folders") drive_read_only: bool
+    @cli.Command(help: "report in JSON on stdout, and come to the front for each line on stdin") managed: bool
 }
 
-/// A problem to report to the user.
-priv struct Stop { message: str }
+/// A problem to report to the user, and to a program that manages this one.
+priv struct Stop { message: str, event: Option<rdp.report.Event> = .None }
 
 priv fn parse_size(text: str) -> rdp.Desktop fails { Stop } {
     let parts = text.split("x")
@@ -96,11 +99,15 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
     let known = pinned(pins, server)
     let started = std.time.Timer.start()
     let client = rdp.client.Client.connect(args.host, args.port, options, rdp.link.Deadline.after(limit_ms)) { fingerprint =>
-        match known {
-            .Some(pin) => args.replace_pin || pin == std.enc.hex_str(fingerprint),
-            .None => true,
-        }
-    }?
+        let shown: Option<str> = .Some(std.enc.hex_str(fingerprint))
+        (known is .None && args.replace_pin is .None) || known == shown || args.replace_pin == shown
+    } catch {
+        rdp.link.Error.Untrusted { fingerprint } => fail Stop {
+            message: "the server's certificate is not the one seen before. If that is expected, connect once with --replace-pin $fingerprint"
+            event: .Some(.CertificateChanged { old: known ?? "", new: fingerprint })
+        },
+        e => fail e,
+    }
     errdefer client.close()
     std.sys.Stdio.eprintln("connected in ${started.elapsed_ms()} ms, ${client.session.desktop.width}x${client.session.desktop.height}")
     let fingerprint = std.enc.hex_str(client.fingerprint()?)
@@ -109,7 +116,7 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
             std.sys.Stdio.eprintln("first connection to $server: remembering its certificate $fingerprint")
             add_pin(folder, server, fingerprint) catch { _ => fail Stop { message: "cannot write $folder/known_hosts" } }
         }
-        .Some(pin) if args.replace_pin && pin != fingerprint => {
+        .Some(pin) if pin != fingerprint => {
             std.sys.Stdio.eprintln("certificate of $server changed: remembering $fingerprint")
             replace_pin(folder, server, fingerprint) catch { _ => fail Stop { message: "cannot write $folder/known_hosts" } }
         }
@@ -191,11 +198,15 @@ priv fn interactive(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns
     let names = open_folders(args, mut folders)?
     let around = surroundings(args, rdp.window.keyboard_layout()?)?
     let connecting = std.time.Timer.start()
-    let client = connect(args, around, parse_size(args.size)?, limit_of(args))?
+    let framed = parse_size(args.size)?
+    let client = connect(args, around, if args.full_screen { rdp.window.screen_size() ?? framed } else { framed }, limit_of(args))?
     // What was quick once should be so again. A way that is still broken is better tried anew than waited for.
     let limit_ms = std.num.min(std.num.max(connecting.elapsed_ms() * 3, MIN_RETRY_MS), limit_of(args))
-    let title = "${args.host} - Blood-RDP"
-    let window = rdp.window.Window.open(title, client.session.desktop, client.fd()) catch {
+    if args.managed { tell(.Connected) }
+    let title = "${args.title ?? args.host} - Blood-RDP"
+    let style = rdp.window.Style { full_screen: args.full_screen, obey_stdin: args.managed }
+    // The size of a window in full screen is the one it will have outside of it.
+    let window = rdp.window.Window.open(title, if args.full_screen { framed } else { client.session.desktop }, client.fd(), style) catch {
         e => {
             client.close()
             fail e
@@ -240,7 +251,7 @@ priv fn attempt(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
         rdp.nla.Error.Intercepted | rdp.nla.Error.Tampered | rdp.nla.Error.Unsupported => fail Stop { message: "the network came back, but the login is not safe any more" },
         rdp.Error.Refused(refusal) => fail Stop { message: "the network came back, but the server refused: $refusal" },
         rdp.Error.Truncated { .. } | rdp.Error.Malformed { .. } | rdp.Error.Unsupported { .. } => fail Stop { message: "the network came back, but the server broke the protocol" },
-        Stop { message } => fail Stop { message },
+        Stop { message, event } => fail Stop { message, event },
     }
     .Some(client)
 }
@@ -249,7 +260,7 @@ priv fn attempt(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
 /// user closed it.
 priv fn connect_again(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64, mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: rdp.MonitorLayout) -> Option<rdp.client.Client> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.window.Error } {
     // The user agreed to one new certificate, not to any that comes later.
-    let same = Cli { replace_pin: false, ..args.clone() }
+    let same = Cli { replace_pin: .None, ..args.clone() }
     window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: picture.width, height: picture.height })?
     while true {
         let since = std.time.Timer.start()
@@ -388,9 +399,15 @@ priv fn talk(args: Cli, mut client: rdp.client.Client, mut window: rdp.window.Wi
     }
 }
 
+/// Tells the program that manages this one. It may be gone, which is no reason to stop.
+priv fn tell(event: rdp.report.Event) needs { std.sys.Stdio } { std.sys.Stdio.write_out_no_sigpipe("${event.line()}\n") ?? () }
+
 /// Prints why the program stops, and gives its exit status.
-priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-rdp: $message")
+priv fn complain(args: Cli, why: rdp.report.Why, text: str) -> u8 needs { std.sys.Stdio } { give_up(args, .Failed { why, text: text.clone() }, text) }
+
+priv fn give_up(args: Cli, event: rdp.report.Event, text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-rdp: $text")
+    if args.managed { tell(event) }
     1
 }
 
@@ -404,32 +421,32 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
             0
         } catch {
-            Stop { message } => complain(message),
-            rdp.link.Error.Closed => complain("the server ended the session"),
-            rdp.link.Error.Unreachable { host } => complain("cannot reach $host"),
-            rdp.link.Error.TimedOut => complain("timed out while connecting to the server"),
-            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, connect once with --replace-pin. New one: $fingerprint"),
-            rdp.link.Error.Network(e) => complain("network error: $e"),
-            rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
-            rdp.Error.Refused(.NlaRequired) => complain("the server wants a user name and a password: give -u, and the password when asked or in BLOOD_RDP_PASSWORD"),
-            rdp.Error.Refused(refusal) => complain("the server refused: $refusal"),
-            rdp.Error.Truncated { at } => complain("the server sent a PDU cut short at byte $at"),
-            rdp.Error.Malformed { part } => complain("the server broke the protocol in $part"),
-            rdp.Error.Unsupported { part } => complain("the server needs an unsupported feature of $part"),
-            rdp.nla.Error.Denied(.WrongPassword) => complain("wrong user name or password"),
-            rdp.nla.Error.Denied(.PasswordExpired) => complain("the password has expired and must be changed first"),
-            rdp.nla.Error.Denied(.Disabled) => complain("the account is disabled"),
-            rdp.nla.Error.Denied(.LockedOut) => complain("the account is locked"),
-            rdp.nla.Error.Denied(.Restricted) => complain("the account may not log on to this computer"),
-            rdp.nla.Error.Denied(.Unexplained) => complain("the server hung up during the login, which often means a wrong password"),
-            rdp.nla.Error.Denied(.Other { status }) => complain("the server refused the login with status $status"),
-            rdp.nla.Error.Intercepted => complain("someone sits between you and the server: its key is not the one it logged in with"),
-            rdp.nla.Error.Tampered => complain("the login was corrupted on the way"),
-            rdp.nla.Error.Unsupported => complain("the server only offers login methods that are not safe"),
-            rdp.window.Error.NoDisplay => complain("cannot open a window"),
-            rdp.window.Error.Lost => complain("the window was lost"),
-            rdp.codec.Error.Malformed => complain("the server sent a broken picture"),
-            rdp.codec.Error.Unsupported => complain("the server sent a picture in an unknown format"),
+            Stop { message, event } => give_up(args, event ?? .Failed { why: .Other, text: message.clone() }, message),
+            rdp.link.Error.Closed => complain(args, .Lost, "the server ended the session"),
+            rdp.link.Error.Unreachable { host } => complain(args, .Unreachable, "cannot reach $host"),
+            rdp.link.Error.TimedOut => complain(args, .TimedOut, "timed out while connecting to the server"),
+            rdp.link.Error.Untrusted { .. } => complain(args, .Other, "the server's certificate is not trusted"),
+            rdp.link.Error.Network(e) => complain(args, .Lost, "network error: $e"),
+            rdp.link.Error.Tls(e) => complain(args, .Insecure, "TLS failed: $e"),
+            rdp.Error.Refused(.NlaRequired) => complain(args, .LoginRequired, "the server wants a user name and a password: give -u, and the password when asked or in BLOOD_RDP_PASSWORD"),
+            rdp.Error.Refused(refusal) => complain(args, .Unsupported, "the server refused: $refusal"),
+            rdp.Error.Truncated { at } => complain(args, .Other, "the server sent a PDU cut short at byte $at"),
+            rdp.Error.Malformed { part } => complain(args, .Other, "the server broke the protocol in $part"),
+            rdp.Error.Unsupported { part } => complain(args, .Unsupported, "the server needs an unsupported feature of $part"),
+            rdp.nla.Error.Denied(.WrongPassword) => complain(args, .WrongLogin, "wrong user name or password"),
+            rdp.nla.Error.Denied(.PasswordExpired) => complain(args, .PasswordExpired, "the password has expired and must be changed first"),
+            rdp.nla.Error.Denied(.Disabled) => complain(args, .AccountRefused, "the account is disabled"),
+            rdp.nla.Error.Denied(.LockedOut) => complain(args, .AccountRefused, "the account is locked"),
+            rdp.nla.Error.Denied(.Restricted) => complain(args, .AccountRefused, "the account may not log on to this computer"),
+            rdp.nla.Error.Denied(.Unexplained) => complain(args, .WrongLogin, "the server hung up during the login, which often means a wrong password"),
+            rdp.nla.Error.Denied(.Other { status }) => complain(args, .AccountRefused, "the server refused the login with status $status"),
+            rdp.nla.Error.Intercepted => complain(args, .Intercepted, "someone sits between you and the server: its key is not the one it logged in with"),
+            rdp.nla.Error.Tampered => complain(args, .Other, "the login was corrupted on the way"),
+            rdp.nla.Error.Unsupported => complain(args, .Unsupported, "the server only offers login methods that are not safe"),
+            rdp.window.Error.NoDisplay => complain(args, .Other, "cannot open a window"),
+            rdp.window.Error.Lost => complain(args, .Other, "the window was lost"),
+            rdp.codec.Error.Malformed => complain(args, .Other, "the server sent a broken picture"),
+            rdp.codec.Error.Unsupported => complain(args, .Other, "the server sent a picture in an unknown format"),
         }
     }
 }

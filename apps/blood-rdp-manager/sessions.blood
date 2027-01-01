@@ -5,11 +5,16 @@ namespace blood_rdp_manager
 /// What a session needs to start.
 @derive(Eq)
 pub struct Order {
+    /// What its window is called.
+    pub title: str
     pub address: Address
     pub account: Option<Account>
     pub size: Size
+    pub full_screen: bool = false
     /// Empty lets the computer ask for it on its own logon screen.
     pub password: str
+    /// The new certificate that the user agreed to. No other one will do.
+    pub accept: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -19,12 +24,23 @@ pub enum StartError {
     Failed { reason: str }
 }
 
-/// News of a session. After `Ended` or `Failed` it is gone.
+/// Why a session failed.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// There is no session program to run.
+    NoProgram
+    /// What the program itself says.
+    Session(rdp.report.Why)
+}
+
+/// News of a session. After anything but `Connected` it is gone.
 @derive(Eq, Show)
 pub enum News {
     Connected
     Ended
-    Failed { reason: str }
+    /// The computer shows another certificate than before, so the program stopped.
+    CertificateChanged { old: str, new: str }
+    Failed { reason: Reason, text: str }
 }
 
 @derive(Eq, Show)
@@ -33,22 +49,21 @@ pub struct Report { pub id: u64, pub news: News }
 pub service Sessions {
     /// Starts session `id`, which must not be running.
     fn start(id: u64, order: Order) fails { StartError }
+    /// Brings the window of session `id` to the front.
+    fn raise(id: u64)
     /// What happened since the last call. Never waits.
     fn poll() -> Vec<Report>
     /// Ends session `id`, if it is running, without a report.
     fn stop(id: u64)
 }
 
-/// Starts each line on stderr that explains why the program stops.
-priv const COMPLAINT: str = "blood-rdp: "
-
 priv struct Running {
     priv id: u64
     priv child: std.sys.IoChild
-    /// What it wrote to stderr after the last finished line.
+    /// What it wrote to stdout after the last finished line.
     priv unread: std.bytes.Bytes
-    /// The last problem it reported.
-    priv complaint: str
+    /// Why it is about to stop.
+    priv last: Option<rdp.report.Event>
 }
 
 /// Sessions as child processes. They outlive this program, as the windows they are.
@@ -61,11 +76,20 @@ pub layer Sessions.Live: Sessions needs { std.sys.Process, std.sys.Env, std.sys.
         let command = std.sys.command(program)
         command.args = session_args(order)
         command.env = .Some(session_env(order.password))
-        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true }
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true }
         let child = std.sys.spawn_io(command, options) catch {
             std.sys.IoError { kind, .. } => fail .Failed { reason: "cannot start $program: $kind" }
         }
-        running.with_mutex { mut all => all.push(Running { id, child, unread: std.bytes.Bytes.new(), complaint: "" }) }
+        running.with_mutex { mut all => all.push(Running { id, child, unread: std.bytes.Bytes.new(), last: .None }) }
+    }
+
+    fn raise(id: u64) {
+        running.with_mutex { mut all =>
+            if all.find_index(|one| one.id == id) is .Some(at) {
+                // A program that is just ending needs no window.
+                let _ = try all[at].child.write_some("raise\n")
+            }
+        }
     }
 
     fn poll() -> Vec<Report> {
@@ -119,7 +143,8 @@ priv fn session_program() -> Option<str> needs { std.sys.Process, std.sys.Env, s
 
 /// The command line for `order`. It never holds the password.
 priv fn session_args(order: Order) -> Vec<str> {
-    let args = [order.address.host.clone(), "--port", "${order.address.port}", "--size", order.size.text()]
+    let args = [order.address.host.clone(), "--managed", "--title", order.title.clone(), "--port", "${order.address.port}", "--size", order.size.text()]
+    if order.full_screen { args.push("--full-screen") }
     if order.account is .Some(account) {
         args.push("-u")
         args.push(account.user.clone())
@@ -127,6 +152,10 @@ priv fn session_args(order: Order) -> Vec<str> {
             args.push("-d")
             args.push(account.domain.clone())
         }
+    }
+    if order.accept is .Some(certificate) {
+        args.push("--replace-pin")
+        args.push(certificate.clone())
     }
     args
 }
@@ -140,26 +169,32 @@ priv fn session_env(password: str) -> Vec<str> needs { std.sys.Env } {
 
 /// Reads what the program wrote, without waiting. Returns whether it says that it connected.
 priv fn listen(mut one: Running) -> bool {
-    while (one.child.read_stderr_within(mut one.unread, 0) ?? 0) > 0 {}
+    while (one.child.read_stdout_within(mut one.unread, 0) ?? 0) > 0 {}
     let connected = false
     while std.bytes.find_byte_opt(one.unread.view_of(), '\n') is .Some(end) {
         let line = std.text.from_utf8_lossy(one.unread.view_of()[0..end])
         one.unread.consume(end + 1)
-        if line.starts_with("connected in ") { connected = true }
-        if line.starts_with(COMPLAINT) { one.complaint = line[COMPLAINT.len()..line.len()].clone() }
+        match rdp.report.Event.parse(line) {
+            .Some(.Connected) => connected = true,
+            .Some(event) => one.last = .Some(event.clone()),
+            .None => {}
+        }
     }
     connected
 }
 
 priv fn finish(move one: Running, exit: std.sys.Exit) -> News needs { std.sys.Process } {
-    let Running { child, complaint, .. } = move one
+    let Running { child, last, .. } = move one
     child.close_exit() catch { std.sys.IoError { .. } => exit } // the exit is known already
-    match exit {
-        .Code { code: 0 } => .Ended,
-        .Code { code } => .Failed { reason: if complaint.is_empty() { "blood-rdp stopped with status $code" } else { complaint } },
-        .Signal { number } => .Failed { reason: "blood-rdp was ended by signal $number" },
-        .Unknown => .Failed { reason: "blood-rdp stopped" },
+    let text = match (last, exit) {
+        (.Some(.CertificateChanged { old, new }), _) => return .CertificateChanged { old: old.clone(), new: new.clone() },
+        (.Some(.Failed { why, text }), _) => return .Failed { reason: .Session(why), text: text.clone() },
+        (_, .Code { code: 0 }) => return .Ended,
+        (_, .Code { code }) => "blood-rdp stopped with status $code",
+        (_, .Signal { number }) => "blood-rdp was ended by signal $number",
+        (_, .Unknown) => "blood-rdp stopped",
     }
+    .Failed { reason: .Session(.Other), text }
 }
 
 /// Drives the sessions of `Sessions.Memory`.
@@ -170,16 +205,17 @@ pub service SessionsControl {
     fn report(id: u64, move news: News)
     /// Makes the next `start` fail.
     fn refuse(move error: StartError)
+    fn raised() -> Vec<u64>
     fn stopped() -> Vec<u64>
 }
 
-priv struct Script { priv orders: Vec<Order>, priv news: Vec<Report>, priv refusal: Option<StartError>, priv stopped: Vec<u64> }
+priv struct Script { priv orders: Vec<Order>, priv news: Vec<Report>, priv refusal: Option<StartError>, priv raised: Vec<u64>, priv stopped: Vec<u64> }
 
 priv fn drop_script(move script: Shared<Mutex<Script>>) { script.release_mutex() }
 
 /// Sessions that exist only in a test.
 pub layer Sessions.Memory: Sessions, SessionsControl {
-    let script: Shared<Mutex<Script>> = Shared.new_mutex(Script { orders: [], news: [], refusal: .None, stopped: [] })
+    let script: Shared<Mutex<Script>> = Shared.new_mutex(Script { orders: [], news: [], refusal: .None, raised: [], stopped: [] })
     defer drop_script(move script)
 
     fn start(id: u64, order: Order) fails { StartError } {
@@ -189,9 +225,11 @@ pub layer Sessions.Memory: Sessions, SessionsControl {
         }
     }
     fn poll() -> Vec<Report> { script.with_mutex { mut s => std.mem.replace(mut s.news, []) } }
+    fn raise(id: u64) { script.with_mutex { mut s => s.raised.push(id) } }
     fn stop(id: u64) { script.with_mutex { mut s => s.stopped.push(id) } }
     fn orders() -> Vec<Order> { script.with_mutex { mut s => s.orders.clone() } }
     fn report(id: u64, move news: News) { script.with_mutex { mut s => s.news.push(Report { id, news }) } }
     fn refuse(move error: StartError) { script.with_mutex { mut s => s.refusal = .Some(error) } }
+    fn raised() -> Vec<u64> { script.with_mutex { mut s => s.raised.clone() } }
     fn stopped() -> Vec<u64> { script.with_mutex { mut s => s.stopped.clone() } }
 }

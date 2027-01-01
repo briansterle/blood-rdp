@@ -1,0 +1,45 @@
+/// The lines that `blood-rdp --managed` writes to stdout, and the program that started it reads.
+/// Each is one event as a JSON object.
+namespace rdp.report
+
+/// Why there is no session, or no longer one.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Why {
+    /// No such host, or nothing answers at the port.
+    Unreachable
+    /// The server went silent while connecting.
+    TimedOut
+    /// The server or the network ended the connection.
+    Lost
+    /// No agreement on encryption.
+    Insecure
+    /// The other end is not the one that knows the password.
+    Intercepted
+    LoginRequired
+    WrongLogin
+    PasswordExpired
+    /// The account exists, but may not log on now or here.
+    AccountRefused
+    /// The server insists on something this client does not do.
+    Unsupported
+    /// Anything else. Only the text says more.
+    Other
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "event", rename_all: "kebab-case")
+pub enum Event {
+    /// The session runs, and its window is about to open.
+    Connected
+    /// The certificate is not the one from earlier visits, so nothing secret was sent. Both are SHA-256 in hex.
+    CertificateChanged { old: str, new: str }
+    /// `text` is for people.
+    Failed { why: Why, text: str }
+}
+
+/// The event as a line, without its end.
+pub fn Event.line(event: Event) -> str { std.json.encode(event) }
+
+/// The event in `line`, or `.None` if it holds something else.
+pub fn Event.parse(line: str) -> Option<Event> { try std.json.decode<Event>(line) }

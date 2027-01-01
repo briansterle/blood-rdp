@@ -78,6 +78,8 @@ priv fn three() -> State {
     State.open(.Ready(Library { computers: [named("Zebra", true), named("Apple"), named("Mango", false, "Work")] }), Machine { folder: FOLDER })
 }
 
+priv fn unreachable(host: str) -> News { .Failed { reason: .Session(.Unreachable), text: "cannot reach $host" } }
+
 priv fn saved() -> Library needs { std.sys.Fs } {
     if (try open_library(FOLDER)) is .Ok(.Ready(library)) { library } else { Library {} }
 }
@@ -118,8 +120,9 @@ test "an edit keeps what the form does not show" {
         d.send(.Edit { id: 1 })
         d.send(.Type { field: .Name, text: "Yak" })
         d.send(.SetSize(.Some(Size { width: 1920, height: 1080 })))
+        d.send(.SetFullScreen(true))
         d.click(SUBMIT_ID)
-        let expected = Computer { name: "Yak", size: .Some(Size { width: 1920, height: 1080 }), last_connected: .Some(7), ..named("Zebra", true) }
+        let expected = Computer { name: "Yak", size: .Some(Size { width: 1920, height: 1080 }), full_screen: true, last_connected: .Some(7), ..named("Zebra", true) }
         assert saved().computers[0] == expected
     }
 }
@@ -192,7 +195,7 @@ test "a connection asks for the password, hands it over once, and marks the card
         d.input(.Focus { id: PASSWORD_ID })
         d.key(.Enter)
         assert d.state.devices[1].phase is .Connecting && d.state.sheet is .None
-        assert SessionsControl.orders() == [Order { address: Address { host: "apple.example" }, account: .Some(Account { user: "ana" }), size: Size { width: 1280, height: 720 }, password: "hunter2" }]
+        assert SessionsControl.orders() == [Order { title: "Apple", address: Address { host: "apple.example" }, account: .Some(Account { user: "ana" }), size: Size { width: 1280, height: 720 }, password: "hunter2" }]
         assert saved().computers[1].account == .Some(Account { user: "ana" })
         assert !std.sys.Fs.read_text("$FOLDER/computers.json")?.contains("hunter2")
 
@@ -200,7 +203,7 @@ test "a connection asks for the password, hands it over once, and marks the card
         d.send(.Poll)
         assert d.state.devices[1].phase is .Connected && saved().computers[1].last_connected is .Some(_)
         d.click(card_id(0, 2).child("card").child("front").child("name")) // it runs already
-        assert SessionsControl.orders().len() == 1 && d.state.sheet is .None
+        assert SessionsControl.orders().len() == 1 && SessionsControl.raised() == [2u64] && d.state.sheet is .None
         d.send(.Disconnect { id: 2 })
         assert d.state.devices[1].phase is .Idle && SessionsControl.stopped() == [2u64]
     }
@@ -214,8 +217,8 @@ test "failures say what to do, one after the other, and can be tried again" {
             d.key(.Enter)
         }
         d.send(.OpenMenu { kind: .Sort, at: .None })
-        SessionsControl.report(1, .Failed { reason: "cannot reach zebra.example" })
-        SessionsControl.report(2, .Failed { reason: "cannot reach apple.example" })
+        SessionsControl.report(1, unreachable("zebra.example"))
+        SessionsControl.report(2, unreachable("apple.example"))
         d.send(.Poll)
         assert d.state.sheet is .Some(.Problem(problem)) && problem.id == 1
         assert d.state.menu is .None && d.state.devices[0].phase is .Idle
@@ -239,7 +242,7 @@ test "enter presses the button with the focus, and the default one from anywhere
 
         d.send(.Connect { id: 1 })
         d.key(.Enter)
-        SessionsControl.report(1, .Failed { reason: "cannot reach zebra.example" })
+        SessionsControl.report(1, unreachable("zebra.example"))
         d.send(.Poll)
         d.input(.Focus { id: PANEL_ID.child("buttons").child("extra") })
         d.key(.Enter)
@@ -294,6 +297,49 @@ test "a menu fills a field of the form, and its keys do not reach the form" {
     }
 }
 
+test "a changed certificate is the user's choice, and no is the default" {
+    provide { Pretend } {
+        let d = Desk.open(three())
+        d.send(.Connect { id: 1 })
+        d.write("ana")
+        d.key(.Tab)
+        d.write("hunter2")
+        d.key(.Enter)
+        SessionsControl.report(1, .CertificateChanged { old: "aa", new: "bb" })
+        d.send(.Poll)
+        assert d.state.sheet is .Some(.Doubt(doubt)) && doubt.old == "aa" && doubt.new == "bb"
+        d.key(.Enter)
+        assert d.state.sheet is .None && d.state.devices[0].phase is .Idle && SessionsControl.orders().len() == 1
+
+        d.send(.Connect { id: 1 })
+        d.key(.Enter)
+        SessionsControl.report(1, .CertificateChanged { old: "aa", new: "bb" })
+        d.send(.Poll)
+        d.input(.Focus { id: PANEL_ID.child("buttons").child("extra") })
+        d.key(.Enter)
+        let orders = SessionsControl.orders()
+        // The same login again, for this certificate only.
+        assert orders.len() == 3 && orders[1].accept is .None && orders[2] == Order { accept: .Some("bb"), ..orders[1].clone() }
+        assert d.state.sheet is .None && d.state.devices[0].phase is .Connecting
+        SessionsControl.report(1, .Connected)
+        d.send(.Poll)
+        assert d.state.attempts.is_empty() // and with them the password
+    }
+}
+
+test "a refused login asks again with the name that was typed" {
+    provide { Pretend } {
+        let d = Desk.open(three())
+        d.send(.Connect { id: 1 })
+        d.write("ana")
+        d.key(.Enter)
+        SessionsControl.report(1, .Failed { reason: .Session(.WrongLogin), text: "" })
+        d.send(.Poll)
+        d.key(.Enter)
+        assert d.state.sheet is .Some(.Logon(logon)) && logon.user == "ana" && d.scene.focused() == PASSWORD_ID
+    }
+}
+
 test "a missing session program is an error the user can fix" {
     provide { Pretend } {
         let d = Desk.open(three())
@@ -321,7 +367,7 @@ test "a vault keeps the password for one address and account, and drops it with 
         assert d.state.sheet is .None && SessionsControl.orders()[1].password == "hunter2"
 
         // The PC has a new password by now, so the saved one must not be tried for ever.
-        SessionsControl.report(1, .Failed { reason: "wrong user name or password" })
+        SessionsControl.report(1, .Failed { reason: .Session(.WrongLogin), text: "wrong user name or password" })
         d.send(.Poll)
         d.key(.Enter)
         assert d.state.sheet is .Some(.Logon(logon)) && logon.user == "ana" && SessionsControl.orders().len() == 2

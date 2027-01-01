@@ -92,13 +92,18 @@ pub fn State.items(s: State, kind: MenuKind) -> Vec<Item> {
 
 priv fn device_items(d: Device) -> Vec<Item> {
     let id = d.id
-    [
-        if d.phase is .Idle { Item { label: "Connect", msg: .Connect { id } } } else { Item { label: "Disconnect", msg: .Disconnect { id } } },
+    let items = match d.phase {
+        .Idle => [Item { label: "Connect", msg: .Connect { id } }],
+        .Connecting => [Item { label: "Stop Connecting", msg: .Disconnect { id } }],
+        .Connected => [Item { label: "Show Window", msg: .Connect { id } }, Item { label: "Disconnect", msg: .Disconnect { id } }],
+    }
+    for item in [
         Item { label: "Edit…", msg: .Edit { id }, shortcut: chord("E"), line: true },
         Item { label: "Duplicate", msg: .Duplicate { id }, shortcut: chord("D") },
         Item { label: if d.pc.favorite { "Remove from Favorites" } else { "Add to Favorites" }, msg: .ToggleFavorite { id }, shortcut: chord("T") },
         Item { label: "Delete…", msg: .Remove { id }, enabled: d.phase is .Idle, line: true },
-    ]
+    ] { items.push(item.clone()) }
+    items
 }
 
 /// Rows that fill `field` with one of `texts`, after one that empties it.

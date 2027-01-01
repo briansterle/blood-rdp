@@ -1,0 +1,6 @@
+/// `rdp.report`: what `blood-rdp` tells a program that started it.
+Package {
+    name: "rdp.report"
+    caps: []
+    test_caps: []
+}

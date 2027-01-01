@@ -31,13 +31,18 @@ bench/bench.py compares clients and servers over emulated links. Run it with
 Client
 ------
 
-    blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--no-sound]
+    blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--full-screen]
+              [--no-sound]
 
 The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
 password it logs in with network level authentication, without one over plain TLS,
 where some servers ask on their own screen. It remembers the certificate of each
-server on the first connection and refuses to connect if it changes. The
-certificates are kept in ~/.config/blood-rdp/known_hosts.
+server on the first connection and refuses to connect if it changes, unless
+--replace-pin names the new one. The certificates are kept in
+~/.config/blood-rdp/known_hosts.
+
+Ctrl+Alt+Enter enters and leaves full screen. There, all other keys go to the
+server, also those that your own desktop would act on, such as Alt+Tab.
 
 If the network fails, the window stays, with a darker picture, and the client
 connects again until you close it. A gap of some seconds does not end the session

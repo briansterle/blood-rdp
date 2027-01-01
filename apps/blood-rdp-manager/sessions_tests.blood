@@ -11,10 +11,13 @@ priv fn play(script: str, move password: str, secs: u64) -> Vec<Report> needs { 
     std.sys.Env.Test.set("PATH", "${folder.path()}:/usr/bin:/bin")
     let reports: Vec<Report> = []
     provide { Sessions.Live } {
-        Sessions.start(7, Order { address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: Size { width: 800, height: 600 }, password })?
+        Sessions.start(7, Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: Size { width: 800, height: 600 }, full_screen: true, password, accept: .Some("bb") })?
         let timer = std.time.Timer.start()
         while timer.elapsed_ms() < secs * 1000 {
-            for report in Sessions.poll() { reports.push(report.clone()) }
+            for report in Sessions.poll() {
+                if report.news is .Connected { Sessions.raise(7) }
+                reports.push(report.clone())
+            }
             if reports.len() > 0 && !(reports[reports.len() - 1].news is .Connected) { break }
             std.sys.Clock.sleep(std.time.millis(10))
         }
@@ -23,34 +26,51 @@ priv fn play(script: str, move password: str, secs: u64) -> Vec<Report> needs { 
     reports
 }
 
+/// A shell command that writes `event` as the real program does.
+priv fn say(event: rdp.report.Event) -> str { "echo '${event.line()}'" }
+
+/// A shell command that fails with what the shell makes of `text`.
+priv fn fail_with(text: str) -> str { "echo \"{\\\"event\\\":\\\"failed\\\",\\\"why\\\":\\\"other\\\",\\\"text\\\":\\\"$text\\\"}\"; exit 1" }
+
+priv fn failed(text: str, why: rdp.report.Why = .Other) -> Report { Report { id: 7, news: .Failed { reason: .Session(why), text: text.clone() } } }
+
 test "a session reports when it connects and when it ends" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
-        let reports = play("echo 'connected in 12 ms, 800x600' >&2; sleep 0.1; exit 0", "", 10)?
+        let reports = play("${say(.Connected)}; sleep 0.1; exit 0", "", 10)?
         assert reports == [Report { id: 7, news: .Connected }, Report { id: 7, news: .Ended }]
     }
 }
 
 test "a failed session gives the program's own reason" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
-        assert play("echo 'some warning' >&2; echo 'blood-rdp: cannot reach build' >&2; exit 1", "", 10)? == [Report { id: 7, news: .Failed { reason: "cannot reach build" } }]
-        assert play("exit 3", "", 10)? == [Report { id: 7, news: .Failed { reason: "blood-rdp stopped with status 3" } }]
+        let unreachable = rdp.report.Event.Failed { why: .Unreachable, text: "cannot reach build" }
+        assert play("echo; echo something else; ${say(unreachable)}; exit 1", "", 10)? == [failed("cannot reach build", .Unreachable)]
+        assert play("${say(.CertificateChanged { old: "aa", new: "bb" })}; exit 1", "", 10)? == [Report { id: 7, news: .CertificateChanged { old: "aa", new: "bb" } }]
+        assert play("exit 3", "", 10)? == [failed("blood-rdp stopped with status 3")]
+    }
+}
+
+test "a running session is asked to show its window" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let reports = play("${say(.Connected)}; read line; ${fail_with("$$line")}", "", 10)?
+        assert reports == [Report { id: 7, news: .Connected }, failed("raise")]
     }
 }
 
 test "the password is in the child's environment and not on its command line" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         std.sys.Env.Test.set("BLOOD_RDP_PASSWORD", "stale")
-        let reports = play("echo \"blood-rdp: $$* | $$BLOOD_RDP_PASSWORD\" >&2; exit 1", "s3cret =$$", 10)?
-        assert reports == [Report { id: 7, news: .Failed { reason: "build --port 3390 --size 800x600 -u ana -d CORP | s3cret =$$" } }]
-        let without = play("echo \"blood-rdp: $${BLOOD_RDP_PASSWORD-none}\" >&2; exit 1", "", 10)?
-        assert without == [Report { id: 7, news: .Failed { reason: "none" } }]
+        let reports = play(fail_with("$$* | $$BLOOD_RDP_PASSWORD"), "s3cret =$$", 10)?
+        assert reports == [failed("build --managed --title Build box --port 3390 --size 800x600 --full-screen -u ana -d CORP --replace-pin bb | s3cret =$$")]
+        let without = play(fail_with("$${BLOOD_RDP_PASSWORD-none}"), "", 10)?
+        assert without == [failed("none")]
     }
 }
 
 test "a missing session program is its own error" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, Sessions.Live } {
         std.sys.Env.Test.set("PATH", "/nowhere")
-        let order = Order { address: Address { host: "build" }, account: .None, size: Size { width: 800, height: 600 }, password: "" }
+        let order = Order { title: "Build box", address: Address { host: "build" }, account: .None, size: Size { width: 800, height: 600 }, password: "" }
         assert (try Sessions.start(1, order)) is .Err(.NoProgram)
     }
 }

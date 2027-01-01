@@ -35,6 +35,7 @@ priv fn Sheet.device(sheet: Sheet) -> Option<u64> {
         .Logon(logon) => .Some(logon.id),
         .Remove { id } => .Some(id),
         .Problem(problem) => .Some(problem.id),
+        .Doubt(doubt) => .Some(doubt.id),
     }
 }
 
@@ -55,6 +56,7 @@ priv fn change(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Connect { id } => connect(mut s, id, mut cmds),
         .Disconnect { id } => if s.find(id) is .Some(at) && !(s.devices[at].phase is .Idle) {
             s.devices[at].phase = .Idle
+            let _ = s.attempt(id)
             s.todo.push(.Stop { id })
         },
         .Add => s.ask(.Editor(Editor {}), mut cmds),
@@ -89,8 +91,17 @@ priv fn change(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.search = text.clone()
             if s.page is .Settings { s.page = .Devices }
         }
-        .Type { .. } | .TypePassword(_) | .ShowTab(_) | .SetSize(_) | .SetRemember(_) => if s.sheet.take() is .Some(sheet) {
+        .Type { .. } | .TypePassword(_) | .ShowTab(_) | .SetSize(_) | .SetFullScreen(_) | .SetRemember(_) => if s.sheet.take() is .Some(sheet) {
             s.sheet = .Some(fill(move sheet, msg))
+        },
+        .Trust => if s.sheet.take() is .Some(sheet) {
+            match move sheet {
+                .Doubt(doubt) => if s.find(doubt.id) is .Some(at) {
+                    launch(mut s, at, Order { accept: .Some(doubt.new), ..doubt.order })
+                },
+                other => s.sheet = .Some(other),
+            }
+            next_news(mut s)
         },
         .Submit => submit(mut s, mut cmds),
         .Dismiss => close_sheet(mut s),
@@ -125,27 +136,27 @@ priv fn State.save(mut s: State) {
     s.todo.push(.Save(Library { computers: [d.pc.clone() for d in s.devices], settings: s.settings }))
 }
 
-/// Opens a dialog with the cursor in its first empty field. A failure on the screen waits again.
+/// Opens a dialog with the cursor in its first empty field. News on the screen waits again.
 priv fn State.ask(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
-    if s.sheet.take() is .Some(.Problem(problem)) { s.problems.push(problem) }
+    if s.sheet.take() is .Some(open) && (open is .Problem(_) || open is .Doubt(_)) { s.waiting.push(open) }
     match sheet {
         .Editor(_) => cmds.focus(HOST_ID),
         .Logon(logon) => cmds.focus(if logon.user.is_empty() { USER_ID } else { PASSWORD_ID }),
-        .Remove { .. } | .Problem(_) => cmds.focus(SUBMIT_ID),
+        .Remove { .. } | .Problem(_) | .Doubt(_) => cmds.focus(SUBMIT_ID),
     }
     s.sheet = .Some(sheet)
 }
 
 priv fn close_sheet(mut s: State) {
     s.sheet = .None
-    next_problem(mut s)
+    next_news(mut s)
 }
 
-/// Shows the failure that waited longest, unless another dialog is open. An open menu belongs to
+/// Shows the news that waited longest, unless another dialog is open. An open menu belongs to
 /// what the dialog covers, so it closes.
-priv fn next_problem(mut s: State) {
-    if s.sheet is .None && s.problems.try_remove(0) is .Some(problem) {
-        s.sheet = .Some(.Problem(problem))
+priv fn next_news(mut s: State) {
+    if s.sheet is .None && s.waiting.try_remove(0) is .Some(news) {
+        s.sheet = .Some(news)
         s.menu = .None
     }
 }
@@ -156,7 +167,14 @@ pub fn vault_key(address: Address, account: Account) -> str { "${account.text()}
 
 priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
     let .Some(at) = s.find(id) else { return }
-    if !(s.devices[at].phase is .Idle) { return }
+    match s.devices[at].phase {
+        .Idle => {}
+        .Connecting => return,
+        .Connected => {
+            s.todo.push(.Raise { id })
+            return
+        }
+    }
     let pc = s.devices[at].pc
     match pc.account {
         .Some(account) if s.machine.vault => s.todo.push(.FindPassword { id, key: vault_key(pc.address, account) }),
@@ -167,13 +185,28 @@ priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
 priv fn start(mut s: State, at: u64, move account: Option<Account>, move password: str) {
     let d = s.devices[at].clone()
     if !(d.phase is .Idle) { return }
+    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, account, size: d.pc.size ?? s.settings.size, full_screen: d.pc.full_screen, password })
+}
+
+priv fn launch(mut s: State, at: u64, move order: Order) {
+    let id = s.devices[at].id
     s.devices[at].phase = .Connecting
-    s.todo.push(.Start { id: d.id, order: Order { address: d.pc.address, account, size: d.pc.size ?? s.settings.size, password } })
+    s.attempts.push(Attempt { id, order: order.clone() })
+    s.todo.push(.Start { id, order })
+}
+
+/// What session `id` was started with, which is then forgotten: it holds a password.
+priv fn State.attempt(mut s: State, id: u64) -> Option<Order> {
+    let .Some(at) = s.attempts.find_index(|one| one.id == id) else { return .None }
+    let .Some(one) = s.attempts.try_remove(at) else { return .None }
+    .Some(one.order)
 }
 
 priv fn hear(mut s: State, report: Report) {
     let .Some(at) = s.find(report.id) else { return }
     if s.devices[at].phase is .Idle { return } // the user ended it first
+    let id = report.id
+    let order = s.attempt(id)
     match report.news {
         .Connected => {
             s.devices[at].phase = .Connected
@@ -181,10 +214,15 @@ priv fn hear(mut s: State, report: Report) {
             s.save()
         }
         .Ended => s.devices[at].phase = .Idle,
-        .Failed { reason } => {
+        .Failed { reason, text } => {
             s.devices[at].phase = .Idle
-            s.problems.push(Problem { id: report.id, reason: reason.clone() })
-            next_problem(mut s)
+            s.waiting.push(.Problem(Problem { id, reason, text: text.clone(), account: if order is .Some(tried) { tried.account.clone() } else { .None } }))
+            next_news(mut s)
+        }
+        .CertificateChanged { old, new } => {
+            s.devices[at].phase = .Idle
+            if move order is .Some(tried) { s.waiting.push(.Doubt(Doubt { id, order: tried, old: old.clone(), new: new.clone() })) }
+            next_news(mut s)
         }
     }
 }
@@ -201,6 +239,7 @@ priv fn fill(move sheet: Sheet, msg: Msg) -> Sheet {
                 .TypePassword(change) => editor.password.edit(change),
                 .ShowTab(tab) => editor.tab = tab,
                 .SetSize(size) => editor.size = size,
+                .SetFullScreen(full_screen) => editor.full_screen = full_screen,
                 _ => {}
             }
             .Editor(editor)
@@ -248,12 +287,14 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
         .Some(.Problem(problem)) => {
             s.sheet = .None
             if s.find(problem.id) is .Some(at) && advise(s.devices[at].pc, problem.reason).login {
-                s.ask(.Logon(Logon.of(s.devices[at])), mut cmds)
+                let logon = Logon.of(s.devices[at])
+                s.ask(.Logon(if problem.account is .Some(tried) { Logon { user: tried.text(), ..logon } } else { logon }), mut cmds)
             } else {
                 connect(mut s, problem.id, mut cmds)
             }
-            next_problem(mut s)
+            next_news(mut s)
         }
+        .Some(.Doubt(_)) => close_sheet(mut s), // `.Trust` is the other button
     }
 }
 
@@ -289,13 +330,14 @@ pub fn Editor.of(d: Device) -> Editor {
         name: d.pc.name.clone()
         group: d.pc.group.clone()
         size: d.pc.size
+        full_screen: d.pc.full_screen
     }
 }
 
 /// The computer that the form describes, or `.None` while the address is not usable.
 pub fn Editor.ready(e: Editor) -> Option<Computer> {
     let address = Address.parse(e.host) catch { BadAddress {} => return .None }
-    .Some(Computer { address, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size })
+    .Some(Computer { address, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size, full_screen: e.full_screen })
 }
 
 pub fn Logon.of(d: Device) -> Logon {

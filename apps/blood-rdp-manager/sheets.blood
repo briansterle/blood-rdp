@@ -16,7 +16,7 @@ priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.32)) })
     v.stack("sheet", ui.Box { style: scrim, ..ui.Box.fill() }) { mut v =>
         v.col("center", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
-            let width = match sheet { .Editor(_) | .Logon(_) => SHEET_W, _ => 420.0 }
+            let width = match sheet { .Editor(_) | .Logon(_) | .Doubt(_) => SHEET_W, _ => 420.0 }
             let style = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(c.panel), radius: 11.0, border_w: 1.0, border: .Some(c.field_line)
                 pad: ui.Insets.all(20.0), shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.35
@@ -30,6 +30,7 @@ priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
                     .Logon(logon) => logon_form(mut v, s, logon, skin),
                     .Remove { id } => remove_question(mut v, s, id, skin),
                     .Problem(problem) => problem_report(mut v, s, problem, skin),
+                    .Doubt(doubt) => certificate_question(mut v, s, doubt, skin),
                 }
             }
         }
@@ -45,16 +46,19 @@ priv fn heading_and_text(mut v: ui.View<Msg>, title: str, text: str, skin: Skin)
     v.text("text", text, plain)
 }
 
-/// The buttons of a dialog, with the default one last. `extra` goes to the left.
-priv fn buttons(mut v: ui.View<Msg>, submit: str, enabled: bool, skin: Skin, extra: || -> Option<(str, Msg)>) {
+/// The buttons of a dialog, with the default one last. `extra` goes to the left. Without `cancel`
+/// the default button only closes the dialog.
+priv fn buttons(mut v: ui.View<Msg>, submit: str, enabled: bool, skin: Skin, cancel: bool = true, extra: || -> Option<(str, Msg)>) {
     v.row("buttons", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         if extra() is .Some((label, msg)) {
             push(mut v, "extra", label, .Plain, true, skin, msg.clone())
             v.on_key(.Enter, ui.Mods {}, msg)
         }
         v.spacer("rest", .Fill, pt(1.0))
-        push(mut v, "cancel", "Cancel", .Plain, true, skin, .Dismiss)
-        v.on_key(.Enter, ui.Mods {}, .Dismiss)
+        if cancel {
+            push(mut v, "cancel", "Cancel", .Plain, true, skin, .Dismiss)
+            v.on_key(.Enter, ui.Mods {}, .Dismiss)
+        }
         push(mut v, "submit", submit, .Default, enabled, skin, .Submit)
     }
 }
@@ -97,9 +101,17 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
                     form_row(mut v, "name", "Friendly name", skin) { mut v => entry(mut v, Blank { field: .Name, label: "Friendly name", hint: "Optional", value: e.name.clone() }, skin) }
                     form_row(mut v, "group", "Group", skin) { mut v => combo(mut v, Blank { field: .Group, label: "Group", hint: "Saved Devices", value: e.group.clone() }, .Group, s.groups().len(), skin) }
                 }
-                .Display => form_row(mut v, "size", "Resolution", skin) { mut v =>
-                    pop_up(mut v, "input", "Resolution", if e.size is .Some(size) { size_label(size) } else { "Default (${size_label(s.settings.size)})" }, .Size, skin)
-                },
+                .Display => {
+                    form_row(mut v, "size", "Resolution", skin) { mut v =>
+                        pop_up(mut v, "input", "Resolution", if e.size is .Some(size) { size_label(size) } else { "Default (${size_label(s.settings.size)})" }, .Size, skin)
+                    }
+                    v.col("full", ui.Box { pad: ui.Insets { left: FORM_LABEL_W + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        tick(mut v, "screen", "Start in full screen", e.full_screen, skin, .SetFullScreen(!e.full_screen))
+                        v.row("hint", ui.Box { pad: ui.Insets { left: 25.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            words(mut v, "text", "Ctrl+Alt+Enter leaves it and comes back.", 11.5, ui.FACE_REGULAR, c.soft)
+                        }
+                    }
+                }
             }
         }
     }
@@ -131,9 +143,39 @@ priv fn problem_report(mut v: ui.View<Msg>, s: State, problem: Problem, skin: Sk
     let .Some(at) = s.find(problem.id) else { return }
     let advice = advise(s.devices[at].pc, problem.reason)
     heading_and_text(mut v, advice.title, advice.text, skin)
-    let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(skin.colors.soft) })
-    v.text("reason", "Details: ${problem.reason}", small)
+    // The program's own words about a login speak of its command line.
+    if !advice.login && !problem.text.is_empty() {
+        let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(skin.colors.soft) })
+        v.text("reason", "Details: ${problem.text}", small)
+    }
     buttons(mut v, "Try Again", true, skin) { .Some(("Edit PC…", .Edit { id: problem.id })) }
+}
+
+priv fn certificate_question(mut v: ui.View<Msg>, s: State, doubt: Doubt, skin: Skin) {
+    let .Some(at) = s.find(doubt.id) else { return }
+    heading_and_text(mut v, "The identity of ${s.devices[at].pc.title()} has changed", "Its certificate is not the one from your earlier visits. That is normal after the PC was set up again or got a new certificate. Otherwise another machine may be answering in its place, to read your password and what you do. Nothing has been sent yet.", skin)
+    v.spacer("gap", .Fill, pt(2.0))
+    fingerprint(mut v, "old", "Known certificate (SHA-256)", doubt.old, skin)
+    fingerprint(mut v, "new", "Certificate shown now", doubt.new, skin)
+    buttons(mut v, "Do Not Connect", true, skin, false) { .Some(("Trust and Connect", .Trust)) }
+}
+
+/// A fingerprint in groups that the eye can compare.
+priv fn fingerprint(mut v: ui.View<Msg>, key: str, label: str, hex: str, skin: Skin) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        line(mut v, "label", label, 11.5, ui.FACE_REGULAR, skin.colors.soft)
+        line(mut v, "hex", grouped(hex), 12.0, ui.FACE_MONO, skin.colors.text)
+    }
+}
+
+/// `hex` in two lines of eight groups.
+pub fn grouped(hex: str) -> str {
+    let out = ""
+    for i in 0..hex.len() {
+        if i > 0 && i % 32 == 0 { out.push("\n") } else if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(hex[i..i + 1])
+    }
+    out
 }
 
 priv const ROW_H: f32 = 24.0

@@ -1,0 +1,24 @@
+namespace rdp.report
+
+test "the lines have the form that the README promises" {
+    assert Event.Connected.line() == r#"{"event":"connected"}"#
+    assert Event.CertificateChanged { old: "aa", new: "bb" }.line() == r#"{"event":"certificate-changed","old":"aa","new":"bb"}"#
+    assert Event.Failed { why: .TimedOut, text: "no answer" }.line() == r#"{"event":"failed","why":"timed-out","text":"no answer"}"#
+}
+
+test "every event survives the way through a line" {
+    let whys: [Why; 11] = [.Unreachable, .TimedOut, .Lost, .Insecure, .Intercepted, .LoginRequired, .WrongLogin, .PasswordExpired, .AccountRefused, .Unsupported, .Other]
+    let events = [Event.Failed { why, text: "a \"name\"\nwith\\all" } for why in whys]
+    events.push(.Connected)
+    events.push(.CertificateChanged { old: "aa", new: "bb" })
+    for event in events {
+        assert !event.line().contains("\n")
+        assert Event.parse(event.line()) == .Some(event.clone())
+    }
+}
+
+test "other lines are no events" {
+    for line in ["", "connected", "{}", r#"{"event":"exploded"}"#, r#"{"event":"failed","why":"bored","text":""}"#, r#"{"event":"connected"} x"#] {
+        assert Event.parse(line) is .None
+    }
+}

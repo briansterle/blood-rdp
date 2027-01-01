@@ -27,6 +27,7 @@ pub struct Editor {
     pub name: str = ""
     pub group: str = ""
     pub size: Option<Size> = .None
+    pub full_screen: bool = false
 }
 
 /// The question for a user name and password before a session starts.
@@ -35,7 +36,22 @@ pub struct Logon { pub id: u64, pub user: str, pub password: Secret = Secret {},
 
 /// A session that failed.
 @derive(Eq, Show)
-pub struct Problem { pub id: u64, pub reason: str }
+pub struct Problem {
+    pub id: u64
+    pub reason: Reason
+    /// What the session program said about it.
+    pub text: str
+    /// Who tried to log on.
+    pub account: Option<Account>
+}
+
+/// The question whether a computer may have a new certificate. `order` starts the session again.
+@derive(Eq)
+pub struct Doubt { pub id: u64, pub order: Order, pub old: str, pub new: str }
+
+/// A session that is connecting, and what it was started with.
+@derive(Eq)
+pub struct Attempt { pub id: u64, pub order: Order }
 
 /// The dialog in front of the window.
 @derive(Eq)
@@ -44,6 +60,7 @@ pub enum Sheet {
     Logon(Logon)
     Remove { id: u64 }
     Problem(Problem)
+    Doubt(Doubt)
 }
 
 @derive(Copy, Eq, Show)
@@ -87,8 +104,9 @@ pub struct State {
     /// The groups whose cards are hidden.
     pub folded: Vec<str> = []
     pub sheet: Option<Sheet> = .None
-    /// Failures that wait for the open dialog to close.
-    pub problems: Vec<Problem> = []
+    /// What sessions brought up while another dialog was open.
+    pub waiting: Vec<Sheet> = []
+    pub attempts: Vec<Attempt> = []
     pub menu: Option<Menu> = .None
     /// Trouble with the saved list, shown until the user closes it.
     pub notice: str = ""
@@ -108,6 +126,7 @@ pub enum Effect {
     KeepPassword { key: str, password: str }
     ForgetPassword { key: str }
     Start { id: u64, order: Order }
+    Raise { id: u64 }
     Stop { id: u64 }
     /// Looks at the clock and the running sessions.
     Poll
@@ -126,6 +145,7 @@ pub enum Msg {
     Fold(str)
     CloseNotice
 
+    /// Starts a session, or shows the one that runs.
     Connect { id: u64 }
     Disconnect { id: u64 }
     Edit { id: u64 }
@@ -145,7 +165,10 @@ pub enum Msg {
     TypePassword(ui.FieldChange)
     ShowTab(Tab)
     SetSize(Option<Size>)
+    SetFullScreen(bool)
     SetRemember(bool)
+    /// Accepts the new certificate that the open dialog shows.
+    Trust
     Submit
     Dismiss
 

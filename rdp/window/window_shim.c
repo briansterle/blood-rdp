@@ -31,12 +31,13 @@ typedef struct rw_window {
     /* Lines scaled to the width of `place`, and for each pixel there what it is made of. */
     uint32_t *lines;
     struct source *columns;
-    uint32_t socket_event;
+    uint32_t socket_event, raise_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
     int wake[2];         /* a pipe that tells it of a change */
     SDL_AtomicInt fd;    /* the session's socket */
+    int orders;          /* where each line asks for the window to come to the front, or -1 */
     char *clip;
     size_t clip_len;
 } rw_window;
@@ -75,26 +76,39 @@ WIDE static void mix_lines(uint32_t *to, const uint32_t *a, const uint32_t *b, u
     for (int i = 0; i < n; i++) to[i] = mix(a[i], b[i], share);
 }
 
+static void push(uint32_t type) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = type;
+    SDL_PushEvent(&e);
+}
+
 static int SDLCALL watch(void *data) {
     rw_window *w = data;
     for (;;) {
         int wants = SDL_GetAtomicInt(&w->wants);
         if (wants & WANT_END) return 0;
-        struct pollfd p[2] = {{.fd = w->wake[0], .events = POLLIN}, {.fd = wants ? SDL_GetAtomicInt(&w->fd) : -1}};
+        struct pollfd p[3] = {{.fd = w->wake[0], .events = POLLIN},
+                              {.fd = wants ? SDL_GetAtomicInt(&w->fd) : -1},
+                              {.fd = w->orders, .events = POLLIN}};
         if (wants & WANT_DATA) p[1].events |= POLLIN;
         if (wants & WANT_ROOM) p[1].events |= POLLOUT;
-        if (poll(p, 2, -1) < 0) continue;
+        if (poll(p, 3, -1) < 0) continue;
         if (p[0].revents) {
             char old[64];
             while (read(w->wake[0], old, sizeof old) > 0) {}
             continue;
         }
+        if (p[2].revents) {
+            char text[64];
+            ssize_t n = read(w->orders, text, sizeof text);
+            if (n <= 0) w->orders = -1; /* whoever gave them is gone */
+            else if (memchr(text, '\n', (size_t)n)) push(w->raise_event);
+        }
+        if (!p[1].revents) continue;
         /* Quiet until the caller has looked at the socket. */
         if (!SDL_CompareAndSwapAtomicInt(&w->wants, wants, 0)) continue;
-        SDL_Event e;
-        SDL_zero(e);
-        e.type = w->socket_event;
-        SDL_PushEvent(&e);
+        push(w->socket_event);
     }
 }
 
@@ -200,22 +214,44 @@ static void leave_bus_alone(void) {
 
 static bool start_video(void) {
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+    SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"); /* in full screen it is for the server */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     leave_bus_alone();
     return SDL_Init(SDL_INIT_VIDEO);
 }
 
-rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
+/* The size of the main screen in pixels. Returns 0 on success. */
+int32_t rw_screen_size(uint32_t *width, uint32_t *height) {
+    if (!start_video()) return -1;
+    const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    if (!mode) return -1;
+    *width = (uint32_t)((float)mode->w * mode->pixel_density + 0.5f);
+    *height = (uint32_t)((float)mode->h * mode->pixel_density + 0.5f);
+    return 0;
+}
+
+/* Full screen also takes the keys that the local desktop would act on, such as Alt+Tab. */
+void rw_toggle_full_screen(rw_window *w) {
+    bool on = !(SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN);
+    SDL_SetWindowKeyboardGrab(w->window, on);
+    SDL_SetWindowFullscreen(w->window, on);
+}
+
+rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd, int32_t orders,
+                   int32_t full_screen) {
     char name[MAX_TITLE];
     copy_title(name, title, n);
     if (!start_video()) return NULL;
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
     SDL_SetAtomicInt(&w->fd, fd);
+    w->orders = orders;
     w->wake[0] = w->wake[1] = -1;
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
-    w->socket_event = SDL_RegisterEvents(1);
+    if (full_screen) rw_toggle_full_screen(w);
+    w->socket_event = SDL_RegisterEvents(2);
+    w->raise_event = w->socket_event + 1;
     if (pipe(w->wake) != 0) { rw_close(w); return NULL; }
     for (int i = 0; i < 2; i++) {
         fcntl(w->wake[i], F_SETFL, O_NONBLOCK);
@@ -383,6 +419,11 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     if (!(timeout_ms < 0 ? SDL_WaitEvent(&e) : timeout_ms == 0 ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, timeout_ms)))
         return 0;
     if (e.type == w->socket_event) { out->kind = EV_SOCKET; return 1; }
+    if (e.type == w->raise_event) {
+        if (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(w->window);
+        SDL_RaiseWindow(w->window);
+        return 1;
+    }
     switch (e.type) {
     case SDL_EVENT_QUIT: out->kind = EV_QUIT; break;
     case SDL_EVENT_KEY_DOWN:

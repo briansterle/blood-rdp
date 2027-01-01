@@ -33,9 +33,10 @@ pub fn perform(effect: Effect, folder: Option<str>) -> Vec<Msg>
         },
         .Start { id, order } => match try Sessions.start(id, order) {
             .Ok(_) => [.Poll],
-            .Err(.NoProgram) => [.Heard(Report { id, news: .Failed { reason: NO_PROGRAM } })],
-            .Err(.Failed { reason }) => [.Heard(Report { id, news: .Failed { reason } })],
+            .Err(.NoProgram) => [.Heard(Report { id, news: .Failed { reason: .NoProgram, text: "" } })],
+            .Err(.Failed { reason }) => [.Heard(Report { id, news: .Failed { reason: .Session(.Other), text: reason } })],
         },
+        .Raise { id } => { Sessions.raise(id); [] }
         .Stop { id } => { Sessions.stop(id); [] }
         .Poll => {
             let news: Vec<Msg> = [.Now(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)]
