@@ -77,18 +77,25 @@ Stop-Process $client -ErrorAction SilentlyContinue
 Remove-Item "$shared/*.bin"
 
 Write-Host '== mstsc and our server'
-$server = Start-Process "$out/blood-rdp-server.exe" '--demo --bind 127.0.0.2 --port 33891 -u rdptry' -PassThru -WindowStyle Minimized -RedirectStandardError "$out/interop-server.log"
 $null = New-Item -Force 'HKCU:\Software\Microsoft\Terminal Server Client'
 Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
 cmdkey /generic:TERMSRV/127.0.0.2 /user:rdptry /pass:$password | Out-Null
-$mstsc = Start-Process mstsc '/v:127.0.0.2:33891 /w:800 /h:600' -PassThru
-$came = Wait-For 20 { (Get-Content "$out/interop-server.log" -Raw) -match 'client rdptry at' }
-Start-Sleep 5
-Look 'interop-mstsc'
-Tell $came 'mstsc has connected'
-Stop-Process $mstsc -ErrorAction SilentlyContinue
-Start-Sleep 2
-Get-Content "$out/interop-server.log"
-Stop-Process $server, $eye -ErrorAction SilentlyContinue
+# First a moving test picture, then this screen, in which the window of mstsc shows itself.
+foreach ($kind in @{ name = 'picture'; port = 33891; more = '--demo' }, @{ name = 'screen'; port = 33892; more = '' }) {
+  $log = "$out/interop-server-$($kind.name).log"
+  $server = Start-Process "$out/blood-rdp-server.exe" "$($kind.more) --bind 127.0.0.2 --port $($kind.port) -u rdptry" -PassThru -WindowStyle Minimized -RedirectStandardError $log
+  Start-Sleep 1
+  $mstsc = Start-Process mstsc "/v:127.0.0.2:$($kind.port) /w:800 /h:600" -PassThru
+  $came = Wait-For 20 { (Get-Content $log -Raw) -match 'client rdptry at' }
+  Tell $came "mstsc has connected to the $($kind.name)"
+  Start-Sleep 6
+  Look "interop-mstsc-$($kind.name)"
+  Tell ($came -and -not ((Get-Content $log -Raw) -match 'client left')) 'it is still connected'
+  Stop-Process $mstsc -ErrorAction SilentlyContinue
+  Start-Sleep 2
+  Get-Content $log
+  Stop-Process $server -ErrorAction SilentlyContinue
+}
+Stop-Process $eye -ErrorAction SilentlyContinue
 cmdkey /delete:TERMSRV/127.0.0.2 | Out-Null
 exit 0
