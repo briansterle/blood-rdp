@@ -11,6 +11,9 @@ priv struct RawEvent { priv kind: u32, priv code: i32, priv down: i32, priv x: i
 /// SDL, which must be used from the program's first thread.
 pub extern service Sys {
     priv fn open(title: [u8], width: u32, height: u32, fd: i32, orders: i32, full_screen: bool) -> Option<Handle> = "rw_open"
+    priv fn open_monitors(title: [u8], layout: [i32], desktop_w: u32, desktop_h: u32, framed_w: u32, framed_h: u32, fd: i32, orders: i32) -> Option<Handle> = "rw_open_monitors"
+    priv fn set_monitors(w: Handle, layout: [i32], desktop_w: u32, desktop_h: u32) -> i32 = "rw_set_monitors"
+    priv fn monitors(mut out: [i32]) -> i32 = "rw_monitors"
     priv fn screen_size(mut width: u32, mut height: u32) -> i32 = "rw_screen_size"
     priv fn toggle_full_screen(w: Handle) = "rw_toggle_full_screen"
     priv fn close(w: Handle) = "rw_close"
@@ -52,6 +55,15 @@ pub enum Event {
     Resized { size: rdp.Desktop, scale: u32 },
     /// Recorded microphone audio is waiting to be sent.
     Mic,
+    /// A monitor was plugged in, unplugged, moved or changed mode.
+    DisplaysChanged,
+}
+
+/// One local display paired with the layout sent to the server.
+@derive(Copy, Eq, Show)
+pub struct Display {
+    pub id: u32
+    pub layout: rdp.MonitorLayout
 }
 
 pub linear struct Window {
@@ -81,6 +93,77 @@ pub fn Window.open(title: str, size: rdp.Desktop, fd: std.os.BorrowedFd, style: 
     let orders = if style.obey_stdin { 0i32 } else { -1i32 }
     let .Some(handle) = Sys.open(std.bytes.of_str(title), size.width.to_u32(), size.height.to_u32(), fd.raw_fd(), orders, style.full_screen) else { fail .NoDisplay }
     Window { handle, keys: Keys {}, x: 0, y: 0 }
+}
+
+priv fn contains_u32(list: [u32], value: u32) -> bool {
+    for item in list { if item == value { return true } }
+    false
+}
+
+const MON_INTS: u64 = 8
+
+/// Local displays (filtered by `selected` if non-empty), normalized so primary is at (0, 0).
+pub fn monitors(selected: [u32]) -> Vec<Display> needs { Sys } {
+    let raw: Vec<i32> = Vec.filled(rdp.MAX_DISPLAY_MONITORS.to_u64() * MON_INTS, 0)
+    let count = Sys.monitors(mut raw)
+    if count <= 0 { return [] }
+    let found: Vec<(u32, rdp.MonitorLayout)> = []
+    for i in 0..count.to_u64() {
+        if selected.len() > 0 && !contains_u32(selected, i.to_u32()) { continue }
+        let at = i * MON_INTS
+        let id = raw[at].to_u32()
+        let left = raw[at + 1]
+        let top = raw[at + 2]
+        let width = raw[at + 3]
+        let height = raw[at + 4]
+        let orientation = raw[at + 5].to_u32()
+        let scale = raw[at + 6].to_u32()
+        let primary = raw[at + 7] != 0
+        if width < rdp.MIN_DISPLAY_SIDE.to_i32() || height < rdp.MIN_DISPLAY_SIDE.to_i32() { continue }
+        found.push((id, rdp.MonitorLayout {
+            flags: if primary { rdp.DISPLAY_MONITOR_PRIMARY } else { 0 }
+            left
+            top
+            width: width.to_u32()
+            height: height.to_u32()
+            physical_width: 0
+            physical_height: 0
+            orientation
+            desktop_scale: scale
+            device_scale: 100
+        }))
+    }
+    let normalized = rdp.normalize_monitors([item.1 for item in found])
+    [Display { id: found[i].0, layout: normalized[i] } for i in 0..found.len()]
+}
+
+priv fn pack_panes(displays: [Display]) -> (Vec<i32>, rdp.Desktop) {
+    let layouts = [d.layout for d in displays]
+    let (ox, oy) = rdp.desktop_origin(layouts)
+    let size = rdp.desktop_around(layouts) ?? rdp.Desktop { width: 1280, height: 720 }
+    let packed: Vec<i32> = []
+    for d in displays {
+        packed.push(d.id.to_i32())
+        packed.push(d.layout.left.wrapping_sub(ox))
+        packed.push(d.layout.top.wrapping_sub(oy))
+        packed.push(d.layout.width.to_i32())
+        packed.push(d.layout.height.to_i32())
+    }
+    (packed, size)
+}
+
+/// Opens one full-screen window per monitor in `displays`.
+pub fn Window.open_monitors(title: str, displays: [Display], framed: rdp.Desktop, fd: std.os.BorrowedFd, style: Style) -> Window needs { Sys } fails { Error } {
+    let orders = if style.obey_stdin { 0i32 } else { -1i32 }
+    let (packed, size) = pack_panes(displays)
+    let .Some(handle) = Sys.open_monitors(std.bytes.of_str(title), packed, size.width.to_u32(), size.height.to_u32(), framed.width.to_u32(), framed.height.to_u32(), fd.raw_fd(), orders) else { fail .NoDisplay }
+    Window { handle, keys: Keys {}, x: 0, y: 0 }
+}
+
+/// Updates the windows to match `displays`.
+pub fn Window.set_monitors(w: Window, displays: [Display]) needs { Sys } fails { Error } {
+    let (packed, size) = pack_panes(displays)
+    if Sys.set_monitors(w.handle, packed, size.width.to_u32(), size.height.to_u32()) != 0 { fail .Lost }
 }
 
 /// The size of the main screen, or `.None` if there is none that RDP can fill.
@@ -235,6 +318,7 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
             }
         }
         12 => events.push(.Mic),
+        13 => events.push(.DisplaysChanged),
         _ => {} // events SDL sends that nothing here uses
     }
     false

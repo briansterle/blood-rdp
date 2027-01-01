@@ -1,14 +1,34 @@
-/* A window over SDL 3, for one thread. A helper thread watches the session's socket and turns
- * "readable" into an SDL event, so the caller sleeps in one place and wakes for either at once. */
+/* A window (or one per monitor in multi-monitor mode) over SDL 3, for one thread. A helper thread
+ * watches the session's socket and turns "readable" into an SDL event, so the caller sleeps in one
+ * place and wakes for either at once. */
 #include <SDL3/SDL.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
-enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_EXPOSED, EV_CLIPBOARD, EV_RESIZED, EV_WATCHED, EV_MIC };
+enum {
+    EV_NONE,
+    EV_QUIT,
+    EV_SOCKET,
+    EV_KEY,
+    EV_MOVE,
+    EV_BUTTON,
+    EV_WHEEL,
+    EV_FOCUS,
+    EV_EXPOSED,
+    EV_CLIPBOARD,
+    EV_RESIZED,
+    EV_WATCHED,
+    EV_MIC,
+    EV_DISPLAYS
+};
+
+enum { MAX_PANES = 16, MAX_TITLE = 256, MON_INTS = 8 };
 
 typedef struct rw_event {
     uint32_t kind;
@@ -18,19 +38,36 @@ typedef struct rw_event {
     uint32_t locks;
 } rw_event;
 
-typedef struct rw_window {
+/* A pixel that lies between two others is `share` / 256 of the second one. */
+struct source { int32_t first, second; uint32_t share; };
+
+typedef struct rw_pane {
     SDL_Window *window;
+    SDL_WindowID window_id;
+    SDL_DisplayID display;
     /* Either the window's own surface, which shows changed pixels without touching the rest, or a
      * renderer. SDL allows one at a time, and may replace the window to change to the other. */
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     bool direct;
-    bool stale; /* the whole picture has to be drawn again */
-    int width, height; /* of the desktop, in pixels */
-    SDL_Rect place;    /* where the desktop is on the surface, in pixels */
+    bool stale; /* the whole picture of this pane has to be drawn again */
+    int offset_x, offset_y; /* top-left of this pane in the desktop image, in pixels */
+    int width, height;      /* size of this pane in desktop pixels */
+    SDL_Rect place;         /* where this pane's desktop area sits on the surface, in pixels */
     /* Lines scaled to the width of `place`, and for each pixel there what it is made of. */
     uint32_t *lines;
     struct source *columns;
+} rw_pane;
+
+typedef struct rw_window {
+    rw_pane panes[MAX_PANES];
+    int pane_count;
+    bool multimon;
+    bool full_screen;
+    bool all_active;   /* true while secondary panes are shown full screen */
+    int width, height; /* of the whole desktop, in pixels */
+    int framed_w, framed_h;
+    char title[MAX_TITLE];
     uint32_t socket_event, raise_event, watched_event, mic_event;
     SDL_Cursor *cursor;
     SDL_Thread *watcher;
@@ -44,9 +81,6 @@ typedef struct rw_window {
 } rw_window;
 
 enum { WANT_DATA = 1, WANT_ROOM = 2, WANT_END = 4 };
-
-/* A pixel that lies between two others is `share` / 256 of the second one. */
-struct source { int32_t first, second; uint32_t share; };
 
 /* Where pixel `i` of `to` comes from if `from` pixels are spread over them. */
 static struct source source_of(int i, int from, int to) {
@@ -116,8 +150,6 @@ static int SDLCALL watch(void *data) {
     }
 }
 
-enum { MAX_TITLE = 256 };
-
 static void copy_title(char name[MAX_TITLE], const uint8_t *title, size_t n) {
     size_t len = n < MAX_TITLE - 1 ? n : MAX_TITLE - 1;
     memcpy(name, title, len);
@@ -140,6 +172,15 @@ void rw_watch(rw_window *w, int32_t fd) {
     if (SDL_SetAtomicInt(&w->other, fd) != fd) rouse(w);
 }
 
+static void free_pane(rw_pane *p) {
+    if (p->texture) SDL_DestroyTexture(p->texture);
+    if (p->renderer) SDL_DestroyRenderer(p->renderer);
+    if (p->window) SDL_DestroyWindow(p->window);
+    free(p->lines);
+    free(p->columns);
+    memset(p, 0, sizeof *p);
+}
+
 void rw_close(rw_window *w) {
     if (!w) return;
     if (w->watcher) {
@@ -148,73 +189,91 @@ void rw_close(rw_window *w) {
     }
     for (int i = 0; i < 2; i++) if (w->wake[i] >= 0) close(w->wake[i]);
     if (w->cursor) SDL_DestroyCursor(w->cursor);
-    if (w->texture) SDL_DestroyTexture(w->texture);
-    if (w->renderer) SDL_DestroyRenderer(w->renderer);
-    if (w->window) SDL_DestroyWindow(w->window);
-    free(w->lines);
-    free(w->columns);
+    for (int i = 0; i < w->pane_count; i++) free_pane(&w->panes[i]);
     SDL_free(w->clip);
     free(w);
     SDL_Quit();
 }
 
-/* Puts the desktop into the middle of a surface of this size, as large as it fits. */
-static bool put_in_place(rw_window *w, int width, int height) {
-    bool wide = (int64_t)width * w->height > (int64_t)height * w->width; /* wider than the desktop */
-    int64_t across = wide ? (int64_t)height * w->width / w->height : width;
-    int64_t down = wide ? height : (int64_t)width * w->height / w->width;
+/* Puts the pane's desktop area into the middle of a surface of this size, as large as it fits. */
+static bool put_in_place(rw_pane *p, int width, int height) {
+    bool wide = (int64_t)width * p->height > (int64_t)height * p->width; /* wider than the desktop */
+    int64_t across = wide ? (int64_t)height * p->width / p->height : width;
+    int64_t down = wide ? height : (int64_t)width * p->height / p->width;
     SDL_Rect r = {0, 0, across > 0 ? (int)across : 1, down > 0 ? (int)down : 1};
     r.x = (width - r.w) / 2;
     r.y = (height - r.h) / 2;
-    w->place = r;
-    if (r.w == w->width && r.h == w->height) return true;
-    uint32_t *lines = realloc(w->lines, (size_t)r.w * 3 * sizeof *lines);
-    if (lines) w->lines = lines;
-    struct source *columns = realloc(w->columns, (size_t)r.w * sizeof *columns);
-    if (columns) w->columns = columns;
+    p->place = r;
+    if (r.w == p->width && r.h == p->height) return true;
+    uint32_t *lines = realloc(p->lines, (size_t)r.w * 3 * sizeof *lines);
+    if (lines) p->lines = lines;
+    struct source *columns = realloc(p->columns, (size_t)r.w * sizeof *columns);
+    if (columns) p->columns = columns;
     if (!lines || !columns) return false;
-    for (int i = 0; i < r.w; i++) columns[i] = source_of(i, w->width, r.w);
+    for (int i = 0; i < r.w; i++) columns[i] = source_of(i, p->width, r.w);
     return true;
 }
 
-/* Picks the way to draw that suits the window's size now. */
-static int prepare(rw_window *w) {
+/* Picks the way to draw that suits this pane's window size now. */
+static int prepare_pane(rw_pane *p) {
+    if (!p->window || p->width <= 0 || p->height <= 0) return 0;
     const char *driver = SDL_GetCurrentVideoDriver();
     /* On X11 a surface is shared memory. Elsewhere SDL puts a texture behind it, which gains nothing. */
     bool direct = driver && !strcmp(driver, "x11");
     if (direct) {
-        if (w->texture) SDL_DestroyTexture(w->texture);
-        if (w->renderer) SDL_DestroyRenderer(w->renderer);
-        w->texture = NULL;
-        w->renderer = NULL;
+        if (p->texture) SDL_DestroyTexture(p->texture);
+        if (p->renderer) SDL_DestroyRenderer(p->renderer);
+        p->texture = NULL;
+        p->renderer = NULL;
         /* Without this, SDL draws the surface through OpenGL after all. */
         SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
-        SDL_Surface *s = SDL_GetWindowSurface(w->window);
-        direct = s && SDL_BYTESPERPIXEL(s->format) == 4 && put_in_place(w, s->w, s->h);
+        SDL_Surface *s = SDL_GetWindowSurface(p->window);
+        direct = s && SDL_BYTESPERPIXEL(s->format) == 4 && put_in_place(p, s->w, s->h);
     }
-    if (!direct && !w->texture) {
-        SDL_DestroyWindowSurface(w->window);
-        if (!w->renderer) w->renderer = SDL_CreateRenderer(w->window, NULL);
-        if (!w->renderer) return -1;
-        SDL_SetRenderVSync(w->renderer, 0); /* show a frame when it is ready, not a refresh later */
-        w->texture = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w->width,
-                                       w->height);
-        if (!w->texture) return -1;
-        SDL_SetTextureBlendMode(w->texture, SDL_BLENDMODE_NONE);
-        SDL_SetRenderLogicalPresentation(w->renderer, w->width, w->height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    if (!direct && !p->texture) {
+        SDL_DestroyWindowSurface(p->window);
+        if (!p->renderer) p->renderer = SDL_CreateRenderer(p->window, NULL);
+        if (!p->renderer) return -1;
+        SDL_SetRenderVSync(p->renderer, 0); /* show a frame when it is ready, not a refresh later */
+        p->texture = SDL_CreateTexture(p->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, p->width,
+                                       p->height);
+        if (!p->texture) return -1;
+        SDL_SetTextureBlendMode(p->texture, SDL_BLENDMODE_NONE);
+        SDL_SetRenderLogicalPresentation(p->renderer, p->width, p->height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
     }
-    w->direct = direct;
-    w->stale = true;
+    p->direct = direct;
+    p->stale = true;
     return 0;
+}
+
+static void reset_pane_texture(rw_pane *p) {
+    if (p->texture) SDL_DestroyTexture(p->texture);
+    p->texture = NULL;
+}
+
+static rw_pane *find_pane(rw_window *w, SDL_WindowID id) {
+    for (int i = 0; i < w->pane_count; i++) {
+        if (w->panes[i].window_id == id) return &w->panes[i];
+    }
+    return &w->panes[0];
 }
 
 /* The desktop is scaled to fit the window; `width` and `height` are its size in pixels. */
 int32_t rw_resize(rw_window *w, uint32_t width, uint32_t height) {
     w->width = (int)width;
     w->height = (int)height;
-    if (w->texture) SDL_DestroyTexture(w->texture);
-    w->texture = NULL;
-    return prepare(w);
+    if (!w->multimon || !w->all_active) {
+        rw_pane *p = &w->panes[0];
+        p->offset_x = 0;
+        p->offset_y = 0;
+        p->width = (int)width;
+        p->height = (int)height;
+        reset_pane_texture(p);
+        return prepare_pane(p);
+    }
+    /* In multi-monitor mode each pane keeps its own region; just mark them stale. */
+    for (int i = 0; i < w->pane_count; i++) w->panes[i].stale = true;
+    return 0;
 }
 
 /* SDL asks D-Bus for the desktop's theme. Where no session bus runs, as over ssh, that would start one,
@@ -234,6 +293,15 @@ static bool start_video(void) {
     return SDL_Init(SDL_INIT_VIDEO);
 }
 
+static int32_t orientation_of(SDL_DisplayOrientation orient) {
+    switch (orient) {
+    case SDL_ORIENTATION_PORTRAIT: return 90;
+    case SDL_ORIENTATION_LANDSCAPE_FLIPPED: return 180;
+    case SDL_ORIENTATION_PORTRAIT_FLIPPED: return 270;
+    default: return 0;
+    }
+}
+
 /* The size of the main screen in pixels. Returns 0 on success. */
 int32_t rw_screen_size(uint32_t *width, uint32_t *height) {
     if (!start_video()) return -1;
@@ -244,27 +312,158 @@ int32_t rw_screen_size(uint32_t *width, uint32_t *height) {
     return 0;
 }
 
-/* Full screen also takes the keys that the local desktop would act on, such as Alt+Tab. */
-void rw_toggle_full_screen(rw_window *w) {
-    bool on = !(SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN);
-    SDL_SetWindowKeyboardGrab(w->window, on);
-    SDL_SetWindowFullscreen(w->window, on);
+/* Writes up to `max_count` monitors into `out` (MON_INTS ints each):
+ * [display_id, left, top, width, height, orientation, scale_pct, is_primary].
+ * Returns the number of monitors written, or -1 if video cannot start. */
+int32_t rw_monitors(int32_t *out, size_t cap) {
+    if (!start_video()) return -1;
+    int count = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&count);
+    if (!ids || count <= 0) {
+        SDL_free(ids);
+        return 0;
+    }
+    SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    int written = 0;
+    int max_count = (int)(cap / MON_INTS);
+    if (max_count > MAX_PANES) max_count = MAX_PANES;
+    for (int i = 0; i < count && written < max_count; i++) {
+        SDL_Rect bounds = {0};
+        const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(ids[i]);
+        if (!mode || !SDL_GetDisplayBounds(ids[i], &bounds)) continue;
+        float density = mode->pixel_density > 0.0f ? mode->pixel_density : 1.0f;
+        int32_t w = (int32_t)lroundf((float)mode->w * density);
+        int32_t h = (int32_t)lroundf((float)mode->h * density);
+        int32_t x = (int32_t)lroundf((float)bounds.x * density);
+        int32_t y = (int32_t)lroundf((float)bounds.y * density);
+        float cscale = SDL_GetDisplayContentScale(ids[i]);
+        int32_t scale = (int32_t)lroundf((cscale > 0.0f ? cscale : density) * 100.0f);
+        if (scale < 100) scale = 100;
+        if (scale > 500) scale = 500;
+        int32_t *dst = out + written * MON_INTS;
+        dst[0] = (int32_t)ids[i];
+        dst[1] = x;
+        dst[2] = y;
+        dst[3] = w;
+        dst[4] = h;
+        dst[5] = orientation_of(SDL_GetCurrentDisplayOrientation(ids[i]));
+        dst[6] = scale;
+        dst[7] = ids[i] == primary ? 1 : 0;
+        written++;
+    }
+    SDL_free(ids);
+    return written;
 }
 
-rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd, int32_t orders,
-                   int32_t full_screen) {
-    char name[MAX_TITLE];
-    copy_title(name, title, n);
-    if (!start_video()) return NULL;
+static bool is_wayland(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver && !strcmp(driver, "wayland");
+}
+
+static SDL_Window *create_monitor_window(const char *title, SDL_DisplayID display, bool wayland) {
+    SDL_Rect bounds = {0};
+    if (!SDL_GetDisplayBounds(display, &bounds)) return NULL;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) return NULL;
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, bounds.w);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, bounds.h);
+    if (wayland) {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+    } else {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, bounds.x);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, bounds.y);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN, true);
+    }
+    SDL_Window *win = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (win) {
+        if (!wayland) {
+            SDL_SetWindowPosition(win, bounds.x, bounds.y);
+            SDL_SetWindowSize(win, bounds.w, bounds.h);
+        }
+        SDL_SyncWindow(win);
+    }
+    return win;
+}
+
+static void show_all_panes(rw_window *w, bool on) {
+    w->full_screen = on;
+    w->all_active = on;
+    bool wayland = is_wayland();
+    if (on) {
+        for (int i = 0; i < w->pane_count; i++) {
+            rw_pane *p = &w->panes[i];
+            if (!p->window) continue;
+            SDL_Rect bounds = {0};
+            SDL_ShowWindow(p->window);
+            if (wayland) {
+                SDL_SetWindowFullscreen(p->window, true);
+            } else {
+                SDL_SetWindowBordered(p->window, false);
+                if (SDL_GetDisplayBounds(p->display, &bounds)) {
+                    SDL_SetWindowPosition(p->window, bounds.x, bounds.y);
+                    SDL_SetWindowSize(p->window, bounds.w, bounds.h);
+                }
+            }
+            reset_pane_texture(p);
+            prepare_pane(p);
+        }
+        if (w->pane_count > 0 && w->panes[0].window) {
+            SDL_SetWindowKeyboardGrab(w->panes[0].window, true);
+            SDL_RaiseWindow(w->panes[0].window);
+        }
+        return;
+    }
+    for (int i = 0; i < w->pane_count; i++) {
+        rw_pane *p = &w->panes[i];
+        if (!p->window) continue;
+        SDL_SetWindowKeyboardGrab(p->window, false);
+        if (i == 0) {
+            SDL_SetWindowFullscreen(p->window, false);
+            SDL_SetWindowBordered(p->window, true);
+            SDL_SetWindowResizable(p->window, true);
+            SDL_SetWindowSize(p->window, w->framed_w, w->framed_h);
+            p->offset_x = 0;
+            p->offset_y = 0;
+            p->width = w->width;
+            p->height = w->height;
+            reset_pane_texture(p);
+            prepare_pane(p);
+        } else {
+            SDL_HideWindow(p->window);
+        }
+    }
+}
+
+/* Full screen also takes the keys that the local desktop would act on, such as Alt+Tab. */
+void rw_toggle_full_screen(rw_window *w) {
+    if (w->multimon && w->pane_count > 1) {
+        show_all_panes(w, !w->all_active);
+        return;
+    }
+    SDL_Window *win = w->panes[0].window;
+    bool on = !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN);
+    w->full_screen = on;
+    SDL_SetWindowKeyboardGrab(win, on);
+    SDL_SetWindowFullscreen(win, on);
+}
+
+static rw_window *alloc_window(const uint8_t *title, size_t n, int32_t fd, int32_t orders) {
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
+    copy_title(w->title, title, n);
     SDL_SetAtomicInt(&w->fd, fd);
     SDL_SetAtomicInt(&w->other, -1);
     w->orders = orders;
     w->wake[0] = w->wake[1] = -1;
-    w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
-    if (full_screen) rw_toggle_full_screen(w);
+    return w;
+}
+
+static rw_window *finish_window(rw_window *w) {
     w->socket_event = SDL_RegisterEvents(4);
     w->raise_event = w->socket_event + 1;
     w->watched_event = w->socket_event + 2;
@@ -280,6 +479,72 @@ rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t heig
     return w;
 }
 
+rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd, int32_t orders,
+                   int32_t full_screen) {
+    if (!start_video()) return NULL;
+    rw_window *w = alloc_window(title, n, fd, orders);
+    if (!w) return NULL;
+    w->framed_w = (int)width;
+    w->framed_h = (int)height;
+    w->pane_count = 1;
+    SDL_Window *win = SDL_CreateWindow(w->title, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!win) { rw_close(w); return NULL; }
+    w->panes[0].window = win;
+    w->panes[0].window_id = SDL_GetWindowID(win);
+    w->panes[0].display = SDL_GetDisplayForWindow(win);
+    if (rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
+    if (full_screen) rw_toggle_full_screen(w);
+    return finish_window(w);
+}
+
+/* Replaces the multi-monitor panes to match `layout` (5 ints per monitor: display_id, offset_x, offset_y, w, h). */
+int32_t rw_set_monitors(rw_window *w, const int32_t *layout, size_t cap, uint32_t desktop_w, uint32_t desktop_h) {
+    int count = (int)(cap / 5);
+    if (count <= 0 || count > MAX_PANES) return -1;
+    for (int i = 0; i < w->pane_count; i++) free_pane(&w->panes[i]);
+    w->pane_count = 0;
+    w->width = (int)desktop_w;
+    w->height = (int)desktop_h;
+    w->multimon = count > 1;
+    w->full_screen = true;
+    w->all_active = count > 1;
+    bool wayland = is_wayland();
+    for (int i = 0; i < count; i++) {
+        const int32_t *m = layout + i * 5;
+        SDL_DisplayID display = (SDL_DisplayID)m[0];
+        rw_pane *p = &w->panes[i];
+        p->display = display;
+        p->offset_x = m[1];
+        p->offset_y = m[2];
+        p->width = m[3];
+        p->height = m[4];
+        p->window = create_monitor_window(w->title, display, wayland);
+        if (!p->window) return -1;
+        p->window_id = SDL_GetWindowID(p->window);
+        if (prepare_pane(p) != 0) return -1;
+        w->pane_count++;
+    }
+    if (w->panes[0].window) {
+        SDL_SetWindowKeyboardGrab(w->panes[0].window, true);
+        SDL_RaiseWindow(w->panes[0].window);
+    }
+    return 0;
+}
+
+rw_window *rw_open_monitors(const uint8_t *title, size_t n, const int32_t *layout, size_t cap, uint32_t desktop_w,
+                            uint32_t desktop_h, uint32_t framed_w, uint32_t framed_h, int32_t fd, int32_t orders) {
+    if (!start_video()) return NULL;
+    rw_window *w = alloc_window(title, n, fd, orders);
+    if (!w) return NULL;
+    w->framed_w = (int)framed_w;
+    w->framed_h = (int)framed_h;
+    if (rw_set_monitors(w, layout, cap, desktop_w, desktop_h) != 0) {
+        rw_close(w);
+        return NULL;
+    }
+    return finish_window(w);
+}
+
 static bool put_line(SDL_Surface *s, int x, int y, const uint32_t *from, int n) {
     uint8_t *to = (uint8_t *)s->pixels + (size_t)y * (size_t)s->pitch + (size_t)x * 4;
     if (s->format != SDL_PIXELFORMAT_XRGB8888)
@@ -288,21 +553,20 @@ static bool put_line(SDL_Surface *s, int x, int y, const uint32_t *from, int n) 
     return true;
 }
 
-/* Draws all pixels of the surface that `r` has a share in, and makes `r` the rectangle with them. */
-static bool scale(rw_window *w, SDL_Surface *s, const uint32_t *pixels, SDL_Rect *r) {
-    const SDL_Rect *p = &w->place;
-    int left = (int)((int64_t)(r->x - 1) * p->w / w->width) - 1, right = (int)((int64_t)(r->x + r->w + 1) * p->w / w->width) + 2;
-    int top = (int)((int64_t)(r->y - 1) * p->h / w->height) - 1, bottom = (int)((int64_t)(r->y + r->h + 1) * p->h / w->height) + 2;
+/* Draws all pixels of the surface that `r` (in pane-local coords) has a share in, and makes `r` the surface rectangle. */
+static bool scale_pane(rw_pane *p, int desktop_w, SDL_Surface *s, const uint32_t *pane_origin, SDL_Rect *r) {
+    const SDL_Rect *pl = &p->place;
+    int left = (int)((int64_t)(r->x - 1) * pl->w / p->width) - 1, right = (int)((int64_t)(r->x + r->w + 1) * pl->w / p->width) + 2;
+    int top = (int)((int64_t)(r->y - 1) * pl->h / p->height) - 1, bottom = (int)((int64_t)(r->y + r->h + 1) * pl->h / p->height) + 2;
     left = SDL_max(left, 0);
     top = SDL_max(top, 0);
-    int n = SDL_min(right, p->w) - left;
-    bottom = SDL_min(bottom, p->h);
-    uint32_t *line[2] = {w->lines, w->lines + n}, *mixed = w->lines + 2 * n;
-    int have[2] = {-1, -1}; /* which lines of the desktop these are */
+    int n = SDL_min(right, pl->w) - left;
+    bottom = SDL_min(bottom, pl->h);
+    uint32_t *line[2] = {p->lines, p->lines + n}, *mixed = p->lines + 2 * n;
+    int have[2] = {-1, -1}; /* which lines of the pane these are */
     for (int y = top; y < bottom; y++) {
-        struct source from = source_of(y, w->height, p->h);
+        struct source from = source_of(y, p->height, pl->h);
         if (have[0] != from.first) {
-            /* Going down, the second line is often the next first one. */
             uint32_t *other = line[0];
             line[0] = line[1];
             line[1] = other;
@@ -313,46 +577,62 @@ static bool scale(rw_window *w, SDL_Surface *s, const uint32_t *pixels, SDL_Rect
         int need[2] = {from.first, from.second};
         for (int i = 0; i < 2; i++) {
             if (have[i] == need[i]) continue;
-            scale_line(line[i], pixels + (size_t)need[i] * (size_t)w->width, w->columns + left, n);
+            scale_line(line[i], pane_origin + (size_t)need[i] * (size_t)desktop_w, p->columns + left, n);
             have[i] = need[i];
         }
         mix_lines(mixed, line[0], line[1], from.share, n);
-        if (!put_line(s, p->x + left, p->y + y, mixed, n)) return false;
+        if (!put_line(s, pl->x + left, pl->y + y, mixed, n)) return false;
     }
-    *r = (SDL_Rect){p->x + left, p->y + top, n, bottom - top};
+    *r = (SDL_Rect){pl->x + left, pl->y + top, n, bottom - top};
     return true;
+}
+
+static int32_t show_pane(rw_pane *p, const uint32_t *pixels, int desktop_w, int desktop_h, const SDL_Rect *damage) {
+    if (!p->window) return 0;
+    SDL_Rect whole = {0, 0, desktop_w, desktop_h};
+    SDL_Rect pane_box = {p->offset_x, p->offset_y, p->width, p->height};
+    SDL_Rect visible;
+    if (!SDL_GetRectIntersection(&pane_box, &whole, &visible)) return 0;
+    SDL_Rect r = p->stale ? visible : *damage;
+    if (!SDL_GetRectIntersection(&r, &visible, &r)) return 0;
+    const uint32_t *from = pixels + (size_t)r.y * (size_t)desktop_w + r.x;
+    SDL_Rect local = {r.x - p->offset_x, r.y - p->offset_y, r.w, r.h};
+    bool all = p->stale;
+    p->stale = false;
+    if (!p->direct) {
+        if (!SDL_UpdateTexture(p->texture, &local, from, desktop_w * 4)) return -1;
+        SDL_RenderClear(p->renderer);
+        SDL_RenderTexture(p->renderer, p->texture, NULL, NULL);
+        return SDL_RenderPresent(p->renderer) ? 0 : -1;
+    }
+    SDL_Surface *s = SDL_GetWindowSurface(p->window);
+    const SDL_Rect *pl = &p->place;
+    if (!s || s->w < pl->x + pl->w || s->h < pl->y + pl->h) { p->stale = true; return 0; } /* a resize is on its way */
+    if (all) SDL_FillSurfaceRect(s, NULL, 0);
+    if (pl->w != p->width || pl->h != p->height) {
+        if (visible.w != p->width || visible.h != p->height) return 0;
+        const uint32_t *origin = pixels + (size_t)p->offset_y * (size_t)desktop_w + p->offset_x;
+        if (!scale_pane(p, desktop_w, s, origin, &local)) return -1;
+    } else {
+        for (int row = 0; row < local.h; row++, from += desktop_w) {
+            if (!put_line(s, pl->x + local.x, pl->y + local.y + row, from, local.w)) return -1;
+        }
+        local.x += pl->x;
+        local.y += pl->y;
+    }
+    return (all ? SDL_UpdateWindowSurface(p->window) : SDL_UpdateWindowSurfaceRects(p->window, &local, 1)) ? 0 : -1;
 }
 
 /* Shows the given rectangle of `pixels`, which is the whole desktop. */
 int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, uint32_t y, uint32_t width,
                 uint32_t height) {
     if (count < (size_t)w->width * (size_t)w->height) return -1;
-    SDL_Rect whole = {0, 0, w->width, w->height}, r = {(int)x, (int)y, (int)width, (int)height};
-    if (w->stale) r = whole;
-    if (!SDL_GetRectIntersection(&r, &whole, &r)) return 0;
-    const uint32_t *from = pixels + (size_t)r.y * (size_t)w->width + r.x;
-    bool all = w->stale;
-    w->stale = false;
-    if (!w->direct) {
-        if (!SDL_UpdateTexture(w->texture, &r, from, w->width * 4)) return -1;
-        SDL_RenderClear(w->renderer);
-        SDL_RenderTexture(w->renderer, w->texture, NULL, NULL);
-        return SDL_RenderPresent(w->renderer) ? 0 : -1;
+    SDL_Rect damage = {(int)x, (int)y, (int)width, (int)height};
+    int panes = (w->multimon && !w->all_active) ? 1 : w->pane_count;
+    for (int i = 0; i < panes; i++) {
+        if (show_pane(&w->panes[i], pixels, w->width, w->height, &damage) != 0) return -1;
     }
-    SDL_Surface *s = SDL_GetWindowSurface(w->window);
-    const SDL_Rect *p = &w->place;
-    if (!s || s->w < p->x + p->w || s->h < p->y + p->h) { w->stale = true; return 0; } /* a resize is on its way */
-    if (all) SDL_FillSurfaceRect(s, NULL, 0); /* what is beside the desktop */
-    if (p->w != w->width || p->h != w->height) {
-        if (!scale(w, s, pixels, &r)) return -1;
-    } else {
-        for (int row = 0; row < r.h; row++, from += w->width) {
-            if (!put_line(s, p->x + r.x, p->y + r.y + row, from, r.w)) return -1;
-        }
-        r.x += p->x;
-        r.y += p->y;
-    }
-    return (all ? SDL_UpdateWindowSurface(w->window) : SDL_UpdateWindowSurfaceRects(w->window, &r, 1)) ? 0 : -1;
+    return 0;
 }
 
 /* Gives the pointer a shape of ARGB pixels, or the system's arrow if there are none. */
@@ -373,43 +653,63 @@ void rw_point(rw_window *w, const uint32_t *pixels, size_t count, uint32_t width
 
 void rw_hide_pointer(rw_window *w) { (void)w; SDL_HideCursor(); }
 
+static bool any_focused(rw_window *w) {
+    for (int i = 0; i < w->pane_count; i++) {
+        if (w->panes[i].window && (SDL_GetWindowFlags(w->panes[i].window) & SDL_WINDOW_INPUT_FOCUS)) return true;
+    }
+    return false;
+}
+
 /* Belongs to the session on another socket from now on, or to none if `fd` is negative. */
 void rw_follow(rw_window *w, int32_t fd) {
     SDL_SetAtomicInt(&w->fd, fd);
     want(w, fd < 0 ? 0 : WANT_DATA);
-    if (fd < 0 || !(SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS)) return;
+    if (fd < 0 || !any_focused(w)) return;
     /* The new session has not heard yet which locks are on. */
     SDL_Event e;
     SDL_zero(e);
     e.window.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
-    e.window.windowID = SDL_GetWindowID(w->window);
+    e.window.windowID = w->panes[0].window_id;
     SDL_PushEvent(&e);
 }
 
 void rw_rename(rw_window *w, const uint8_t *title, size_t n) {
-    char name[MAX_TITLE];
-    copy_title(name, title, n);
-    SDL_SetWindowTitle(w->window, name);
+    copy_title(w->title, title, n);
+    for (int i = 0; i < w->pane_count; i++) {
+        if (w->panes[i].window) SDL_SetWindowTitle(w->panes[i].window, w->title);
+    }
 }
 
-void rw_hide(rw_window *w) { SDL_HideWindow(w->window); }
+void rw_hide(rw_window *w) {
+    for (int i = 0; i < w->pane_count; i++) {
+        if (w->panes[i].window) SDL_HideWindow(w->panes[i].window);
+    }
+}
 
 /* Call after looking at the socket, to hear about the next data, and about room to send if asked. */
 void rw_listen(rw_window *w, int32_t room) { want(w, room ? WANT_DATA | WANT_ROOM : WANT_DATA); }
 
-static int32_t clamp(float v, int limit) { return v < 0 ? 0 : v >= (float)limit ? limit - 1 : (int32_t)v; }
+static int32_t clamp_i32(float v, int limit) { return v < 0 ? 0 : v >= (float)limit ? limit - 1 : (int32_t)v; }
 
-/* Turns a place in the window into one on the desktop. */
-static void locate(rw_window *w, float x, float y, rw_event *out) {
-    if (w->direct) {
-        float density = SDL_GetWindowPixelDensity(w->window);
-        x = (x * density - (float)w->place.x) * (float)w->width / (float)w->place.w;
-        y = (y * density - (float)w->place.y) * (float)w->height / (float)w->place.h;
+/* Turns a place in `p` into one on the whole desktop. */
+static void locate_pane(rw_window *w, rw_pane *p, float x, float y, rw_event *out) {
+    if (p->direct) {
+        float density = SDL_GetWindowPixelDensity(p->window);
+        x = (x * density - (float)p->place.x) * (float)p->width / (float)p->place.w;
+        y = (y * density - (float)p->place.y) * (float)p->height / (float)p->place.h;
     } else {
-        SDL_RenderCoordinatesFromWindow(w->renderer, x, y, &x, &y);
+        SDL_RenderCoordinatesFromWindow(p->renderer, x, y, &x, &y);
     }
-    out->x = clamp(x, w->width);
-    out->y = clamp(y, w->height);
+    int32_t lx = clamp_i32(x, p->width);
+    int32_t ly = clamp_i32(y, p->height);
+    int32_t gx = p->offset_x + lx;
+    int32_t gy = p->offset_y + ly;
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    if (gx >= w->width) gx = w->width - 1;
+    if (gy >= w->height) gy = w->height - 1;
+    out->x = gx;
+    out->y = gy;
 }
 
 static uint32_t locks(void) {
@@ -439,12 +739,16 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     if (e.type == w->watched_event) { out->kind = EV_WATCHED; return 1; }
     if (e.type == w->mic_event) { out->kind = EV_MIC; return 1; }
     if (e.type == w->raise_event) {
-        if (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(w->window);
-        SDL_RaiseWindow(w->window);
+        SDL_Window *win = w->panes[0].window;
+        if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win);
+        SDL_RaiseWindow(win);
         return 1;
     }
     switch (e.type) {
-    case SDL_EVENT_QUIT: out->kind = EV_QUIT; break;
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        out->kind = EV_QUIT;
+        break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
         out->kind = EV_KEY;
@@ -453,14 +757,14 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         break;
     case SDL_EVENT_MOUSE_MOTION:
         out->kind = EV_MOVE;
-        locate(w, e.motion.x, e.motion.y, out);
+        locate_pane(w, find_pane(w, e.motion.windowID), e.motion.x, e.motion.y, out);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         out->kind = EV_BUTTON;
         out->code = e.button.button;
         out->down = e.button.down;
-        locate(w, e.button.x, e.button.y, out);
+        locate_pane(w, find_pane(w, e.button.windowID), e.button.x, e.button.y, out);
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
         float sign = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
@@ -470,24 +774,54 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         break;
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_FOCUS_LOST: {
+        rw_pane *p = find_pane(w, e.window.windowID);
+        bool gained = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        if (w->full_screen && p->window) SDL_SetWindowKeyboardGrab(p->window, gained);
+        if (!gained && any_focused(w)) {
+            out->kind = EV_NONE;
+            break;
+        }
         out->kind = EV_FOCUS;
-        out->down = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        out->down = gained;
         out->locks = locks();
         break;
+    }
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
-        int pw = 0, ph = 0;
-        prepare(w);
-        SDL_GetWindowSizeInPixels(w->window, &pw, &ph);
-        out->kind = EV_RESIZED;
-        out->x = pw;
-        out->y = ph;
-        out->code = (int32_t)(SDL_GetWindowPixelDensity(w->window) * 100.0f + 0.5f);
+        rw_pane *p = find_pane(w, e.window.windowID);
+        prepare_pane(p);
+        if (w->multimon && w->all_active) {
+            out->kind = EV_EXPOSED;
+        } else {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(p->window, &pw, &ph);
+            out->kind = EV_RESIZED;
+            out->x = pw;
+            out->y = ph;
+            out->code = (int32_t)(SDL_GetWindowPixelDensity(p->window) * 100.0f + 0.5f);
+        }
         break;
     }
-    case SDL_EVENT_WINDOW_EXPOSED: w->stale = true; out->kind = EV_EXPOSED; break;
-    case SDL_EVENT_CLIPBOARD_UPDATE: out->kind = e.clipboard.owner ? EV_NONE : EV_CLIPBOARD; break;
-    default: out->kind = EV_NONE; break;
+    case SDL_EVENT_WINDOW_EXPOSED: {
+        rw_pane *p = find_pane(w, e.window.windowID);
+        p->stale = true;
+        out->kind = EV_EXPOSED;
+        break;
+    }
+    case SDL_EVENT_CLIPBOARD_UPDATE:
+        out->kind = e.clipboard.owner ? EV_NONE : EV_CLIPBOARD;
+        break;
+    case SDL_EVENT_DISPLAY_ADDED:
+    case SDL_EVENT_DISPLAY_REMOVED:
+    case SDL_EVENT_DISPLAY_MOVED:
+    case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
+    case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
+    case SDL_EVENT_DISPLAY_ORIENTATION:
+        out->kind = EV_DISPLAYS;
+        break;
+    default:
+        out->kind = EV_NONE;
+        break;
     }
     return 1;
 }
@@ -566,6 +900,6 @@ void rw_set_clipboard(rw_window *w, uint32_t kind, const uint8_t *data, size_t n
     free(copy);
 }
 
-int32_t rw_has_focus(rw_window *w) { return (SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS) != 0; }
+int32_t rw_has_focus(rw_window *w) { return any_focused(w) ? 1 : 0; }
 
 uint32_t rw_mic_event(rw_window *w) { return w ? w->mic_event : 0; }
