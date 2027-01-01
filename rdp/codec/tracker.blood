@@ -97,11 +97,11 @@ pub fn Tracker.wanted(t: Tracker, limit: u64, mut areas: Vec<Rect>) {
     }
 }
 
-/// Finds what only moved up or down in `image` within `area`, and takes the copies as made: the peer
-/// has to make them in this order. `is_rough` tells where the peer only has something similar.
-pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, is_rough: Rect -> bool) -> Vec<Move> requires image.width == t.shown.width && image.height == t.shown.height {
+/// Finds what only moved in `image` within `area`, and takes the copies as made: the peer has to make
+/// them in this order. Only a `thorough` search, which costs more, finds what moved sideways too.
+pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, thorough: bool) -> Vec<Move> requires image.width == t.shown.width && image.height == t.shown.height {
     let matcher = std.mem.replace(mut t.matcher, Matcher.new())
-    let moves = matcher.moves(t.shown, image, t.shown.clip(area)) { source => t.states[t.index(source)] != .Missing && !is_rough(source) }
+    let moves = matcher.moves(t.shown, image, t.shown.clip(area), thorough) { source => t.states[t.index(source)] != .Missing }
     t.matcher = matcher
     for move_ in moves {
         t.shown.shift_with(move_, mut t.line)

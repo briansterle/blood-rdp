@@ -31,6 +31,14 @@ pub struct Rect { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
 
 pub fn Rect.is_empty(r: Rect) -> bool { r.width == 0 || r.height == 0 }
 
+/// What `a` and `b` have in common.
+pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
+    let right = std.num.max(std.num.min(a.x + a.width, b.x + b.width), x)
+    let bottom = std.num.max(std.num.min(a.y + a.height, b.y + b.height), y)
+    Rect { x, y, width: right - x, height: bottom - y }
+}
+
 /// The smallest rectangle that holds both; an empty one adds nothing.
 pub fn Rect.union(a: Rect, b: Rect) -> Rect {
     if a.is_empty() { return b }

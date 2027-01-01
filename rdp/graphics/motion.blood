@@ -30,6 +30,10 @@ priv struct Cell {
 pub struct Motion {
     priv cells: Vec<Cell>
     priv columns: u64
+    priv width: u64
+    priv height: u64
+    /// Which cells were rough before the copy at hand.
+    priv before: Vec<bool>
     /// How many cells are rough, and how many of those are due.
     priv rough: u64
     priv due: u64
@@ -38,7 +42,7 @@ pub struct Motion {
 /// For a desktop of `width` by `height` pixels.
 pub fn Motion.new(width: u64, height: u64) -> Motion {
     let columns = (width + rdp.codec.TILE - 1) / rdp.codec.TILE
-    Motion { cells: Vec.filled(columns * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), Cell {}), columns, rough: 0, due: 0 }
+    Motion { cells: Vec.filled(columns * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), Cell {}), columns, width, height, before: [], rough: 0, due: 0 }
 }
 
 priv fn Motion.index(m: Motion, tile: rdp.codec.Rect) -> u64 { tile.y / rdp.codec.TILE * m.columns + tile.x / rdp.codec.TILE }
@@ -65,34 +69,54 @@ pub fn Motion.is_moving(mut m: Motion, tile: rdp.codec.Rect, now: u64, scarce: b
 /// Whether the client has the tile at the corner of `area` from the video codec.
 pub fn Motion.is_rough(m: Motion, area: rdp.codec.Rect) -> bool { m.cells[m.index(area)].rough }
 
-/// Notes that `area` was completely overwritten by a copy from sharp tiles.
-pub fn Motion.copied(mut m: Motion, area: rdp.codec.Rect, width: u64, height: u64) {
-    if m.rough == 0 || area.is_empty() { return }
-    let right = area.x + area.width
-    let bottom = area.y + area.height
-    let tx0 = (area.x + rdp.codec.TILE - 1) / rdp.codec.TILE
-    let ty0 = (area.y + rdp.codec.TILE - 1) / rdp.codec.TILE
-    let tx1 = if right == width { (width + rdp.codec.TILE - 1) / rdp.codec.TILE } else { right / rdp.codec.TILE }
-    let ty1 = if bottom == height { (height + rdp.codec.TILE - 1) / rdp.codec.TILE } else { bottom / rdp.codec.TILE }
-    if tx0 >= tx1 || ty0 >= ty1 { return }
-    for ty in ty0..ty1 {
-        for tx in tx0..tx1 {
-            let i = ty * m.columns + tx
-            if m.cells[i].rough {
-                m.rough -= 1
-                if m.cells[i].due { m.due -= 1 }
-                m.cells[i] = Cell { rough: false, due: false, ..m.cells[i] }
-            }
+/// Notes that the client made the copy `moved`. Copies of rough content are as rough as that.
+pub fn Motion.copied(mut m: Motion, moved: rdp.codec.Move, now: u64) {
+    if m.rough == 0 || moved.to.is_empty() { return }
+    // A tile may be read for one tile after it was written for another.
+    m.before.clear()
+    for c in m.cells { m.before.push(c.rough) }
+    let to = moved.to
+    for row in to.y / rdp.codec.TILE..(to.y + to.height - 1) / rdp.codec.TILE + 1 {
+        for column in to.x / rdp.codec.TILE..(to.x + to.width - 1) / rdp.codec.TILE + 1 {
+            let i = row * m.columns + column
+            let c = m.cells[i]
+            if c.due { continue } // sent again anyway
+            let tile = rdp.codec.Rect { x: column * rdp.codec.TILE, y: row * rdp.codec.TILE, width: rdp.codec.TILE, height: rdp.codec.TILE }
+            let part = tile.intersection(to)
+            let is_whole = part.width == std.num.min(rdp.codec.TILE, m.width - tile.x) && part.height == std.num.min(rdp.codec.TILE, m.height - tile.y)
+            let source = rdp.codec.Rect { x: part.x - to.x + moved.x, y: part.y - to.y + moved.y, ..part }
+            let rough = (c.rough && !is_whole) || m.was_rough(source)
+            if rough == c.rough && !rough { continue }
+            if rough && !c.rough { m.rough += 1 } else if c.rough && !rough { m.rough -= 1 }
+            m.cells[i] = Cell { rough, ..c.owe(0, now) }
         }
     }
 }
 
-/// Notes that `tile` was sent without loss in `size` bytes.
-pub fn Motion.sharp(mut m: Motion, tile: rdp.codec.Rect, size: u64, now: u64) {
-    let i = m.index(tile)
-    if m.cells[i].rough { m.rough -= 1 }
-    if m.cells[i].due { m.due -= 1 }
-    m.cells[i] = Cell { size, rough: false, due: false, ..m.cells[i].owe(size, now) }
+/// Whether any tile that `area` touches was rough before the copy.
+priv fn Motion.was_rough(m: Motion, area: rdp.codec.Rect) -> bool {
+    for row in area.y / rdp.codec.TILE..(area.y + area.height - 1) / rdp.codec.TILE + 1 {
+        for column in area.x / rdp.codec.TILE..(area.x + area.width - 1) / rdp.codec.TILE + 1 {
+            if m.before[row * m.columns + column] { return true }
+        }
+    }
+    false
+}
+
+/// Notes that `part` of a tile was sent without loss in `size` bytes. The tile is sharp again only
+/// if that was all of it.
+pub fn Motion.sharp(mut m: Motion, part: rdp.codec.Rect, size: u64, now: u64) {
+    let i = m.index(part)
+    let c = m.cells[i].owe(size, now)
+    let is_whole = part.width == std.num.min(rdp.codec.TILE, m.width - part.x) && part.height == std.num.min(rdp.codec.TILE, m.height - part.y)
+    if !is_whole {
+        // As video all of it would be sent, so what all of it took still says what that saves.
+        m.cells[i] = Cell { size: std.num.max(size, c.size), ..c }
+        return
+    }
+    if c.rough { m.rough -= 1 }
+    if c.due { m.due -= 1 }
+    m.cells[i] = Cell { size, rough: false, due: false, ..c }
 }
 
 /// Appends tiles that have come to rest since they were sent as video. Send them again. There are at

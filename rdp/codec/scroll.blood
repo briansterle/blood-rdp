@@ -114,7 +114,8 @@ priv fn count_sound_tiles(area: Rect, is_sound: Rect -> bool) -> u64 {
 /// Finds what moved within `area`, which starts at a tile. Make the copies in the order given and
 /// look at the result again: where several distances mix, one may read what another wrote.
 /// `is_sound` tells whether the peer has exactly what `old` shows in an area.
-fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool) -> Vec<Move> {
+/// Only a `thorough` search, which costs more, finds what moved sideways too.
+fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, thorough: bool, is_sound: Rect -> bool) -> Vec<Move> {
     let moves: Vec<Move> = []
     let columns = (area.width + TILE - 1) / TILE
     if area.height < LEAST_ROWS { return moves }
@@ -131,7 +132,7 @@ fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: R
             if moves.len() > 0 { return moves }
         }
     }
-    if sound >= 2 { m.drag_moves(old, new, area, is_sound, mut moves) }
+    if thorough && sound >= 2 { m.drag_moves(old, new, area, is_sound, mut moves) }
     moves
 }
 

@@ -182,65 +182,71 @@ static inline uint32_t clamp_u8(int32_t v) {
     return (uint32_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+/* Lets the compiler use wider registers where the processor has them. */
+#if defined(__x86_64__) && defined(__linux__)
+#define WIDE __attribute__((target_clones("avx2", "default"), optimize("O3")))
+#else
+#define WIDE
+#endif
+
+WIDE static void draw_luma(const uint32_t *restrict from, uint8_t *restrict to, size_t width) {
+    for (size_t x = 0; x < width; x++) {
+        uint32_t p = from[x];
+        to[x] = (uint8_t)((54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 18 * (p & 255)) >> 8);
+    }
+}
+
+/* One chroma sample for each square of four pixels from two rows. */
+WIDE static void draw_chroma(const uint32_t *restrict above, const uint32_t *restrict below, uint8_t *restrict u,
+                             uint8_t *restrict v, size_t pairs) {
+    for (size_t i = 0; i < pairs; i++) {
+        uint32_t a = above[2 * i], b = above[2 * i + 1], c = below[2 * i], d = below[2 * i + 1];
+        int32_t red = (int32_t)(((a >> 16 & 255) + (b >> 16 & 255) + (c >> 16 & 255) + (d >> 16 & 255)) >> 2);
+        int32_t green = (int32_t)(((a >> 8 & 255) + (b >> 8 & 255) + (c >> 8 & 255) + (d >> 8 & 255)) >> 2);
+        int32_t blue = (int32_t)(((a & 255) + (b & 255) + (c & 255) + (d & 255)) >> 2);
+        u[i] = (uint8_t)(((-29 * red - 99 * green + 128 * blue) >> 8) + 128);
+        v[i] = (uint8_t)(((128 * red - 116 * green - 12 * blue) >> 8) + 128);
+    }
+}
+
 /* Converts `area` of ARGB pixels (0xFFRRGGBB) into I420 `planes` using full-range BT.709.
- * `ax` and `ay` must be even. Processes 2x2 blocks in one pass so each pixel is read once. */
+ * `ax` and `ay` must be even. */
 void rh_draw_planes(uint8_t *planes, size_t plane_bytes, uint32_t pw, uint32_t ph,
                     const uint32_t *pixels, size_t pixel_count, uint32_t img_w, uint32_t img_h,
                     uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah) {
     if (aw == 0 || ah == 0 || (ax & 1u) || (ay & 1u)) return;
     if ((uint64_t)ax + aw > img_w || (uint64_t)ay + ah > img_h) return;
     if (img_w > pw || img_h > ph) return;
-    size_t luma = (size_t)pw * ph;
-    size_t cs = luma / 4;
-    if (plane_bytes < luma + 2 * cs || pixel_count < (size_t)img_w * img_h) return;
-    size_t half = pw / 2;
-    for (uint32_t row = 0; row < (ah + 1) / 2; row++) {
-        uint32_t y = ay + row * 2;
-        int has_below = (y + 1 < ay + ah);
-        uint32_t below = y + 1 < img_h ? y + 1 : img_h - 1;
-        const uint32_t *p0 = pixels + (size_t)y * img_w + ax;
-        const uint32_t *p1 = pixels + (size_t)below * img_w + ax;
-        uint8_t *y0 = planes + (size_t)y * pw + ax;
-        uint8_t *y1 = planes + (size_t)(y + 1) * pw + ax;
-        uint8_t *u = planes + luma + (size_t)(y / 2) * half + ax / 2;
-        uint8_t *v = u + cs;
-        uint32_t pairs = aw / 2;
-        for (uint32_t col = 0; col < pairs; col++) {
-            uint32_t x = col * 2;
-            uint32_t a = p0[x], b = p0[x + 1], c = p1[x], d = p1[x + 1];
-            int32_t ra = (int32_t)((a >> 16) & 255u), ga = (int32_t)((a >> 8) & 255u), ba = (int32_t)(a & 255u);
-            int32_t rb = (int32_t)((b >> 16) & 255u), gb = (int32_t)((b >> 8) & 255u), bb = (int32_t)(b & 255u);
-            int32_t rc = (int32_t)((c >> 16) & 255u), gc = (int32_t)((c >> 8) & 255u), bc = (int32_t)(c & 255u);
-            int32_t rd = (int32_t)((d >> 16) & 255u), gd = (int32_t)((d >> 8) & 255u), bd = (int32_t)(d & 255u);
-            y0[x] = (uint8_t)((54 * ra + 183 * ga + 18 * ba) >> 8);
-            y0[x + 1] = (uint8_t)((54 * rb + 183 * gb + 18 * bb) >> 8);
-            if (has_below) {
-                y1[x] = (uint8_t)((54 * rc + 183 * gc + 18 * bc) >> 8);
-                y1[x + 1] = (uint8_t)((54 * rd + 183 * gd + 18 * bd) >> 8);
-            }
-            int32_t r = (ra + rb + rc + rd) >> 2;
-            int32_t g = (ga + gb + gc + gd) >> 2;
-            int32_t l = (ba + bb + bc + bd) >> 2;
-            u[col] = (uint8_t)(((-29 * r - 99 * g + 128 * l) >> 8) + 128);
-            v[col] = (uint8_t)(((128 * r - 116 * g - 12 * l) >> 8) + 128);
-        }
+    size_t luma = (size_t)pw * ph, half = pw / 2;
+    if (plane_bytes < luma + luma / 2 || pixel_count < (size_t)img_w * img_h) return;
+    for (uint32_t y = ay; y < ay + ah; y += 2) {
+        const uint32_t *above = pixels + (size_t)y * img_w + ax;
+        /* The last row and column of an odd size count twice. */
+        const uint32_t *below = y + 1 < img_h ? above + img_w : above;
+        draw_luma(above, planes + (size_t)y * pw + ax, aw);
+        if (y + 1 < ay + ah) draw_luma(below, planes + (size_t)(y + 1) * pw + ax, aw);
+        uint8_t *u = planes + luma + (size_t)(y / 2) * half + ax / 2, *v = u + luma / 4;
+        draw_chroma(above, below, u, v, aw / 2);
         if (aw & 1u) {
-            uint32_t x = pairs * 2;
-            uint32_t a = p0[x], c = p1[x];
-            int32_t ra = (int32_t)((a >> 16) & 255u), ga = (int32_t)((a >> 8) & 255u), ba = (int32_t)(a & 255u);
-            int32_t rc = (int32_t)((c >> 16) & 255u), gc = (int32_t)((c >> 8) & 255u), bc = (int32_t)(c & 255u);
-            y0[x] = (uint8_t)((54 * ra + 183 * ga + 18 * ba) >> 8);
-            if (has_below) y1[x] = (uint8_t)((54 * rc + 183 * gc + 18 * bc) >> 8);
-            int32_t r = (ra + ra + rc + rc) >> 2;
-            int32_t g = (ga + ga + gc + gc) >> 2;
-            int32_t l = (ba + ba + bc + bc) >> 2;
-            u[pairs] = (uint8_t)(((-29 * r - 99 * g + 128 * l) >> 8) + 128);
-            v[pairs] = (uint8_t)(((128 * r - 116 * g - 12 * l) >> 8) + 128);
+            uint32_t up[2] = {above[aw - 1], above[aw - 1]}, down[2] = {below[aw - 1], below[aw - 1]};
+            draw_chroma(up, down, u + aw / 2, v + aw / 2, 1);
         }
     }
 }
 
-/* Converts `area` from strided I420 planes directly into ARGB `pixels`, sharing chroma per 2x2 block. */
+/* Draws `pairs` times two pixels of one row. Every two share their chroma. */
+WIDE static void show_row(const uint8_t *restrict luma, const uint8_t *restrict u, const uint8_t *restrict v,
+                          uint32_t *restrict to, size_t pairs) {
+    for (size_t i = 0; i < pairs; i++) {
+        int32_t b = (int32_t)u[i] - 128, r = (int32_t)v[i] - 128;
+        int32_t red = 403 * r, green = -48 * b - 120 * r, blue = 475 * b;
+        int32_t one = (int32_t)luma[2 * i] << 8, two = (int32_t)luma[2 * i + 1] << 8;
+        to[2 * i] = 0xFF000000u | clamp_u8(one + red) << 16 | clamp_u8(one + green) << 8 | clamp_u8(one + blue);
+        to[2 * i + 1] = 0xFF000000u | clamp_u8(two + red) << 16 | clamp_u8(two + green) << 8 | clamp_u8(two + blue);
+    }
+}
+
+/* Converts `area` from strided I420 planes directly into ARGB pixels. */
 static void show_strided(const uint8_t *y_plane, size_t y_stride,
                          const uint8_t *u_plane, const uint8_t *v_plane, size_t uv_stride,
                          uint32_t max_w, uint32_t max_h,
@@ -250,56 +256,23 @@ static void show_strided(const uint8_t *y_plane, size_t y_stride,
     if ((uint64_t)ax + aw > img_w || (uint64_t)ay + ah > img_h) return;
     if ((uint64_t)ax + aw > max_w || (uint64_t)ay + ah > max_h) return;
     if (pixel_count < (size_t)img_w * img_h) return;
-    uint32_t end_x = ax + aw;
-    uint32_t end_y = ay + ah;
-    for (uint32_t y = ay; y < end_y;) {
-        int has_next = (y + 1 < end_y) && ((y & 1u) == 0);
-        const uint8_t *y0 = y_plane + (size_t)y * y_stride;
-        const uint8_t *y1 = y0 + y_stride;
-        const uint8_t *u = u_plane + (size_t)(y / 2) * uv_stride;
-        const uint8_t *v = v_plane + (size_t)(y / 2) * uv_stride;
-        uint32_t *d0 = pixels + (size_t)y * img_w;
-        uint32_t *d1 = d0 + img_w;
-        uint32_t x = ax;
-        if (x & 1u) {
-            int32_t b = (int32_t)u[x / 2] - 128;
-            int32_t r = (int32_t)v[x / 2] - 128;
-            int32_t dr = 403 * r, dg = -48 * b - 120 * r, db = 475 * b;
-            int32_t l = (int32_t)y0[x] << 8;
-            d0[x] = 0xFF000000u | (clamp_u8(l + dr) << 16) | (clamp_u8(l + dg) << 8) | clamp_u8(l + db);
-            if (has_next) {
-                l = (int32_t)y1[x] << 8;
-                d1[x] = 0xFF000000u | (clamp_u8(l + dr) << 16) | (clamp_u8(l + dg) << 8) | clamp_u8(l + db);
-            }
-            x++;
+    uint32_t end = ax + aw, first = ax + (ax & 1u); /* the first even column */
+    size_t pairs = (end - first) / 2;
+    for (uint32_t y = ay; y < ay + ah; y++) {
+        const uint8_t *luma = y_plane + (size_t)y * y_stride;
+        const uint8_t *u = u_plane + (size_t)(y / 2) * uv_stride, *v = v_plane + (size_t)(y / 2) * uv_stride;
+        uint32_t *to = pixels + (size_t)y * img_w;
+        show_row(luma + first, u + first / 2, v + first / 2, to + first, pairs);
+        /* A pixel without its neighbor, at either end. */
+        uint32_t lone[2] = {ax, end - 1};
+        bool is_lone[2] = {(ax & 1u) != 0, (end & 1u) != 0 && end > first};
+        for (int i = 0; i < 2; i++) {
+            if (!is_lone[i]) continue;
+            uint8_t twice[2] = {luma[lone[i]], luma[lone[i]]};
+            uint32_t shown[2];
+            show_row(twice, u + lone[i] / 2, v + lone[i] / 2, shown, 1);
+            to[lone[i]] = shown[0];
         }
-        for (; x + 1 < end_x; x += 2) {
-            int32_t b = (int32_t)u[x / 2] - 128;
-            int32_t r = (int32_t)v[x / 2] - 128;
-            int32_t dr = 403 * r, dg = -48 * b - 120 * r, db = 475 * b;
-            int32_t l0 = (int32_t)y0[x] << 8;
-            int32_t l1 = (int32_t)y0[x + 1] << 8;
-            d0[x] = 0xFF000000u | (clamp_u8(l0 + dr) << 16) | (clamp_u8(l0 + dg) << 8) | clamp_u8(l0 + db);
-            d0[x + 1] = 0xFF000000u | (clamp_u8(l1 + dr) << 16) | (clamp_u8(l1 + dg) << 8) | clamp_u8(l1 + db);
-            if (has_next) {
-                int32_t l2 = (int32_t)y1[x] << 8;
-                int32_t l3 = (int32_t)y1[x + 1] << 8;
-                d1[x] = 0xFF000000u | (clamp_u8(l2 + dr) << 16) | (clamp_u8(l2 + dg) << 8) | clamp_u8(l2 + db);
-                d1[x + 1] = 0xFF000000u | (clamp_u8(l3 + dr) << 16) | (clamp_u8(l3 + dg) << 8) | clamp_u8(l3 + db);
-            }
-        }
-        if (x < end_x) {
-            int32_t b = (int32_t)u[x / 2] - 128;
-            int32_t r = (int32_t)v[x / 2] - 128;
-            int32_t dr = 403 * r, dg = -48 * b - 120 * r, db = 475 * b;
-            int32_t l = (int32_t)y0[x] << 8;
-            d0[x] = 0xFF000000u | (clamp_u8(l + dr) << 16) | (clamp_u8(l + dg) << 8) | clamp_u8(l + db);
-            if (has_next) {
-                l = (int32_t)y1[x] << 8;
-                d1[x] = 0xFF000000u | (clamp_u8(l + dr) << 16) | (clamp_u8(l + dg) << 8) | clamp_u8(l + db);
-            }
-        }
-        y += has_next ? 2 : 1;
     }
 }
 

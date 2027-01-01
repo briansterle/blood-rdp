@@ -179,18 +179,38 @@ test "the unwrapper never traps on hostile bytes" (seed: u64, mut tape: std.Tape
     }
 }
 
-test "a full copy clears roughness on covered tiles only" {
-    let motion = Motion.new(160, 128)
-    let full = rdp.codec.Rect { x: 64, y: 0, width: 64, height: 64 }
-    let edge = rdp.codec.Rect { x: 128, y: 0, width: 32, height: 64 }
-    let partial = rdp.codec.Rect { x: 0, y: 0, width: 64, height: 64 }
-    for tile in [partial, full, edge] {
-        motion.sharp(tile, 30_000, 0)
-        assert motion.is_moving(tile, 0, false)
-        assert motion.is_rough(tile)
+test "whatever is copied, only tiles that are exact count as sharp" {
+    for seed in 0u64..40 {
+        let (width, height) = (300u64, 200u64)
+        let motion = Motion.new(width, height)
+        // Black where the client has exactly what it should.
+        let peer = rdp.codec.Image.new(width, height)
+        let line: Vec<u32> = []
+        let dice = seed * 7919 + 1
+        for now in 0u64..200 {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            let tile = rdp.codec.Rect { x: dice / 7 % 5 * 64, y: dice / 64 % 4 * 64, width: 64, height: 64 }
+            let area = peer.clip(tile)
+            match dice / 1024 % 3 {
+                0 => if motion.is_moving(area, now, true) { let _ = peer.fill(area, 0xFFFF_FFFF) },
+                1 => {
+                    let part = if dice % 2 == 0 { area } else { rdp.codec.Rect { width: area.width / 2, ..area } }
+                    let _ = peer.fill(part, rdp.codec.OPAQUE)
+                    motion.sharp(part, 500, now)
+                }
+                _ => {
+                    let to = rdp.codec.Rect { x: dice / 3 % 100, y: dice / 5 % 90, width: 20 + dice / 11 % 150, height: 10 + dice / 13 % 90 }
+                    let moved = rdp.codec.Move { to, x: dice / 17 % 120, y: dice / 19 % 90 }
+                    peer.shift_with(moved, mut line)
+                    motion.copied(moved, now)
+                }
+            }
+            for y in 0u64..4 {
+                for x in 0u64..5 {
+                    let cell = peer.clip(rdp.codec.Rect { x: x * 64, y: y * 64, width: 64, height: 64 })
+                    assert motion.is_rough(cell) || peer.plain(cell) == .Some(rdp.codec.OPAQUE)
+                }
+            }
+        }
     }
-    motion.copied(rdp.codec.Rect { x: 32, y: 0, width: 128, height: 64 }, 160, 128)
-    assert motion.is_rough(partial)
-    assert !motion.is_rough(full)
-    assert !motion.is_rough(edge)
 }

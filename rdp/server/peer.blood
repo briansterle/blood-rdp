@@ -56,6 +56,8 @@ pub linear struct Peer {
     /// Opened when something moves for the first time.
     priv video: Option<rdp.h264.Encoder>
     priv quantizer: u8
+    /// How many pictures in a row were mostly new, and not just moved.
+    priv misses: u64
     /// What 1024 pixels have been taking without loss.
     priv density: u64
     /// Tiles of the picture being sent that go to the video codec, and O(1) membership mask.
@@ -121,6 +123,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         video: .None
         quantizer: QUANTIZER
         density: 1024
+        misses: 0
         moving: []
         moving_mask: Vec.filled(((width + rdp.codec.TILE - 1) / rdp.codec.TILE) * ((height + rdp.codec.TILE - 1) / rdp.codec.TILE), false)
         moving_columns: (width + rdp.codec.TILE - 1) / rdp.codec.TILE
@@ -336,9 +339,13 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
             p.pipeline.show(now, mut p.link.tx)
         }
         if p.taken >= MIN_SEARCHED {
-            for moved in find_moves(mut p.tracker, p.motion, image, p.span) {
+            // In a film the thorough search finds nothing, so after some failures it is made now and then only.
+            let moves = p.tracker.scroll(image, p.span, p.misses < 3 || p.misses % 8 == 0)
+            let found = moves.fold(0u64) { sum, moved => sum + moved.to.width * moved.to.height }
+            p.misses = if found * 4 >= p.span.width * p.span.height { 0 } else { p.misses + 1 }
+            for moved in moves {
                 p.pipeline.copy_over(moved)
-                p.motion.copied(moved.to, image.width, image.height)
+                p.motion.copied(moved, now)
             }
         }
     }
@@ -376,10 +383,10 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
 /// Puts one change into the frame, or its tile among those for the video codec.
 priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec.Rect, scarce: bool, now: u64) needs { rdp.h264.Sys } {
     let tile = p.tracker.tile_of(changed)
-    // A tile that is rough in part is rough as a whole.
-    let area = if p.motion.is_rough(tile) { tile } else { changed }
-    let color = image.plain(area)
     let tile_idx = tile.y / rdp.codec.TILE * p.moving_columns + tile.x / rdp.codec.TILE
+    // Video meant for this tile would be drawn last, over what is newer. Then all of it goes now.
+    let area = if p.moving_mask[tile_idx] { tile } else { changed }
+    let color = image.plain(area)
     if color is .None && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
         p.planes.draw(image, tile)
         // It may be there from before the network was full. Clients refuse areas that overlap.
@@ -389,25 +396,20 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
         }
         return
     }
-    // Video meant for this tile would be drawn last, over what is newer.
     if p.moving_mask[tile_idx] {
         p.moving_mask[tile_idx] = false
         p.moving.retain { other => other != tile }
     }
     if color is .Some(one) {
-        p.motion.sharp(tile, PLAIN_SIZE, now)
+        p.motion.sharp(area, PLAIN_SIZE, now)
         p.pipeline.fill(area, one)
         return
     }
     p.coded.clear()
     p.planar.encode(image, area, .TopDown, mut p.coded)
-    p.motion.sharp(tile, p.coded.len(), now)
+    p.motion.sharp(area, p.coded.len(), now)
     p.density = (p.density * 15 + p.coded.len() * 1024 / (area.width * area.height)) / 16
     p.pipeline.draw(.Planar, area, p.coded, mut p.link.tx)
-}
-
-priv fn find_moves(mut tracker: rdp.codec.Tracker, motion: rdp.graphics.Motion, image: rdp.codec.Image, span: rdp.codec.Rect) -> Vec<rdp.codec.Move> {
-    tracker.scroll(image, span) { area => motion.is_rough(area) }
 }
 
 /// Puts the tiles that go to the video codec into the frame.
