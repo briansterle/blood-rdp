@@ -112,6 +112,8 @@ pub struct Clipboard {
     /// The peer's lists that are still good, by our numbers for them, and the last number.
     priv lists: Vec<u32>
     priv last_list: u32
+    /// Stream IDs of file-part requests still waiting for an answer.
+    priv asked_parts: Vec<u32>
 }
 
 pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
@@ -127,6 +129,7 @@ pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
         shelf: Shelf.new()
         lists: []
         last_list: 0
+        asked_parts: []
     }
 }
 
@@ -252,6 +255,8 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
         CB_FILECONTENTS_RESPONSE => {
             let answer = Reader.new(body)
             let stream = answer.u32_le()?
+            let .Some(i) = c.asked_parts.find_index({ one => one == stream }) else { return .None }
+            let _ = c.asked_parts.try_remove(i)
             return .Some(.Part { stream, bytes: if msg_flags & CB_RESPONSE_OK == 0 { .None } else { .Some(answer.rest().to_vec()) } })
         }
         // Format list acks and the temporary folder need no action here.
@@ -293,7 +298,8 @@ pub fn encode_part(stream: u32, bytes: Option<Vec<u8>>) -> Vec<u8> {
 pub fn Clipboard.ask_part(mut c: Clipboard, wish: FileWish, mut out: Vec<Vec<u8>>) -> Option<ClipboardNews> {
     // Older peers ignore the upper half of an offset and would send another part of the file.
     let too_far = !c.peer.huge_files && wish.part is .Bytes { offset, .. } && offset > 0xFFFF_FFFF
-    if too_far || !c.lists.contains(wish.list) { return .Some(.Part { stream: wish.stream, bytes: .None }) }
+    if too_far || !c.lists.contains(wish.list) || c.asked_parts.len() >= MAX_PART_WISHES { return .Some(.Part { stream: wish.stream, bytes: .None }) }
+    c.asked_parts.push(wish.stream)
     out.push(encode_header(CB_FILECONTENTS_REQUEST, 0, encode_wish(wish, c.peer.locks)))
     .None
 }

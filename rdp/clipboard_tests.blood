@@ -298,6 +298,13 @@ test "a peer that does not read its answers gets no more" {
     assert out == [message(5, 2, [])]
 }
 
+test "unsolicited file content responses are ignored" {
+    let (client, _) = connected()?
+    let out: Vec<Vec<u8>> = []
+    let body: Vec<u8> = [99, 0, 0, 0, 1, 2, 3]
+    assert client.receive(message(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_OK, body), false, mut out)? == .None
+}
+
 test "no clipboard decoder traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
     let msg: Vec<u8> = []
     for i in 0..tape.pick(300) {

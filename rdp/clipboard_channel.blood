@@ -3,6 +3,8 @@ namespace rdp
 
 /// Most messages that wait to leave. A peer that causes more does not read them.
 const MAX_CLIPBOARD_WAITING: u64 = 1024
+/// Most decoded events queued for the session loop to drain.
+const MAX_CLIPBOARD_NEWS: u64 = 512
 
 /// How much may wait while the peer can still ask for more.
 const CLIPBOARD_BUSY: u64 = 64 * 1024
@@ -38,7 +40,10 @@ pub fn ClipboardChannel.receive(mut c: ClipboardChannel, chunk: [u8]) {
     if (try c.joiner.take(chunk)) is .Ok(.Some(message)) {
         let replies: Vec<Vec<u8>> = []
         let busy = c.outbox.bytes() > CLIPBOARD_BUSY
-        if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) { c.news.push_back(news) }
+        if (try c.clipboard.receive(message, busy, mut replies)) is .Ok(.Some(news)) {
+            let duplicate = news is .ListWanted { list, .. } && c.news.any({ one => one is .ListWanted { list: same, .. } && same == list })
+            if !duplicate && c.news.len() < MAX_CLIPBOARD_NEWS { c.news.push_back(news) }
+        }
         c.send(replies)
     }
 }
