@@ -238,8 +238,12 @@ priv fn next_block(mut s: Source) -> (u64, u64, u64) fails { Error } {
     (kind, from, from + size - 6)
 }
 
+/// Most clipping rectangles accepted in one RemoteFX or Progressive region.
+const MAX_REGION_RECTS: u64 = 1024
+
 /// Reads `count` rectangles and moves them by `x`, `y`.
 priv fn read_places(mut s: Source, count: u64, x: u64, y: u64) -> Vec<Rect> fails { Error } {
+    if count > MAX_REGION_RECTS { fail .Malformed }
     let rects: Vec<Rect> = []
     for _ in 0..count {
         let left = s.u16()?
