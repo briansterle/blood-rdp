@@ -82,9 +82,11 @@ int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
 
 static rh_lib open_library(void) {
 #if defined(_WIN32)
-    static const char *const names[] = {"openh264-8.dll", "openh264-7.dll", "openh264.dll"};
+    static const char *const names[] = {"openh264-8.dll", "openh264-7.dll", "openh264.dll", "openh264-2.6.0-win64.dll"}; /* as Cisco calls it */
     rh_lib library = NULL;
-    for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = LoadLibraryA(names[i]);
+    /* Not from the current folder, which is where an .rdp file came from. */
+    const DWORD places = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = LoadLibraryExA(names[i], NULL, places);
     return library;
 #else
     static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so",
