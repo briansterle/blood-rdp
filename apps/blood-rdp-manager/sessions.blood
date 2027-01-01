@@ -9,8 +9,11 @@ pub struct Order {
     pub title: str
     pub address: Address
     pub gateway: Option<Gateway> = .None
+    /// An `.rdp` file that says where to go, in place of the address and the gateway.
+    pub file: Option<str> = .None
     pub account: Option<Account>
-    pub size: Size
+    /// `.None` leaves it to the file.
+    pub size: Option<Size>
     pub full_screen: bool = false
     /// Empty lets the computer ask for it on its own logon screen.
     pub password: str
@@ -142,12 +145,25 @@ priv fn session_program() -> Option<str> needs { std.sys.Process, std.sys.Env, s
     std.sys.which("blood-rdp", .BinaryOnly)
 }
 
-/// The command line for `order`. It never holds the password.
+/// The command line for `order`. It never holds the password, or the token of a file.
 priv fn session_args(order: Order) -> Vec<str> {
-    let args = [order.address.host.clone(), "--managed", "--title", order.title.clone(), "--port", "${order.address.port}", "--size", order.size.text()]
-    if order.gateway is .Some(gateway) {
-        args.push("--gateway")
-        args.push(gateway.text())
+    let place = match order.file {
+        // A leading dash would make the file an option.
+        .Some(path) => if path.starts_with("-") { "./$path" } else { path.clone() },
+        .None => order.address.host.clone(),
+    }
+    let args = [place, "--managed", "--title", order.title.clone()]
+    if order.file is .None {
+        args.push("--port")
+        args.push("${order.address.port}")
+        if order.gateway is .Some(gateway) {
+            args.push("--gateway")
+            args.push(gateway.text())
+        }
+    }
+    if order.size is .Some(size) {
+        args.push("--size")
+        args.push(size.text())
     }
     if order.full_screen { args.push("--full-screen") }
     if order.account is .Some(account) {

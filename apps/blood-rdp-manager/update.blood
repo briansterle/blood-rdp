@@ -36,6 +36,7 @@ priv fn Sheet.device(sheet: Sheet) -> Option<u64> {
         .Remove { id } => .Some(id),
         .Problem(problem) => .Some(problem.id),
         .Doubt(doubt) => .Some(doubt.id),
+        .BadFile { .. } => .None,
     }
 }
 
@@ -113,6 +114,15 @@ priv fn change(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .None => s.ask(.Logon(Logon.of(s.devices[at])), mut cmds),
             }
         },
+        .FileRead { file, pc } => {
+            let known = s.devices.find_index(|d| d.file is .Some(old) && old.path == file.path)
+            if known is .None { s.add(pc.clone()) }
+            let at = known ?? s.devices.len() - 1
+            s.devices[at].pc = Computer { last_connected: s.devices[at].pc.last_connected, ..pc.clone() }
+            s.devices[at].file = .Some(file.clone())
+            log_on(mut s, at, mut cmds)
+        }
+        .FileRefused { name, text } => s.ask(.BadFile { name: name.clone(), text: text.clone() }, mut cmds),
         .Heard(report) => hear(mut s, report),
         .Now(now) => s.now = now,
         .SystemTheme(theme) => s.machine.theme = theme,
@@ -133,7 +143,7 @@ priv fn State.add(mut s: State, move pc: Computer) {
 }
 
 priv fn State.save(mut s: State) {
-    s.todo.push(.Save(Library { computers: [d.pc.clone() for d in s.devices], settings: s.settings }))
+    s.todo.push(.Save(Library { computers: [d.pc.clone() for d in s.devices if d.file is .None], settings: s.settings }))
 }
 
 /// Opens a dialog with the cursor in its first empty field. News on the screen waits again.
@@ -142,7 +152,7 @@ priv fn State.ask(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
     match sheet {
         .Editor(_) => cmds.focus(HOST_ID),
         .Logon(logon) => cmds.focus(if logon.user.is_empty() { USER_ID } else { PASSWORD_ID }),
-        .Remove { .. } | .Problem(_) | .Doubt(_) => cmds.focus(SUBMIT_ID),
+        .Remove { .. } | .Problem(_) | .Doubt(_) | .BadFile { .. } => cmds.focus(SUBMIT_ID),
     }
     s.sheet = .Some(sheet)
 }
@@ -178,7 +188,13 @@ priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
             return
         }
     }
-    let pc = s.devices[at].pc
+    // A web page may have put a new file in the place of the old one.
+    if s.devices[at].file is .Some(file) { s.todo.push(.ReadFile(file.path.clone())) } else { log_on(mut s, at, mut cmds) }
+}
+
+/// Starts a session with the saved password, or asks for one.
+priv fn log_on(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    let Device { id, pc, .. } = s.devices[at].clone()
     match pc.account {
         .Some(account) if s.machine.vault => s.todo.push(.FindPassword { id, key: vault_key(pc, account) }),
         _ => s.ask(.Logon(Logon.of(s.devices[at])), mut cmds),
@@ -188,7 +204,9 @@ priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
 priv fn start(mut s: State, at: u64, move account: Option<Account>, move password: str) {
     let d = s.devices[at].clone()
     if !(d.phase is .Idle) { return }
-    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, gateway: d.pc.gateway, account, size: d.pc.size ?? s.settings.size, full_screen: d.pc.full_screen, password })
+    let file: Option<str> = if d.file is .Some(opened) { .Some(opened.path.clone()) } else { .None }
+    let size: Option<Size> = if file is .Some(_) && d.pc.size is .Some(_) { .None } else { .Some(d.pc.size ?? s.settings.size) }
+    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, gateway: d.pc.gateway, file, account, size, full_screen: d.pc.full_screen, password })
 }
 
 priv fn launch(mut s: State, at: u64, move order: Order) {
@@ -214,7 +232,7 @@ priv fn hear(mut s: State, report: Report) {
         .Connected => {
             s.devices[at].phase = .Connected
             s.devices[at].pc.last_connected = .Some(s.now)
-            s.save()
+            if s.devices[at].file is .None { s.save() }
         }
         .Ended => s.devices[at].phase = .Idle,
         .Failed { reason, text } => {
@@ -290,7 +308,7 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
         }
         .Some(.Problem(problem)) => {
             s.sheet = .None
-            if s.find(problem.id) is .Some(at) && advise(s.devices[at].pc, problem.reason).login {
+            if s.find(problem.id) is .Some(at) && advise(s.devices[at], problem.reason).login {
                 let logon = Logon.of(s.devices[at])
                 s.ask(.Logon(if problem.account is .Some(tried) { Logon { user: tried.text(), ..logon } } else { logon }), mut cmds)
             } else {
@@ -299,6 +317,7 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
             next_news(mut s)
         }
         .Some(.Doubt(_)) => close_sheet(mut s), // `.Trust` is the other button
+        .Some(.BadFile { .. }) => close_sheet(mut s),
     }
 }
 
@@ -309,6 +328,7 @@ priv fn keep(mut s: State, editor: Editor, pc: Computer) {
         .Some(id) => if s.find(id) is .Some(at) {
             let old = s.devices[at].pc.clone()
             s.devices[at].pc = Computer { favorite: old.favorite, last_connected: old.last_connected, ..pc.clone() }
+            s.devices[at].file = .None
             forget(mut s, old)
         },
     }
@@ -322,7 +342,7 @@ priv fn keep(mut s: State, editor: Editor, pc: Computer) {
 priv fn forget(mut s: State, pc: Computer) {
     let .Some(account) = pc.account else { return }
     let key = vault_key(pc, account)
-    let used = s.devices.find_index(|d| d.pc.account is .Some(one) && vault_key(d.pc, one) == key) is .Some(_)
+    let used = s.devices.find_index(|d| d.file is .None && d.pc.account is .Some(one) && vault_key(d.pc, one) == key) is .Some(_)
     if s.machine.vault && !used { s.todo.push(.ForgetPassword { key }) }
 }
 

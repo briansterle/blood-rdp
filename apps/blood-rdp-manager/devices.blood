@@ -61,11 +61,13 @@ priv fn heading(mut v: ui.View<Msg>, group: str, open: bool, skin: Skin) {
 priv fn device_keys(mut v: ui.View<Msg>, devices: [Device], at: u64, down: u64) {
     let id = devices[at].id
     let cmd = ui.Mods { cmd: true }
-    v.on_key(.Char { ch: 'e' }, cmd, .Edit { id })
-    v.on_key(.Char { ch: 'd' }, cmd, .Duplicate { id })
-    v.on_key(.Char { ch: 't' }, cmd, .ToggleFavorite { id })
-    v.on_key(.Delete, ui.Mods {}, .Remove { id })
-    v.on_key(.Backspace, ui.Mods {}, .Remove { id })
+    if devices[at].file is .None {
+        v.on_key(.Char { ch: 'e' }, cmd, .Edit { id })
+        v.on_key(.Char { ch: 'd' }, cmd, .Duplicate { id })
+        v.on_key(.Char { ch: 't' }, cmd, .ToggleFavorite { id })
+        v.on_key(.Delete, ui.Mods {}, .Remove { id })
+        v.on_key(.Backspace, ui.Mods {}, .Remove { id })
+    }
     let here = v.scope_id()
     if at > 0 { v.on_key(.Left, ui.Mods {}, .Focus(here.index(devices[at - 1].id))) }
     if at + 1 < devices.len() { v.on_key(.Right, ui.Mods {}, .Focus(here.index(devices[at + 1].id))) }

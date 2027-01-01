@@ -28,12 +28,19 @@ pub fn State.shown(s: State) -> Vec<Device> {
     found
 }
 
-/// The cards under their headings: first those without a group, then the groups by name.
+priv const OPENED: str = "Opened Files"
+
+/// The cards under their headings: first those from files, then those without a group, then the groups
+/// by name.
 pub fn State.sections(s: State) -> Vec<Section> {
     let shown = s.shown()
     if s.page is .Favorites { return if shown.is_empty() { [] } else { [Section { name: "", devices: shown }] } }
-    let names = distinct([d.pc.group.clone() for d in shown])
-    [Section { name: name.clone(), devices: [d.clone() for d in shown if d.pc.group == name] } for name in names]
+    let (opened, saved) = ([d.clone() for d in shown if d.file is .Some(_)], [d.clone() for d in shown if d.file is .None])
+    let sections: Vec<Section> = if opened.is_empty() { [] } else { [Section { name: OPENED, devices: opened }] }
+    for name in distinct([d.pc.group.clone() for d in saved]) {
+        sections.push(Section { name: name.clone(), devices: [d.clone() for d in saved if d.pc.group == name] })
+    }
+    sections
 }
 
 /// `texts` sorted, each once.
@@ -96,6 +103,10 @@ priv fn device_items(d: Device) -> Vec<Item> {
         .Idle => [Item { label: "Connect", msg: .Connect { id } }],
         .Connecting => [Item { label: "Stop Connecting", msg: .Disconnect { id } }],
         .Connected => [Item { label: "Show Window", msg: .Connect { id } }, Item { label: "Disconnect", msg: .Disconnect { id } }],
+    }
+    if d.file is .Some(file) {
+        if file.can_be_saved() { items.push(Item { label: "Add to Saved Devices…", msg: .Edit { id }, line: true }) }
+        return items
     }
     for item in [
         Item { label: "Edit…", msg: .Edit { id }, shortcut: chord("E"), line: true },

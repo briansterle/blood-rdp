@@ -8,25 +8,27 @@ pub struct Advice {
     pub login: bool = false
 }
 
-/// What to tell the user after the session with `pc` failed for `reason`. Behind a gateway the reason
+/// What to tell the user after the session with `d` failed for `reason`. Behind a gateway the reason
 /// fits either machine, and only the session program's own words say which one it was.
-pub fn advise(pc: Computer, reason: Reason) -> Advice {
-    let name = pc.title()
-    let behind = pc.gateway is .Some(_)
-    let (who, machine) = if behind { ("$name or its gateway", "PC or its gateway") } else { (name.clone(), "PC") }
+pub fn advise(d: Device, reason: Reason) -> Advice {
+    let name = d.pc.title()
+    let behind = d.pc.gateway is .Some(_)
+    let (who, pc) = if behind { ("$name or its gateway", "PC or its gateway") } else { (name.clone(), "PC") }
+    let token = d.file is .Some(file) && file.token
     match reason {
         .NoProgram => Advice { title: "Blood-RDP is not complete", text: "The program that shows the remote desktop, blood-rdp, is missing. Put it in the same folder as this app, or in a folder on your PATH." },
         .Session(.Unreachable) => Advice { title: "Unable to reach $name", text: "Make sure that the PC is on, that it is connected to the network, and that remote desktop is turned on. Also check the PC name${if behind { ", the gateway and the ports" } else { " and the port" }}." },
-        .Session(.TimedOut) => Advice { title: "$name did not answer in time", text: "The $machine accepted the connection, but did not finish setting up the session. It may be busy, or the port may belong to something else than remote desktop." },
-        .Session(.Lost) => Advice { title: "The connection to $name was lost", text: "Check your network, then try again. The $machine may also have ended the session." },
-        .Session(.Insecure) => Advice { title: "Unable to secure the connection to $name", text: "The $machine answered, but the two sides could not agree on encryption. Check that the port belongs to remote desktop." },
+        .Session(.TimedOut) => Advice { title: "$name did not answer in time", text: "The $pc accepted the connection, but did not finish setting up the session. It may be busy, or the port may belong to something else than remote desktop." },
+        .Session(.Lost) => Advice { title: "The connection to $name was lost", text: "Check your network, then try again. The $pc may also have ended the session." },
+        .Session(.Insecure) => Advice { title: "Unable to secure the connection to $name", text: "The $pc answered, but the two sides could not agree on encryption. Check that the port belongs to remote desktop." },
         .Session(.Intercepted) => Advice { title: "The connection to $name is not safe", text: "Another machine seems to sit between you and the PC. Blood-RDP stopped before it sent your password. Do not connect over this network." },
         .Session(.LoginRequired) => Advice { title: "$name needs a user name and password", text: "Try again and fill in both.", login: true },
-        .Session(.WrongLogin) => Advice { title: "$who did not accept the login", text: "Check the user name and the password.${if behind { " The gateway gets the same ones as the PC." } else { "" }} For an account of a domain, write DOMAIN\\user.", login: true },
+        .Session(.WrongLogin) => Advice { title: "$who did not accept the login", text: "Check the user name and the password.${if behind && !token { " The gateway gets the same ones as the PC." } else { "" }} For an account of a domain, write DOMAIN\\user.", login: true },
         .Session(.PasswordExpired) => Advice { title: "Your password has expired", text: "Change it on the PC itself or on another computer that uses the same account, then try again.", login: true },
         .Session(.Unlicensed) => Advice { title: "$name has no license for this computer", text: "The PC needs a license for each computer or user that connects, and has none left. Ask its administrator.", login: false },
-        .Session(.AccountRefused) => Advice { title: "$who did not let you in", text: "The password may be right, but the $machine does not accept this account now. Ask its administrator, or use another account.", login: true },
-        .Session(.Unsupported) => Advice { title: "$who refused the connection", text: "The $machine requires something that Blood-RDP does not support." },
+        .Session(.AccountRefused) if token => Advice { title: "$who did not let you in", text: "A file like this one works only for a few minutes. Get a new one from the same place and open that. If it does not help, ask the administrator." },
+        .Session(.AccountRefused) => Advice { title: "$who did not let you in", text: "The password may be right, but the $pc does not accept this account now. Ask its administrator, or use another account.", login: true },
+        .Session(.Unsupported) => Advice { title: "$who refused the connection", text: "The $pc requires something that Blood-RDP does not support." },
         .Session(.Other) => Advice { title: "Unable to connect to $name", text: "Something went wrong with the session. Try again, or check the settings of this PC." },
     }
 }

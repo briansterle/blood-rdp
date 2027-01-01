@@ -1,7 +1,7 @@
 namespace blood_rdp_manager
 
 priv fn corp(move password: str) -> Order {
-    Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: Size { width: 800, height: 600 }, full_screen: true, password, accept: .Some("bb") }
+    Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: .Some(Size { width: 800, height: 600 }), full_screen: true, password, accept: .Some("bb") }
 }
 
 /// Puts a stand-in for the session program first on `PATH` and runs it until it ends.
@@ -78,14 +78,24 @@ test "the password is in the child's environment and not on its command line" {
 test "a session goes through the gateway of its computer" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
         let order = Order { gateway: .Some(Gateway { host: "gate" }), ..corp("") }
-        assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --size 800x600 --gateway gate --full-screen -u ana -d CORP --replace-pin bb")]
+        assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --gateway gate --size 800x600 --full-screen -u ana -d CORP --replace-pin bb")]
+    }
+}
+
+test "a session with a file gets its path, and none of the secrets this program was started with" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RDP_GATEWAY_PASSWORD", "stale")
+        std.sys.Env.Test.set("BLOOD_RDP_GATEWAY_TOKEN", "stale")
+        let order = Order { gateway: .Some(Gateway { host: "gate" }), file: .Some("/tmp/my work.rdp"), size: .None, full_screen: false, accept: .None, ..corp("") }
+        assert play_order(fail_with("$$* | $$BLOOD_RDP_GATEWAY_PASSWORD$$BLOOD_RDP_GATEWAY_TOKEN"), order, 10)? == [failed("/tmp/my work.rdp --managed --title Build box -u ana -d CORP | ")]
+        assert play_order(fail_with("$$1"), Order { file: .Some("-u.rdp"), ..order }, 10)? == [failed("./-u.rdp")]
     }
 }
 
 test "a missing session program is its own error" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, Sessions.Live } {
         std.sys.Env.Test.set("PATH", "/nowhere")
-        let order = Order { title: "Build box", address: Address { host: "build" }, account: .None, size: Size { width: 800, height: 600 }, password: "" }
+        let order = Order { title: "Build box", address: Address { host: "build" }, account: .None, size: .Some(Size { width: 800, height: 600 }), password: "" }
         assert (try Sessions.start(1, order)) is .Err(.NoProgram)
     }
 }

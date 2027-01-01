@@ -32,6 +32,10 @@ priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
                     .Remove { id } => remove_question(mut v, s, id, skin),
                     .Problem(problem) => problem_report(mut v, s, problem, skin),
                     .Doubt(doubt) => certificate_question(mut v, s, doubt, skin),
+                    .BadFile { name, text } => {
+                        heading_and_text(mut v, "Unable to open $name", text, skin)
+                        buttons(mut v, "OK", true, skin, false) { .None }
+                    }
                 }
             }
         }
@@ -83,7 +87,7 @@ priv fn form_row(mut v: ui.View<Msg>, key: str, label: str, skin: Skin, field: |
 
 priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
     let c = skin.colors
-    let adding = e.target is .None
+    let adding = s.adds(e)
     heading_and_text(mut v, if adding { "Add PC" } else { "Edit PC" }, "", skin)
     v.spacer("gap", .Fill, pt(4.0))
     form_row(mut v, "host", "PC name", skin) { mut v => entry(mut v, Blank { field: .Host, label: "PC name", hint: "Host name or IP address", value: e.host.clone() }, skin) }
@@ -126,15 +130,22 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
     buttons(mut v, if adding { "Add" } else { "Save" }, e.ready() is .Some(_), skin, true, e.problem()) { .None }
 }
 
+/// Whether the form puts a computer on the list, and does not change one that is there.
+priv fn State.adds(s: State, e: Editor) -> bool {
+    let .Some(id) = e.target else { return true }
+    s.find(id) is .Some(at) && s.devices[at].file is .Some(_)
+}
+
 priv fn logon_form(mut v: ui.View<Msg>, s: State, logon: Logon, skin: Skin) {
     let .Some(at) = s.find(logon.id) else { return }
-    let pc = s.devices[at].pc
-    let shared = if pc.gateway is .Some(gateway) { " The gateway ${gateway.text()} gets them too." } else { "" }
+    let Device { pc, file, .. } = s.devices[at]
+    // A token opens the gateway without them.
+    let shared = if pc.gateway is .Some(gateway) && !(file is .Some(one) && one.token) { " The gateway ${gateway.text()} gets them too." } else { "" }
     heading_and_text(mut v, "Enter Your Credentials", "They will be used to connect to ${pc.title()}.$shared", skin)
     v.spacer("gap", .Fill, pt(4.0))
     form_row(mut v, "user", "User name", skin) { mut v => entry(mut v, Blank { field: .User, label: "User name", hint: "user, DOMAIN\\user or user@domain", value: logon.user.clone() }, skin) }
     form_row(mut v, "password", "Password", skin) { mut v => password_entry(mut v, "", logon.password, skin) }
-    if s.machine.vault || pc.account is .None {
+    if file is .None && (s.machine.vault || pc.account is .None) {
         v.row("keep", ui.Box { pad: ui.Insets { left: FORM_LABEL_W + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             tick(mut v, "remember", if s.machine.vault { "Save user name and password" } else { "Save user name" }, logon.remember, skin, .SetRemember(!logon.remember))
         }
@@ -150,16 +161,16 @@ priv fn remove_question(mut v: ui.View<Msg>, s: State, id: u64, skin: Skin) {
 
 priv fn problem_report(mut v: ui.View<Msg>, s: State, problem: Problem, skin: Skin) {
     let .Some(at) = s.find(problem.id) else { return }
-    let pc = s.devices[at].pc
-    let advice = advise(pc, problem.reason)
+    let d = s.devices[at]
+    let advice = advise(d, problem.reason)
     heading_and_text(mut v, advice.title, advice.text, skin)
     // The program's own words about a missing login speak of its command line. Those about a wrong one
     // only matter where a gateway may have refused it.
-    if (!advice.login || pc.gateway is .Some(_)) && problem.reason != .Session(.LoginRequired) && !problem.text.is_empty() {
+    if (!advice.login || d.pc.gateway is .Some(_)) && problem.reason != .Session(.LoginRequired) && !problem.text.is_empty() {
         let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(skin.colors.soft) })
         v.text("reason", "Details: ${problem.text}", small)
     }
-    buttons(mut v, "Try Again", true, skin) { .Some(("Edit PC…", .Edit { id: problem.id })) }
+    buttons(mut v, "Try Again", true, skin) { if d.file is .None { .Some(("Edit PC…", .Edit { id: problem.id })) } else { .None } }
 }
 
 priv fn certificate_question(mut v: ui.View<Msg>, s: State, doubt: Doubt, skin: Skin) {
