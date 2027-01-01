@@ -9,6 +9,7 @@ struct Scan {
     file: Option<u32>
     listing: Listing
     underway: u64
+    seen: u64
     is_over: bool
     /// Whether nobody has asked for it yet.
     is_early: bool
@@ -160,7 +161,7 @@ fn Remote.probe(mut d: Remote, folder: u64, name: str) {
 fn Remote.scan(mut d: Remote, folder: u64, is_early: bool) {
     if d.scans.any({ scan => scan.folder == folder }) { return }
     let (share, path) = (d.inodes[folder].share, d.path_of(folder))
-    d.scans.push(Scan { folder, share, path: path.clone(), file: .None, listing: Listing.new(d.now), underway: 0, is_over: false, is_early, changes: [] })
+    d.scans.push(Scan { folder, share, path: path.clone(), file: .None, listing: Listing.new(d.now), underway: 0, seen: 0, is_over: false, is_early, changes: [] })
     d.ask(share, 0, .Open { path, access: .Look, how: .Open, kind: .Directory }, .Scan { folder })
 }
 
@@ -179,10 +180,12 @@ priv fn Remote.take_scan(mut d: Remote, folder: u64, share: u32, move reply: rdp
         }
         .Entry { name, facts } => {
             d.scans[i].underway -= 1
+            d.scans[i].seen += 1
             if is_showable(name) {
                 let number = d.number_of(folder, name)
                 d.scans[i].listing.put(Entry { name, facts, number, at: 0 })
             }
+            if d.scans[i].seen >= MOST_NAMES { d.scans[i].is_over = true }
         }
         // That is how the list ends, also if there is nothing in it.
         .Failed(.NoMoreFiles) => {

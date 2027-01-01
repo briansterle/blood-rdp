@@ -325,6 +325,27 @@ test "share counts are bounded and colliding long names stay within 255 bytes" {
     for share in p.remote.shares { assert share.name.len() <= LONGEST_SHARE_NAME }
 }
 
+test "a directory scan stops if the client repeats entries without ending" {
+    let p = Play.new([("\\a", "/")])
+    p.remote.take(question(1, 1, ROOT, b"work\0"))
+    let _ = p.turn()
+    p.remote.take(question(2, 1, 2, b"a\0"))
+    assert p.remote.scans.len() == 1
+    // Answer Open so a List question is sent.
+    let _ = p.turn()
+    assert p.remote.scans.len() == 1
+    p.remote.scans[0].seen = MOST_NAMES - 1
+    let asks = p.remote.take_asks()
+    assert asks.len() == 1
+    let req = rdp.DriveRequest.decode(asks[0])?
+    let ignored: Vec<Vec<u8>> = []
+    for one in rdp.hear_drives(req.answer(.Entry { name: "x", facts: rdp.FileFacts {} }), mut ignored)? {
+        p.remote.hear(one)
+    }
+    p.remote.settle()
+    assert p.remote.scans.is_empty()
+}
+
 test "only names that every system takes are trusted" {
     for name in ["a.txt", "ein Bär", ".hidden", "console"] { assert is_plain(name) }
     for name in ["a:b", "what?", "end.", "end ", "con", "NUL.txt", "com1", "a\\b", "..", ""] { assert !is_plain(name) }
