@@ -11,6 +11,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <windows.h>
 #endif
 
 enum {
@@ -81,6 +89,10 @@ typedef struct rw_window {
     SDL_AtomicInt fd;    /* the session's socket */
     SDL_AtomicInt other; /* something else to wake for, once, or -1 */
     int orders;          /* where each line asks for the window to come to the front, or -1 */
+#else
+    HANDLE orders_thread;
+    SDL_AtomicInt orders_stop;
+    int obey_orders;
 #endif
     char *clip;
     size_t clip_len;
@@ -186,6 +198,19 @@ void rw_watch(rw_window *w, int32_t fd) {
 #else
 static void want(rw_window *w, int wants) { (void)w; (void)wants; }
 void rw_watch(rw_window *w, int32_t fd) { (void)w; (void)fd; }
+
+static DWORD WINAPI watch_orders(LPVOID data) {
+    rw_window *w = (rw_window *)data;
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!in || in == INVALID_HANDLE_VALUE) return 0;
+    while (!SDL_GetAtomicInt(&w->orders_stop)) {
+        char text[64];
+        DWORD n = 0;
+        if (!ReadFile(in, text, sizeof text, &n, NULL) || n == 0) break;
+        if (memchr(text, '\n', (size_t)n)) push(w->raise_event);
+    }
+    return 0;
+}
 #endif
 
 static void close_pane(rw_pane *p) {
@@ -205,6 +230,15 @@ void rw_close(rw_window *w) {
         SDL_WaitThread(w->watcher, NULL);
     }
     for (int i = 0; i < 2; i++) if (w->wake[i] >= 0) close(w->wake[i]);
+#else
+    if (w->orders_thread) {
+        SDL_SetAtomicInt(&w->orders_stop, 1);
+        /* Retry cancel if the thread was between checking orders_stop and entering ReadFile. */
+        do {
+            CancelSynchronousIo(w->orders_thread);
+        } while (WaitForSingleObject(w->orders_thread, 1) == WAIT_TIMEOUT);
+        CloseHandle(w->orders_thread);
+    }
 #endif
     if (w->cursor) SDL_DestroyCursor(w->cursor);
     for (int i = 0; i < w->pane_count; i++) close_pane(&w->panes[i]);
@@ -465,7 +499,7 @@ static rw_window *alloc_window(const uint8_t *title, size_t n, int32_t fd, int32
     w->wake[0] = w->wake[1] = -1;
 #else
     (void)fd;
-    (void)orders;
+    w->obey_orders = orders >= 0;
 #endif
     return w;
 }
@@ -484,6 +518,13 @@ static rw_window *finish_window(rw_window *w) {
     SDL_SetAtomicInt(&w->wants, WANT_DATA);
     w->watcher = SDL_CreateThread(watch, "rdp-socket", w);
     if (!w->watcher) { rw_close(w); return NULL; }
+#else
+    if (w->obey_orders) {
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        if (in && in != INVALID_HANDLE_VALUE) {
+            w->orders_thread = CreateThread(NULL, 0, watch_orders, w, 0, NULL);
+        }
+    }
 #endif
     return w;
 }
