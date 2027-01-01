@@ -1,0 +1,48 @@
+namespace blood_rdp_manager
+
+priv const WORK: str = "full address:s:desk.corp.example\r\nserver port:i:3390\r\nusername:s:ann\r\ndomain:s:CORP\r\ngatewayhostname:s:gate.corp.example\r\ngatewayusagemethod:i:1\r\ndesktopwidth:i:1600\r\ndesktopheight:i:900\r\nscreen mode id:i:2\r\n"
+
+/// What `read_file` makes of a file with `text`.
+priv fn opened(text: str, path: str = "/work.rdp") -> Result<(File, Computer), BadFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    try read_file(path)
+}
+
+test "a file names the computer, its gateway and who logs on" {
+    provide { std.sys.MemFs } {
+        let .Ok((file, pc)) = opened(WORK)? else { assert false; return }
+        assert file == File { path: "/work.rdp" } && file.can_be_saved()
+        assert pc == Computer {
+            address: Address { host: "desk.corp.example", port: 3390 }
+            gateway: .Some(Gateway { host: "gate.corp.example" })
+            account: .Some(Account { user: "ann", domain: "CORP" })
+            size: .Some(Size { width: 1600, height: 900 })
+            full_screen: true
+        }
+    }
+}
+
+test "only the fact that there is a token is kept, and such a computer cannot be saved" {
+    provide { std.sys.MemFs } {
+        let .Ok(found) = opened("${WORK}gatewayaccesstoken:s:S3CRET\r\n")? else { assert false; return }
+        assert found.0.token && !found.0.can_be_saved() && !"$found".contains("S3CRET")
+        let .Ok((farm, _)) = opened("${WORK}loadbalanceinfo:s:tsv://farm\r\n")? else { assert false; return }
+        assert farm.routing && !farm.can_be_saved()
+    }
+}
+
+test "files that lead nowhere are explained" {
+    provide { std.sys.MemFs } {
+        for (text, reason) in [
+            ("", "which PC"), ("PK\x03\x04 no such file", "which PC"), ("full address:s:two words", "which PC"),
+            ("full address:s:desk\ngatewayhostname:s:a/b\ngatewayusagemethod:i:1", "“a/b”"),
+            ("full address:s:desk\nremoteapplicationmode:i:1", "single program"),
+        ] {
+            assert opened(text)? is .Err(bad) && bad.text.contains(reason)
+        }
+        assert opened(WORK, "/work.txt")? is .Err(name) && name.text.contains(".rdp")
+        assert (try read_file("/none.rdp")) is .Err(missing) && missing.text == "The file does not exist."
+        std.sys.Fs.make_dir_all("/folder.rdp")?
+        assert (try read_file("/folder.rdp")) is .Err(_)
+    }
+}

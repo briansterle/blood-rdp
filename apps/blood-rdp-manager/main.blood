@@ -1,6 +1,11 @@
 /// The app: its window, and the loop that carries messages between the state and the machine.
 namespace blood_rdp_manager
 
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "FILE", help: "an .rdp file with a connection to open") pub file: Option<str>
+}
+
 priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Blood-RDP", ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.Size { w: 1170.0, h: 720.0 }, min: .Some(ui.Size { w: 680.0, h: 620.0 }), toolbar: .Unified { sidebar_w: SIDEBAR_W } }
@@ -50,10 +55,12 @@ pub fn load(move machine: Machine) -> (State, Option<str>) needs { std.sys.Fs, s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let wishes: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp-manager", "")? } catch { u => return cli.report(u) }
     provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, Sessions.Live } {
         let (state, folder) = load(look_around())
         state.todo.push(.Poll)
+        if wishes.file is .Some(path) { state.todo.push(.ReadFile(path)) }
         run(mut state, folder)
         0
     }

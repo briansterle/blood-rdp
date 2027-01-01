@@ -12,8 +12,29 @@ pub struct Address { pub host: str, pub port: u16 = DEFAULT_PORT }
 pub struct BadAddress {}
 
 pub fn Address.parse(typed: str) -> Address fails { BadAddress } {
+    let (host, port) = parse_place(typed, DEFAULT_PORT)?
+    Address { host, port }
+}
+
+pub fn Address.text(a: Address) -> str { place_text(a.host, a.port, DEFAULT_PORT) }
+
+pub const GATEWAY_PORT: u16 = 443
+
+/// A Remote Desktop Gateway on the way to a computer, typed like an address.
+@derive(Eq, Show)
+pub struct Gateway { pub host: str, pub port: u16 = GATEWAY_PORT }
+
+pub fn Gateway.parse(typed: str) -> Gateway fails { BadAddress } {
+    let (host, port) = parse_place(typed, GATEWAY_PORT)?
+    Gateway { host, port }
+}
+
+pub fn Gateway.text(g: Gateway) -> str { place_text(g.host, g.port, GATEWAY_PORT) }
+
+/// The host and the port in `typed`, which may leave out the `usual` port.
+priv fn parse_place(typed: str, usual: u16) -> (str, u16) fails { BadAddress } {
     let text = typed.trim()
-    let port = DEFAULT_PORT
+    let port = usual
     // More than one colon and no brackets is an IPv6 address alone.
     if text.starts_with("[") || text.split(":").len() == 2 {
         let split = try text.rsplit_once(if text.starts_with("[") { "]:" } else { ":" })
@@ -27,12 +48,12 @@ pub fn Address.parse(typed: str) -> Address fails { BadAddress } {
     let host = text.trim_matches("[]")
     // A leading dash would reach the session program as an option.
     if host.is_empty() || host.starts_with("-") || host.contains(" ") || host.contains("/") { fail BadAddress {} }
-    Address { host, port }
+    (host, port)
 }
 
-pub fn Address.text(a: Address) -> str {
-    if a.port == DEFAULT_PORT { return a.host.clone() }
-    if a.host.contains(":") { "[${a.host}]:${a.port}" } else { "${a.host}:${a.port}" }
+priv fn place_text(host: str, port: u16, usual: u16) -> str {
+    if port == usual { return host.clone() }
+    if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
 }
 
 /// Who to log on as, typed as `user`, `DOMAIN\user` or `user@domain`.
@@ -75,6 +96,8 @@ pub fn Size.text(s: Size) -> str { "${s.width}x${s.height}" }
 @derive(Eq, Show, std.Json)
 pub struct Computer {
     pub address: Address
+    /// It gets the same login as the computer.
+    @std.Json(omit_empty: true) pub gateway: Option<Gateway> = .None
     /// What to call it. Empty shows the address.
     @std.Json(omit_empty: true) pub name: str = ""
     /// `.None` asks each time.
@@ -123,6 +146,15 @@ impl std.Json for Address {
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
     fn absent() -> Self fails { std.json.Bad } { fail missing("an address") }
+}
+
+impl std.Json for Gateway {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_text(bytes, mut at, "the host name or address of a gateway") { text => try Gateway.parse(text) }?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail missing("a gateway") }
 }
 
 impl std.Json for Account {

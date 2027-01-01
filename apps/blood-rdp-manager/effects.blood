@@ -38,6 +38,10 @@ pub fn perform(effect: Effect, folder: Option<str>) -> Vec<Msg>
         },
         .Raise { id } => { Sessions.raise(id); [] }
         .Stop { id } => { Sessions.stop(id); [] }
+        .ReadFile(path) => match try read_file(path) {
+            .Ok((file, pc)) => [.FileRead { file, pc }],
+            .Err(BadFile { text }) => [.FileRefused { name: std.path.file_name(path) ?? path.clone(), text }],
+        },
         .Poll => {
             let news: Vec<Msg> = [.Now(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)]
             for report in Sessions.poll() { news.push(.Heard(report.clone())) }

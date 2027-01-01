@@ -87,7 +87,10 @@ folders, or only read with --drive-read-only. It cannot get out of them: links
 are not followed and not shown.
 
 blood-rdp-manager is a window with your saved computers. It starts blood-rdp,
-which has to be in the same folder or in PATH, for each one you open.
+which has to be in the same folder or in PATH, for each one you open, through a
+gateway if the computer has one. `blood-rdp-manager FILE.rdp` connects as the file
+says, as does a double click on such a file once the program is installed. The
+computer only gets on the list if you put it there.
 
 
 Server

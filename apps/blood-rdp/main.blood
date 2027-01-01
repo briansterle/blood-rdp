@@ -147,15 +147,22 @@ priv fn knock(args: Plan, around: Surroundings, size: rdp.Desktop, limit_ms: u64
     let server = "$host:${args.port}"
     let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
     let started = std.time.Timer.start()
+    // The gateway, if its certificate is the one that the user agreed to.
+    let agreed: Option<str> = .None
     let arrival = rdp.client.Client.connect(host, args.port, gateway, options, rdp.link.Deadline.after(limit_ms)) { place, shown =>
+        if place != server && args.replace_pin is .Some(pin) && pin == shown { agreed = .Some(place.clone()) }
         if named is .Some(expected) && place == server { return if expected == shown { .Yes } else { .No } }
         judge(pinned(pins, place), args.replace_pin, shown)
     } catch {
         rdp.link.Error.Untrusted { server: place, .. } if named is .Some(_) && place == server => fail Stop { message: "the server sent this computer on to another, whose certificate is not the one it named" },
-        rdp.link.Error.Untrusted { server: place, fingerprint } => fail Stop {
-            message: "the certificate of $place is not the one seen before. If that is expected, connect once with --replace-pin $fingerprint"
-            event: .Some(.CertificateChanged { old: pinned(pins, place) ?? "", new: fingerprint })
-        },
+        rdp.link.Error.Untrusted { server: place, fingerprint } => {
+            // The next try can only name the certificate of `place`, so the one before it is kept now.
+            if agreed is .Some(gate) && args.replace_pin is .Some(pin) { remember(folder, gate, pinned(pins, gate), pin)? }
+            fail Stop {
+                message: "the certificate of $place is not the one seen before. If that is expected, connect once with --replace-pin $fingerprint"
+                event: .Some(.CertificateChanged { old: pinned(pins, place) ?? "", new: fingerprint })
+            }
+        }
         e => fail e,
     }
     let client = match move arrival {
