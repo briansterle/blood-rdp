@@ -48,8 +48,8 @@ fn Route.act(r: Route, act: Act, size: rdp.Desktop) -> rdp.bus.Message {
                 .Character { code, key } => ("NotifyKeyboardKeysym", [.I32(code.to_i32()), state(key)]),
                 .Button { number, key } => ("NotifyPointerButton", [.I32(number.to_i32()), state(key)]),
                 .Move { x, y } => {
-                    let right = x.to_f64() * width / size.width.to_f64()
-                    let down = y.to_f64() * height / size.height.to_f64()
+                    let right = if size.width > 0 { x.to_f64() * width / size.width.to_f64() } else { 0.0 }
+                    let down = if size.height > 0 { y.to_f64() * height / size.height.to_f64() } else { 0.0 }
                     ("NotifyPointerMotionAbsolute", [.U32(node), .number(right), .number(down)])
                 }
                 .Notches { count, horizontal } => ("NotifyPointerAxisDiscrete", [.U32(axis(horizontal)), .I32(count)]),
