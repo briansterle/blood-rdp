@@ -1,28 +1,31 @@
 /* Receives the pictures of a desktop over PipeWire.
  *
  * A picture stays where the desktop put it, in memory that both sides share, and only what changed is copied out of
- * it. The newest picture is kept until a newer one comes, so the desktop does not draw into it meanwhile.
+ * it. The desktop does not draw into a picture that is kept here.
  *
- * There is no thread here except PipeWire's own: its loop runs when the caller asks for changes. */
+ * Pictures arrive on a thread of their own. A desktop without a free buffer leaves pictures out, and the last one of an
+ * animation would then never come. The lock of the loop guards everything in `cast`. */
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
-enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, MOST_TURNS = 16, BAND = 64 };
+enum { MOST_RECTS = 256, DAMAGE_RECTS = 32, MOST_POINTER = 384, BAND = 64 };
 
 typedef struct { uint32_t x, y, w, h; } rect;
 
 typedef struct cast {
-    struct pw_loop *loop;
+    struct pw_thread_loop *loop;
+    int news; /* readable when the caller has something to fetch */
     struct pw_context *context;
     struct pw_core *core;
     struct pw_stream *stream;
     struct spa_hook listener;
-    struct pw_buffer *newest; /* the picture that is kept */
+    struct pw_buffer *newest;
+    struct pw_buffer *taken; /* the picture that the caller copies from, often the newest */
     uint32_t width, height, format;
     int has_failed, is_resized;
     int is_new; /* all of the next picture is news */
@@ -164,6 +167,11 @@ static void note_damage(cast *c, const struct pw_buffer *b) {
     }
 }
 
+static void tell(cast *c) {
+    (void)eventfd_write(c->news, 1);
+    pw_thread_loop_signal(c->loop, false);
+}
+
 static void on_process(void *user) {
     cast *c = user;
     struct pw_buffer *b;
@@ -175,22 +183,26 @@ static void on_process(void *user) {
             continue;
         }
         note_damage(c, b);
-        if (c->newest) pw_stream_queue_buffer(c->stream, c->newest);
+        if (c->newest && c->newest != c->taken) pw_stream_queue_buffer(c->stream, c->newest);
         c->newest = b;
     }
+    tell(c);
 }
 
 static void on_remove_buffer(void *user, struct pw_buffer *b) {
     cast *c = user;
-    if (b != c->newest) return;
-    c->newest = NULL;
+    if (b == c->taken) c->taken = NULL;
+    if (b == c->newest) c->newest = NULL;
     c->is_new = 1;
 }
 
 static void on_state(void *user, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
     (void)old;
     (void)error;
-    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) ((cast *)user)->has_failed = 1;
+    cast *c = user;
+    if (state != PW_STREAM_STATE_ERROR && state != PW_STREAM_STATE_UNCONNECTED) return;
+    c->has_failed = 1;
+    tell(c);
 }
 
 static const struct spa_pod *meta_of(struct spa_pod_builder *b, uint32_t type, int size, int least, int most) {
@@ -206,10 +218,9 @@ static void on_param(void *user, uint32_t id, const struct spa_pod *param) {
     if (id != SPA_PARAM_Format || !param || spa_format_video_raw_parse(param, &info) < 0) return;
     if (info.size.width == 0 || info.size.height == 0 || info.size.width > 16384 || info.size.height > 16384) return;
     if (c->width != info.size.width || c->height != info.size.height) {
-        if (c->newest) {
-            pw_stream_queue_buffer(c->stream, c->newest);
-            c->newest = NULL;
-        }
+        if (c->taken && c->taken != c->newest) pw_stream_queue_buffer(c->stream, c->taken);
+        if (c->newest) pw_stream_queue_buffer(c->stream, c->newest);
+        c->taken = c->newest = NULL;
         c->is_resized = c->width != 0;
         c->width = info.size.width;
         c->height = info.size.height;
@@ -228,6 +239,7 @@ static void on_param(void *user, uint32_t id, const struct spa_pod *param) {
         meta_of(&b, SPA_META_Cursor, pointer_bytes(MOST_POINTER), pointer_bytes(1), pointer_bytes(MOST_POINTER)),
     };
     pw_stream_update_params(c->stream, params, SPA_N_ELEMENTS(params));
+    tell(c);
 }
 
 static const struct pw_stream_events EVENTS = {
@@ -250,8 +262,9 @@ static const struct spa_pod *format_of(struct spa_pod_builder *b, int is_plain) 
 }
 
 static int start(cast *c, int32_t remote, uint32_t node) {
-    c->loop = pw_loop_new(NULL);
-    if (c->loop) c->context = pw_context_new(c->loop, NULL, 0);
+    c->news = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (c->news >= 0) c->loop = pw_thread_loop_new("pictures", NULL);
+    if (c->loop) c->context = pw_context_new(pw_thread_loop_get_loop(c->loop), NULL, 0);
     if (!c->context) {
         if (remote >= 0) close(remote);
         return -1;
@@ -268,32 +281,27 @@ static int start(cast *c, int32_t remote, uint32_t node) {
     return pw_stream_connect(c->stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT, formats, 2);
 }
 
-static int64_t now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 static void finish(cast *c) {
-    if (c->loop) pw_loop_enter(c->loop);
+    if (c->loop) pw_thread_loop_stop(c->loop);
     if (c->stream) pw_stream_destroy(c->stream);
     if (c->core) pw_core_disconnect(c->core);
     if (c->context) pw_context_destroy(c->context);
-    if (c->loop) {
-        pw_loop_leave(c->loop);
-        pw_loop_destroy(c->loop);
-    }
+    if (c->loop) pw_thread_loop_destroy(c->loop);
+    if (c->news >= 0) close(c->news);
     free(c);
     pw_deinit();
 }
 
-/* Runs until the size of the pictures is agreed on, at most `ms`. */
+/* Waits until the size of the pictures is agreed on, at most `ms`. */
 static int settle(cast *c, int ms) {
-    int64_t end = now_ms() + ms;
-    pw_loop_enter(c->loop);
-    while (c->width == 0 && !c->has_failed && now_ms() < end) pw_loop_iterate(c->loop, (int)(end - now_ms()));
-    pw_loop_leave(c->loop);
-    return c->width == 0 || c->has_failed ? -1 : 0;
+    struct timespec end;
+    if (pw_thread_loop_start(c->loop) < 0) return -1;
+    pw_thread_loop_lock(c->loop);
+    pw_thread_loop_get_time(c->loop, &end, (int64_t)ms * SPA_NSEC_PER_MSEC);
+    while (c->width == 0 && !c->has_failed && pw_thread_loop_timed_wait_full(c->loop, &end) >= 0) {}
+    int is_ready = c->width != 0 && !c->has_failed;
+    pw_thread_loop_unlock(c->loop);
+    return is_ready ? 0 : -1;
 }
 
 /* Connects to the pictures of `node`, over the connection `remote`, which it closes, or the user's own PipeWire if
@@ -310,26 +318,41 @@ cast *rc_open(int32_t remote, uint32_t node, int32_t ms) {
 void rc_close(cast *c) { finish(c); }
 
 /* Readable when `rc_changes` has something to do. */
-int32_t rc_fd(cast *c) { return pw_loop_get_fd(c->loop); }
+int32_t rc_fd(cast *c) { return c->news; }
 
-uint32_t rc_width(cast *c) { return c->width; }
-uint32_t rc_height(cast *c) { return c->height; }
+static uint32_t read_locked(cast *c, const uint32_t *value) {
+    pw_thread_loop_lock(c->loop);
+    uint32_t v = *value;
+    pw_thread_loop_unlock(c->loop);
+    return v;
+}
+
+uint32_t rc_width(cast *c) { return read_locked(c, &c->width); }
+uint32_t rc_height(cast *c) { return read_locked(c, &c->height); }
 
 /* Writes the rectangles that changed since the last call as x, y, width, height, and returns their number, -1 if the
  * pictures ended, or -2 if they have another size now. */
 int64_t rc_changes(cast *c, uint32_t *out, size_t n) {
-    pw_loop_enter(c->loop);
-    for (int i = 0; i < MOST_TURNS && pw_loop_iterate(c->loop, 0) > 0; i++) {}
-    pw_loop_leave(c->loop);
-    if (c->has_failed) return -1;
-    if (c->is_resized) {
+    eventfd_t ignored;
+    int64_t result;
+    pw_thread_loop_lock(c->loop);
+    (void)eventfd_read(c->news, &ignored);
+    if (c->has_failed) {
+        result = -1;
+    } else if (c->is_resized) {
         c->is_resized = 0;
-        return -2;
+        result = -2;
+    } else {
+        /* The caller copies from the picture that these changes lead to, even if a newer one comes. */
+        if (c->taken && c->taken != c->newest) pw_stream_queue_buffer(c->stream, c->taken);
+        c->taken = c->newest;
+        size_t count = SPA_MIN((size_t)c->changes, n / 4);
+        memcpy(out, c->changed, count * sizeof(rect));
+        c->changes = 0;
+        result = (int64_t)count;
     }
-    size_t count = SPA_MIN((size_t)c->changes, n / 4);
-    memcpy(out, c->changed, count * sizeof(rect));
-    c->changes = 0;
-    return (int64_t)count;
+    pw_thread_loop_unlock(c->loop);
+    return result;
 }
 
 static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint32_t n, uint32_t format) {
@@ -340,23 +363,29 @@ static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint3
     }
 }
 
-/* Copies rectangles of the newest picture to the same places in `pixels`. */
+/* Copies rectangles of the picture that `rc_changes` took to the same places in `pixels`. */
 void rc_grab(cast *c, const uint32_t *rects, size_t n, uint32_t *pixels, size_t room) {
-    if (!c->newest || !has_picture(c, c->newest->buffer) || room < (size_t)c->width * c->height) return;
-    for (size_t i = 0; i + 4 <= n; i += 4) {
+    pw_thread_loop_lock(c->loop);
+    int is_there = !c->is_resized && c->taken && has_picture(c, c->taken->buffer) && room >= (size_t)c->width * c->height;
+    for (size_t i = 0; is_there && i + 4 <= n; i += 4) {
         uint32_t x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
         if (x > c->width || w > c->width - x || y > c->height || h > c->height - y) continue;
-        for (uint32_t row = y; row < y + h; row++) copy_row(pixels + (size_t)row * c->width + x, row_of(c->newest, row) + x, w, c->format);
+        for (uint32_t row = y; row < y + h; row++) copy_row(pixels + (size_t)row * c->width + x, row_of(c->taken, row) + x, w, c->format);
     }
+    pw_thread_loop_unlock(c->loop);
 }
 
 /* Writes the pointer's width, height and hot spot, and its pixels with the alpha multiplied in. Returns 0 if that
  * did not change. */
 int32_t rc_pointer(cast *c, uint32_t *head, size_t heads, uint32_t *pixels, size_t n) {
+    pw_thread_loop_lock(c->loop);
     size_t count = (size_t)c->pointer[0] * c->pointer[1];
-    if (!c->has_pointer || heads < 4 || n < count) return 0;
-    c->has_pointer = 0;
-    memcpy(head, c->pointer, sizeof c->pointer);
-    memcpy(pixels, c->pixels, count * sizeof *pixels);
-    return 1;
+    int is_new = c->has_pointer && heads >= 4 && n >= count;
+    if (is_new) {
+        c->has_pointer = 0;
+        memcpy(head, c->pointer, sizeof c->pointer);
+        memcpy(pixels, c->pixels, count * sizeof *pixels);
+    }
+    pw_thread_loop_unlock(c->loop);
+    return is_new;
 }

@@ -76,7 +76,7 @@ pub fn Cast.changes(mut c: Cast, mut areas: Vec<rdp.codec.Rect>) needs { Sys } f
     }
 }
 
-/// Copies `areas` of the newest picture into `image`, which must have its size.
+/// Copies `areas` of the picture that `changes` saw into `image`, which must have its size.
 pub fn Cast.grab(mut c: Cast, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } {
     c.rects.clear()
     for area in areas {
