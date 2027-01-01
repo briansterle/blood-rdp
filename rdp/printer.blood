@@ -185,3 +185,38 @@ pub fn DriveRequest.answer_printer(q: DriveRequest, reply: PrinterReply) -> Vec<
     }
     out
 }
+
+/// The server's completion ID for this request.
+pub fn DriveRequest.completion_id(q: DriveRequest) -> u32 { q.completion }
+
+/// Encodes a printer `IO_COMPLETION` without retaining the original borrowed request buffer.
+pub fn printer_completion(device: u32, completion: u32, is_write: bool, reply: PrinterReply) -> Vec<u8> {
+    let status = match reply {
+        .Opened { .. } | .Written { .. } | .Done => STATUS_SUCCESS,
+        .QueueFull => STATUS_PRINT_QUEUE_FULL,
+        .NotSupported => STATUS_NOT_SUPPORTED,
+        .BadRequest => STATUS_BAD_REQUEST,
+        .Failed => STATUS_UNSUCCESSFUL,
+    }
+    let out: Vec<u8> = Vec.with_capacity(24)
+    out.push_u16_le(CORE)
+    out.push_u16_le(IO_COMPLETION)
+    out.push_u32_le(device)
+    out.push_u32_le(completion)
+    out.push_u32_le(status)
+    match reply {
+        .Opened { job } => {
+            out.push_u32_le(job)
+            out.push(0)
+        }
+        .Written { length } => {
+            out.push_u32_le(length)
+            out.push(0)
+        }
+        .Done | .QueueFull | .NotSupported | .BadRequest | .Failed => {
+            out.push_u32_le(0)
+            if is_write { out.push(0) }
+        }
+    }
+    out
+}

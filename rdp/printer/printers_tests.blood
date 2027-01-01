@@ -1,0 +1,43 @@
+namespace rdp.printer
+
+priv fn req_bytes(major: u32, device: u32, file: u32, data: [u8]) -> Vec<u8> {
+    let msg = b"rDRI".to_vec()
+    msg.push_u32_le(device)
+    msg.push_u32_le(file)
+    msg.push_u32_le(7)
+    msg.push_u32_le(major)
+    msg.push_u32_le(0)
+    msg.push_bytes(data)
+    msg
+}
+
+test "disabled printers never load CUPS and fail requests cleanly" {
+    provide { Sys } {
+        let p = Printers.disabled()
+        defer p.close()
+        assert !p.is_enabled()
+        assert !p.needs_poll()
+        assert p.poll_ready() == .None
+        let open_buf = req_bytes(0, 1, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        let open = rdp.DriveRequest.decode(open_buf)?
+        assert p.handle(0, open) == .Some(open.answer_printer(.Failed))
+        let out: Vec<Vec<u8>> = []
+        p.pump_deferred(mut out)
+        assert out.is_empty()
+        p.forget()
+    }
+}
+
+test "no printer request traps on a disabled handle" (seed: u64, mut tape: std.Tape) {
+    provide { Sys } {
+        let p = Printers.disabled()
+        defer p.close()
+        let bytes: Vec<u8> = []
+        for _ in 0..tape.pick(120) { bytes.push(tape.pick(256).to_u8()) }
+        for major in 0..20u32 {
+            let buf = req_bytes(major, tape.pick(4).to_u32(), tape.pick(4).to_u32(), bytes)
+            let q = rdp.DriveRequest.decode(buf)?
+            let _ = p.handle(tape.pick(4), q)
+        }
+    }
+}
