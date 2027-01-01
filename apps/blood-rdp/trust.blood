@@ -25,6 +25,10 @@ pub fn judge(pin: Option<str>, accepted: Option<str>, shown: str, stranger: rdp.
 /// Where the pins live, or `.None` if the user has no home folder.
 pub fn pins_folder() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(config) { return .Some("$config/blood-rdp") }
+    if std.os.target() is .Windows {
+        let .Some(data) = std.sys.Env.var("APPDATA") else { return .None }
+        return .Some("$data/blood-rdp")
+    }
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
     .Some("$home/.config/blood-rdp")
 }

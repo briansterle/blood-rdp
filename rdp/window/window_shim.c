@@ -2,14 +2,16 @@
  * watches the session's socket and turns "readable" into an SDL event, so the caller sleeps in one
  * place and wakes for either at once. */
 #include <SDL3/SDL.h>
-#include <fcntl.h>
 #include <math.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
+#endif
 
 enum {
     EV_NONE,
@@ -72,12 +74,14 @@ typedef struct rw_window {
     char title[MAX_TITLE];
     uint32_t socket_event, raise_event, watched_event, mic_event;
     SDL_Cursor *cursor;
+#if !defined(_WIN32)
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
     int wake[2];         /* a pipe that tells it of a change */
     SDL_AtomicInt fd;    /* the session's socket */
     SDL_AtomicInt other; /* something else to wake for, once, or -1 */
     int orders;          /* where each line asks for the window to come to the front, or -1 */
+#endif
     char *clip;
     size_t clip_len;
 } rw_window;
@@ -120,6 +124,18 @@ static void push(uint32_t type) {
     SDL_PushEvent(&e);
 }
 
+/* Thread-safe wakeup for platforms where Blood polls the socket instead of C (Windows). */
+void rw_signal(rw_window *w) {
+    if (w) push(w->socket_event);
+}
+
+static void copy_title(char name[MAX_TITLE], const uint8_t *title, size_t n) {
+    size_t len = n < MAX_TITLE - 1 ? n : MAX_TITLE - 1;
+    memcpy(name, title, len);
+    name[len] = 0;
+}
+
+#if !defined(_WIN32)
 static int SDLCALL watch(void *data) {
     rw_window *w = data;
     for (;;) {
@@ -152,12 +168,6 @@ static int SDLCALL watch(void *data) {
     }
 }
 
-static void copy_title(char name[MAX_TITLE], const uint8_t *title, size_t n) {
-    size_t len = n < MAX_TITLE - 1 ? n : MAX_TITLE - 1;
-    memcpy(name, title, len);
-    name[len] = 0;
-}
-
 /* Has the watcher look again at what it should wait for. */
 static void rouse(rw_window *w) {
     /* A full pipe has woken it already. */
@@ -173,6 +183,10 @@ static void want(rw_window *w, int wants) {
 void rw_watch(rw_window *w, int32_t fd) {
     if (SDL_SetAtomicInt(&w->other, fd) != fd) rouse(w);
 }
+#else
+static void want(rw_window *w, int wants) { (void)w; (void)wants; }
+void rw_watch(rw_window *w, int32_t fd) { (void)w; (void)fd; }
+#endif
 
 static void close_pane(rw_pane *p) {
     if (p->texture) SDL_DestroyTexture(p->texture);
@@ -185,11 +199,13 @@ static void close_pane(rw_pane *p) {
 
 void rw_close(rw_window *w) {
     if (!w) return;
+#if !defined(_WIN32)
     if (w->watcher) {
         want(w, WANT_END);
         SDL_WaitThread(w->watcher, NULL);
     }
     for (int i = 0; i < 2; i++) if (w->wake[i] >= 0) close(w->wake[i]);
+#endif
     if (w->cursor) SDL_DestroyCursor(w->cursor);
     for (int i = 0; i < w->pane_count; i++) close_pane(&w->panes[i]);
     SDL_free(w->clip);
@@ -352,10 +368,12 @@ int32_t rw_resize(rw_window *w, uint32_t width, uint32_t height) {
 /* SDL asks D-Bus for the desktop's theme. Where no session bus runs, as over ssh, that would start one,
  * with a whole desktop portal behind it, and the window would wait for them. */
 static void leave_bus_alone(void) {
+#if !defined(_WIN32)
     char path[256];
     const char *folder = getenv("XDG_RUNTIME_DIR");
     if (folder && snprintf(path, sizeof path, "%s/bus", folder) < (int)sizeof path && access(path, F_OK) == 0) return;
     SDL_setenv_unsafe("DBUS_SESSION_BUS_ADDRESS", "disabled:", 0); /* an address that is set already stays */
+#endif
 }
 
 static bool start_video(void) {
@@ -440,10 +458,15 @@ static rw_window *alloc_window(const uint8_t *title, size_t n, int32_t fd, int32
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
     copy_title(w->title, title, n);
+#if !defined(_WIN32)
     SDL_SetAtomicInt(&w->fd, fd);
     SDL_SetAtomicInt(&w->other, -1);
     w->orders = orders;
     w->wake[0] = w->wake[1] = -1;
+#else
+    (void)fd;
+    (void)orders;
+#endif
     return w;
 }
 
@@ -452,6 +475,7 @@ static rw_window *finish_window(rw_window *w) {
     w->raise_event = w->socket_event + 1;
     w->watched_event = w->socket_event + 2;
     w->mic_event = w->socket_event + 3;
+#if !defined(_WIN32)
     if (pipe(w->wake) != 0) { rw_close(w); return NULL; }
     for (int i = 0; i < 2; i++) {
         fcntl(w->wake[i], F_SETFL, O_NONBLOCK);
@@ -460,6 +484,7 @@ static rw_window *finish_window(rw_window *w) {
     SDL_SetAtomicInt(&w->wants, WANT_DATA);
     w->watcher = SDL_CreateThread(watch, "rdp-socket", w);
     if (!w->watcher) { rw_close(w); return NULL; }
+#endif
     return w;
 }
 
@@ -626,7 +651,9 @@ static bool any_focused(rw_window *w) {
 
 /* Belongs to the session on another socket from now on, or to none if `fd` is negative. */
 void rw_follow(rw_window *w, int32_t fd) {
+#if !defined(_WIN32)
     SDL_SetAtomicInt(&w->fd, fd);
+#endif
     want(w, fd < 0 ? 0 : WANT_DATA);
     if (fd < 0 || !any_focused(w)) return;
     /* The new session has not heard yet which locks are on. */

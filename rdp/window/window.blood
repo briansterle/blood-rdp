@@ -35,6 +35,19 @@ pub extern service Sys {
     priv fn typed(usages: [u32], alone: u64, shifted: u64, mut out: [u32]) -> i32 = "rw_typed"
 }
 
+/// Thread-safe wakeup for `Window` on Windows, where C cannot wait on Blood's socket table.
+pub shareable extern service SignalSys {
+    priv fn signal(w: Handle) = "rw_signal"
+}
+
+/// Wakes a `Window` from another thread.
+@derive(Copy)
+pub struct Signal { priv handle: Handle }
+
+pub fn Window.signal(w: Window) -> Signal { Signal { handle: w.handle } }
+
+pub fn Signal.wake(s: Signal) needs { SignalSys } { SignalSys.signal(s.handle) }
+
 @derive(Copy, Eq, Show)
 pub enum Error { NoDisplay, Lost }
 

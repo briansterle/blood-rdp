@@ -359,7 +359,7 @@ priv fn flush_mic(mut client: rdp.client.Client, mic: Option<rdp.window.Mic>, mu
 
 /// Runs sessions in one window until the user closes it or the server ends the session. If only the
 /// network fails, another session takes the place of the lost one.
-priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
@@ -505,7 +505,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
     defer {
@@ -537,8 +537,124 @@ priv fn follow_monitors(args: Plan, window: rdp.window.Window, mut wanted: Wante
     window.set_monitors(displays)?
 }
 
+const WATCH_DATA: u64 = 1
+const WATCH_ROOM: u64 = 2
+const WATCH_STOP: u64 = 4
+const WATCH_SOCKET: u64 = 1
+const WATCH_WAKE: u64 = 2
+
+priv fn send_waker(ready: std.sync.Channel<Option<std.sys.Waker>>, move item: Option<std.sys.Waker>) -> bool {
+    match ready.send(move item) {
+        .Ok(_) => true,
+        .Err(.Full { item: back } | .Closed { item: back }) => {
+            if move back is .Some(w) { w.release() }
+            false
+        }
+    }
+}
+
+/// Polls the session socket on Windows, where C cannot wait on Blood's socket table, and pushes an
+/// SDL wakeup event whenever the socket matches the requested interest.
+priv fn watch_socket(raw_fd: i32, signal: rdp.window.Signal, state: std.sync.Atomic<u64>, ready: std.sync.Channel<Option<std.sys.Waker>>) needs { std.sys.Poll, rdp.window.SignalSys } {
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        let _ = send_waker(ready, .None)
+        return
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let .Ok(waker) = (try std.sys.Poller.waker(mut poller, std.sys.Token { raw: WATCH_WAKE })) else {
+        let _ = send_waker(ready, .None)
+        return
+    }
+    if !send_waker(ready, .Some(waker)) { return }
+    let events: Vec<std.sys.PollEvent> = []
+    let registered: u64 = 0
+    while true {
+        let want = state.load(.Acquire)
+        if (want & WATCH_STOP) != 0 { return }
+        let need = want & (WATCH_DATA | WATCH_ROOM)
+        if need != registered {
+            if registered != 0 && need == 0 {
+                std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+            } else if need != 0 {
+                let interest = if (need & WATCH_ROOM) != 0 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let token = std.sys.Token { raw: WATCH_SOCKET }
+                let ok = if registered == 0 {
+                    try std.sys.Poll.register(mut poller, raw_fd, token, interest)
+                } else {
+                    try std.sys.Poll.modify(mut poller, raw_fd, token, interest)
+                }
+                if ok is .Err(_) {
+                    signal.wake()
+                    return
+                }
+            }
+            registered = need
+        }
+        let count = try std.sys.Poll.wait(mut poller, mut events, .None)
+        let .Ok(_) = count else {
+            signal.wake()
+            return
+        }
+        let fired = events.any({ ev => ev.token.raw == WATCH_SOCKET })
+        if fired {
+            let cur = state.load(.Acquire)
+            if (cur & WATCH_STOP) != 0 { return }
+            if (cur & (WATCH_DATA | WATCH_ROOM)) != 0 {
+                let (_, swapped) = state.compare_exchange(cur, 0, .AcqRel, .Acquire)
+                if swapped {
+                    std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+                    registered = 0
+                    signal.wake()
+                }
+            }
+        }
+    }
+}
+
+priv fn listen_win(state: std.sync.Atomic<u64>, waker: std.sys.Waker, room: bool) {
+    state.store(if room { WATCH_DATA | WATCH_ROOM } else { WATCH_DATA }, .Release)
+    waker.wake()
+}
+
+priv fn release_waker(move opt: Option<std.sys.Waker>) {
+    match move opt {
+        .Some(w) => w.release(),
+        .None => {}
+    }
+}
+
 /// Carries everything between the window and the server until the user closes the window.
-priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+    let state: std.sync.Atomic<u64> = std.sync.Atomic.new(WATCH_DATA)
+    if std.os.target() is .Windows {
+        let ready: std.sync.Channel<Option<std.sys.Waker>> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ready) { move item => release_waker(move item) }
+        let signal = window.signal()
+        let raw_fd = client.fd().raw_fd()
+        scope {
+            let watcher = fork { watch_socket(raw_fd, signal, state, ready) }
+            let .Some(waker) = (ready.recv() catch { std.sync.ChannelClosed { .. } => .None }) else {
+                watcher.join()
+                fail rdp.link.Error.Closed
+            }
+            let loop_waker: Option<std.sys.Waker> = .Some(waker.share())
+            defer {
+                state.store(WATCH_STOP, .Release)
+                waker.wake()
+                watcher.join()
+                waker.release()
+                release_waker(move loop_waker)
+            }
+            talk_loop(args, mut client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted, state, loop_waker)?
+        }
+    } else {
+        let none_waker: Option<std.sys.Waker> = .None
+        defer release_waker(move none_waker)
+        talk_loop(args, mut client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted, state, none_waker)?
+    }
+}
+
+priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted, win_state: std.sync.Atomic<u64>, win_waker: Option<std.sys.Waker>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
     if printers.is_enabled() {
         client.enable_printers()
@@ -628,7 +744,11 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
         if client.pause() == .Some(0) || printers.needs_poll() { run_errand(mut client, mut folders, mut printers)? }
         if events.contains(.Readable) || client.is_full() != waits_for_room {
             waits_for_room = client.is_full()
-            window.listen(waits_for_room)
+            if win_waker is .Some(waker) {
+                listen_win(win_state, waker, waits_for_room)
+            } else {
+                window.listen(waits_for_room)
+            }
         }
     }
 }
@@ -713,7 +833,7 @@ priv fn make_plan(wishes: Cli) -> Plan needs { std.sys.Fs } fails { Stop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, std.os.Libc, rdp.mount.Sys } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, std.os.Libc, rdp.mount.Sys } {
         let wishes: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         let args = make_plan(wishes) catch {
             Stop { message, .. } => return give_up(wishes.managed, .Failed { why: .Other, text: message.clone() }, message),
