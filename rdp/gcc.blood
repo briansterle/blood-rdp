@@ -23,6 +23,8 @@ pub struct ClientData {
     pub keyboard_layout: u32 = 0x409
     pub early: u16 = EARLY_DEFAULT
     pub security: u32 = 0
+    /// The session that another server told the client to ask for, or 0.
+    pub session: u32 = 0
     /// Desktop scale in percent, 100 to 500.
     pub scale: u32 = 100
     pub channels: Vec<ChannelRequest> = []
@@ -91,8 +93,8 @@ pub fn ClientData.encode(data: ClientData, mut out: Vec<u8>) {
     end_block(mut blocks, core)
 
     let cluster = begin_block(mut blocks, 0xC004)
-    blocks.push_u32_le(0x0D) // session redirection, version 4
-    blocks.push_u32_le(0)
+    blocks.push_u32_le(if data.session == 0 { 0x0D } else { 0x0F }) // session redirection, version 4
+    blocks.push_u32_le(data.session)
     end_block(mut blocks, cluster)
 
     let legacy = begin_block(mut blocks, 0xC002)

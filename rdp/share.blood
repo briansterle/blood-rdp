@@ -21,6 +21,8 @@ pub enum Share {
     /// Why the server will close the connection; 0 clears an earlier reason.
     ErrorInfo { code: u32 },
     ShutdownDenied,
+    /// Another server is to take the client. The body is for `Redirection.decode`.
+    Redirect([u8]),
     /// A slow-path update, pointer or input PDU body.
     Update([u8]),
     Pointer([u8]),
@@ -83,6 +85,10 @@ pub fn Share.decode(payload: [u8]) -> Option<Share> fails { Error } {
                 _ => .Other { kind: data },
             })
         }
+        10 => {
+            r.skip(2)?
+            .Some(.Redirect(payload[r.pos()..]))
+        }
         _ => fail Error.Malformed { part: .ShareControl },
     }
 }
@@ -140,6 +146,12 @@ pub fn Share.encode(pdu: Share, from: Sender, mut out: Vec<u8>) {
             out.push_u32_le(from.share)
             out.push_u16_le(1)
             out.push_byte(0)
+            end_share(mut out, at)
+        }
+        .Redirect(body) => {
+            let at = begin_share(mut out, from, 10)
+            out.push_u16_le(0)
+            out.push_bytes(body)
             end_share(mut out, at)
         }
         .Synchronize => {

@@ -11,17 +11,19 @@ pub enum Security {
     Nla,
     /// `Nla`, then a four-byte verdict from the server.
     NlaEx,
+    /// TLS, then the login that another server has prepared.
+    Handover,
 }
 
 /// The security protocols a client can do.
 @derive(Copy, Eq, Show)
-pub struct Offer { pub tls: bool = true, pub nla: bool = false, pub nla_ex: bool = false }
+pub struct Offer { pub tls: bool = true, pub nla: bool = false, pub nla_ex: bool = false, pub handover: bool = false }
 
 pub fn Offer.bits(o: Offer) -> u32 {
-    (if o.tls { 1u32 } else { 0 }) | (if o.nla { 2u32 } else { 0 }) | (if o.nla_ex { 8u32 } else { 0 })
+    (if o.tls { 1u32 } else { 0 }) | (if o.nla { 2u32 } else { 0 }) | (if o.nla_ex { 8u32 } else { 0 }) | (if o.handover { 4u32 } else { 0 })
 }
 pub fn Offer.from_bits(bits: u32) -> Offer {
-    Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0 }
+    Offer { tls: bits & 1 != 0, nla: bits & 2 != 0, nla_ex: bits & 8 != 0, handover: bits & 4 != 0 }
 }
 
 pub fn Security.bits(s: Security) -> u32 {
@@ -30,19 +32,29 @@ pub fn Security.bits(s: Security) -> u32 {
         .Tls => 1,
         .Nla => 2,
         .NlaEx => 8,
+        .Handover => 4,
     }
 }
 
-/// The client's first PDU. `user` is the load-balancing cookie, and may be empty.
+/// The client's first PDU. Machines in between may pass it on by `token`, or else by `user`. Both may be empty.
 @derive(Eq, Show)
-pub struct ConnectRequest { pub user: str, pub offer: Offer }
+pub struct ConnectRequest { pub user: str, pub token: Vec<u8> = [], pub offer: Offer }
+
+/// Longest part of the user's name to send, in bytes. Windows sends 9 letters.
+const MAX_COOKIE: u64 = 64
 
 pub fn ConnectRequest.encode(request: ConnectRequest, mut out: Vec<u8>) {
     let at = out.len()
     out.push_bytes(b"\x03\x00\x00\x00\x00\xE0\x00\x00\x00\x00\x00")
-    if !request.user.is_empty() {
+    if !request.token.is_empty() {
+        out.push_bytes(request.token)
+        let size = request.token.len()
+        if size < 2 || request.token[size - 2..] != b"\r\n" { out.push_str("\r\n") }
+    } else if !request.user.is_empty() {
         out.push_str("Cookie: mstshash=")
-        out.push_str(request.user)
+        let user = std.bytes.of_str(request.user)
+        user.truncate(MAX_COOKIE)
+        out.push_bytes(user)
         out.push_str("\r\n")
     }
     out.push_bytes(b"\x01\x00\x08\x00")
@@ -97,6 +109,7 @@ pub fn ConnectConfirm.decode(pdu: [u8]) -> ConnectConfirm fails { Error } {
         (2, 1) => .Selected(.Tls),
         (2, 2) => .Selected(.Nla),
         (2, 8) => .Selected(.NlaEx),
+        (2, 4) => .Selected(.Handover),
         (3, code) => .Refused(Refusal.from_code(code)),
         _ => fail Error.Malformed { part: .Negotiation },
     }

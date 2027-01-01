@@ -85,9 +85,6 @@ pub fn LicenseMessage.decode(payload: [u8]) -> LicenseMessage fails { Error } {
     }
 }
 
-/// Bytes after their length.
-priv fn Reader.counted(mut r: Reader) -> [u8] fails { Error } { r.take(r.u32_le()?.to_u64())? }
-
 /// The bytes of a LICENSE_BINARY_BLOB. Old servers give some of them wrong types, so nobody checks these.
 priv fn Reader.blob(mut r: Reader) -> [u8] fails { Error } {
     r.skip(2)?

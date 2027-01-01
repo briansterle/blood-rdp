@@ -1,0 +1,94 @@
+namespace rdp
+
+priv fn counted(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn counted_text(mut out: Vec<u8>, text: str) {
+    let wide: Vec<u8> = []
+    push_utf16(mut wide, "$text\0")
+    counted(mut out, wide)
+}
+
+const TOKEN: [u8; 19] = b"Cookie: msts=4242\r\n"
+const NAME: [u8; 4] = b"Z\0U\0"
+
+/// What a service for logging in sends when it hands the client to the user's own desktop.
+priv fn handover(flags: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for field in [0x400u16, 0] { body.push_u16_le(field) }
+    body.push_u32_le(7)
+    body.push_u32_le(0x1_C016 | flags)
+    counted(mut body, TOKEN)
+    counted_text(mut body, "ann")
+    counted_text(mut body, "once")
+    counted(mut body, NAME)
+    // Two elements, of which only the second is a certificate.
+    let elements: Vec<u8> = []
+    for (kind, bytes) in [(5u32, b"ab"), (32, b"ce")] {
+        elements.push_u32_le(kind)
+        elements.push_u32_le(1)
+        counted(mut elements, bytes)
+    }
+    let digits = std.enc.base64_str(elements, .Standard)
+    counted_text(mut body, "${digits[0..10]}\r\n${digits[10..]}\r\n")
+    body
+}
+
+/// What a farm sends, which names the next server in three ways.
+priv fn farm() -> Vec<u8> {
+    let body: Vec<u8> = []
+    for field in [0x400u16, 0] { body.push_u16_le(field) }
+    body.push_u32_le(3)
+    body.push_u32_le(0x309)
+    for text in ["10.0.0.5", "CORP", "host.corp.example", "HOST"] { counted_text(mut body, text) }
+    body.resize_u8(body.len() + 8, 0)
+    body
+}
+
+test "a handover says how to log in next" {
+    let .Some(to) = Redirection.decode(handover(0))? else { fail Error.Malformed { part: .Redirection } }
+    assert to.session == 7
+    assert to.hosts == []
+    assert to.token == TOKEN.to_vec()
+    assert to.user == .Some("ann")
+    assert to.domain == .None
+    assert to.password == b"o\0n\0c\0e\0\0\0".to_vec()
+    assert to.handover == NAME.to_vec()
+    assert to.fingerprint == .Some(std.enc.hex_str(std.crypto.sha256(b"ce")))
+    assert Redirection.decode(handover(0x80))? == .None
+}
+
+test "a farm names the next server, best name first" {
+    let .Some(to) = Redirection.decode(farm())? else { fail Error.Malformed { part: .Redirection } }
+    assert to.hosts == ["host.corp.example", "10.0.0.5", "HOST"]
+    assert to.domain == .Some("CORP")
+    assert to.token == []
+}
+
+test "the next connection asks for what the server said" {
+    let mine = ClientOptions {
+        data: ClientData { width: 800, height: 600, name: "desk" }
+        info: ClientInfo { user: "me", domain: "HOME", password: "mine" }
+    }
+    let .Some(to) = Redirection.decode(handover(0))? else { fail Error.Malformed { part: .Redirection } }
+    let next = mine.redirected(to)
+    let hello: Vec<u8> = []
+    ConnectRequest { user: next.info.user.clone(), token: next.token.clone(), offer: next.offer }.encode(mut hello)
+    assert std.bytes.find(hello, 0, hello.len(), TOKEN) == 11
+    assert ConnectRequest.decode(hello)?.offer == Offer { nla: true, handover: true }
+    let logon: Vec<u8> = []
+    next.info.encode(mut logon)
+    let seen = ClientInfo.decode(logon)?
+    assert seen.user == "ann"
+    assert seen.domain == "HOME"
+    assert seen.password == "once"
+}
+
+test "no order to go elsewhere traps when it is damaged" (seed: u64, mut tape: std.Tape) {
+    let body = if tape.pick(2) == 0 { handover(0) } else { farm() }
+    for _ in 0..tape.pick(4) + 1 { body[tape.pick(body.len())] = tape.pick(256).to_u8() }
+    if tape.pick(4) == 0 { body.truncate(tape.pick(body.len())) }
+    let _ = try Redirection.decode(body)
+}

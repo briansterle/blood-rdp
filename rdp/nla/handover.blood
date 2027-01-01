@@ -1,0 +1,45 @@
+/// RDSTLS ([MS-RDPBCGR] 5.4.5.3), the login at a server to which another one has sent the client. TLS protects
+/// it, and the password was made for this one login.
+namespace rdp.nla
+
+const HANDOVER_VERSION: u16 = 1
+
+/// Length of the server's first message, and of its verdict.
+pub const HANDOVER_GREETING: u64 = 8
+pub const HANDOVER_VERDICT: u64 = 10
+
+/// Checks the server's first message, then appends the login.
+pub fn push_handover(greeting: [u8], handover: [u8], login: Login, password: [u8], mut tx: Vec<u8>) fails { Error, rdp.Error } {
+    let r = rdp.Reader.new(greeting)
+    if r.u16_le()? != HANDOVER_VERSION || r.u16_le()? != 1 || r.u16_le()? != 1 { fail Error.Tampered }
+    if r.u16_le()? & HANDOVER_VERSION == 0 { fail Error.Unsupported }
+    for field in [HANDOVER_VERSION, 2, 1] { tx.push_u16_le(field) }
+    push_counted(mut tx, handover)
+    for text in [login.user.clone(), login.domain.clone()] {
+        let wide: Vec<u8> = []
+        rdp.push_utf16(mut wide, text)
+        wide.push_u16_le(0)
+        push_counted(mut tx, wide)
+    }
+    push_counted(mut tx, password)
+}
+
+priv fn push_counted(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u16_le(bytes.len().to_u16())
+    out.push_bytes(bytes)
+}
+
+/// Succeeds if the server lets the client in.
+pub fn read_verdict(message: [u8]) fails { Error, rdp.Error } {
+    let r = rdp.Reader.new(message)
+    if r.u16_le()? != HANDOVER_VERSION || r.u16_le()? != 4 || r.u16_le()? != 1 { fail Error.Tampered }
+    fail Error.Denied(match r.u32_le()? {
+        0 => return,
+        0x52E => .WrongPassword,
+        0x005 | 0x530 => .Restricted,
+        0x532 | 0x773 => .PasswordExpired,
+        0x533 => .Disabled,
+        0x775 => .LockedOut,
+        status => .Other { status },
+    })
+}

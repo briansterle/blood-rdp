@@ -9,6 +9,9 @@ pub struct ClientOptions {
     pub info: ClientInfo
     /// The licenses that servers gave this client before.
     pub licenses: Vec<License> = []
+    /// Set by `redirected`.
+    pub token: Vec<u8> = []
+    pub handover: Vec<u8> = []
 }
 
 /// A server channel, paired with the name the client requested it by.
@@ -50,11 +53,13 @@ pub enum ClientProgress {
     /// Secure the connection, then call `secured`.
     Secure { handshake: ClientHandshake, security: Security },
     Active(Session),
+    /// Connect again, as the server says.
+    Redirected(Redirection),
 }
 
 /// Starts a connection by asking for security.
 pub fn ClientHandshake.start(move options: ClientOptions, move seeds: LicenseSeeds, mut tx: Vec<u8>) -> ClientHandshake {
-    ConnectRequest { user: options.info.user.clone(), offer: options.offer }.encode(mut tx)
+    ConnectRequest { user: options.info.user.clone(), token: options.token.clone(), offer: options.offer }.encode(mut tx)
     ClientHandshake { options, seeds, phase: .Negotiating }
 }
 
@@ -157,6 +162,10 @@ pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>)
                     let desktop = Desktop { width: peer.width, height: peer.height }
                     .Finishing { session: Session { sender, channels, peer, desktop, license } }
                 }
+                .Some(.Redirect(order)) => {
+                    if Redirection.decode(order)? is .Some(to) { return .Redirected(to) }
+                    .Activating { sender, channels, license }
+                }
                 _ => .Activating { sender, channels, license },
             },
             .Disconnect => fail Error.Refused(.Unknown { code: 0 }),
@@ -164,7 +173,11 @@ pub fn ClientHandshake.step(move h: ClientHandshake, pdu: [u8], mut tx: Vec<u8>)
         },
         .Finishing { session } => match Mcs.decode(body)? {
             .Data { channel, payload } if channel == session.sender.channel => {
-                if Share.decode(payload)? == .Some(.FontMap) { return .Active(session) }
+                match Share.decode(payload)? {
+                    .Some(.FontMap) => return .Active(session),
+                    .Some(.Redirect(order)) => if Redirection.decode(order)? is .Some(to) { return .Redirected(to) },
+                    _ => {}
+                }
                 .Finishing { session }
             }
             .Disconnect => fail Error.Refused(.Unknown { code: 0 }),

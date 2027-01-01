@@ -9,6 +9,8 @@ pub struct ClientInfo {
     pub domain: str = ""
     pub user: str = ""
     pub password: str = ""
+    /// The password as another server gave it, if it did. It goes out instead, as it is.
+    pub sealed_password: Vec<u8> = []
     /// Log on without showing the login screen.
     pub auto_logon: bool = false
     /// Program to start instead of the desktop.
@@ -20,10 +22,10 @@ priv fn push_terminated(mut out: Vec<u8>, s: str) {
     push_utf16(mut out, s)
     out.push_u16_le(0)
 }
-priv fn utf16_len(s: str) -> u64 {
+priv fn wide(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     push_utf16(mut out, s)
-    out.len()
+    out
 }
 
 /// Appends the payload of the info PDU, security header included.
@@ -34,9 +36,13 @@ pub fn ClientInfo.encode(info: ClientInfo, mut out: Vec<u8>) {
     // Mouse, no Ctrl+Alt+Del, Unicode, maximized shell, Windows key, logon errors, mouse wheel,
     // no legacy audio or video.
     out.push_u32_le(0x0043_0133 | (if info.auto_logon { 8u32 } else { 0 }))
-    let fields: [view str; 5] = [info.domain, info.user, info.password, info.shell, info.directory]
-    for field in fields { out.push_u16_le(utf16_len(field).to_u16()) }
-    for field in fields { push_terminated(mut out, field) }
+    let fields = [wide(info.domain), wide(info.user), wide(info.password), wide(info.shell), wide(info.directory)]
+    if !info.sealed_password.is_empty() { fields[2] = info.sealed_password.clone() }
+    for field in fields { out.push_u16_le(field.len().to_u16()) }
+    for field in fields {
+        out.push_bytes(field)
+        out.push_u16_le(0)
+    }
     out.push_u16_le(2) // IPv4
     out.push_u16_le(2)
     push_terminated(mut out, "")

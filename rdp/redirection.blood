@@ -1,0 +1,87 @@
+/// How a server sends a client on to another one, or to another session of its own ([MS-RDPBCGR] 2.2.13.1).
+/// Farms of servers do so, and desktops that have one service for logging in and one for each user.
+namespace rdp
+
+@derive(Eq, Show)
+pub struct Redirection {
+    pub session: u32 = 0
+    /// Names and addresses of the next server, best first. None means the same one again.
+    pub hosts: Vec<str> = []
+    /// What to say first there, so that the right machine gets to hear the client.
+    pub token: Vec<u8> = []
+    pub user: Option<str> = .None
+    pub domain: Option<str> = .None
+    /// The password for the next login as it came: text in UTF-16, or something that only servers can read.
+    pub password: Vec<u8> = []
+    /// Names this handover in a login that only the next server understands. Empty for a usual login.
+    pub handover: Vec<u8> = []
+    /// SHA-256 of the certificate that the next server will show, in hexadecimal.
+    pub fingerprint: Option<str> = .None
+}
+
+/// Longest token to repeat. The first PDU has room for little more.
+const MAX_TOKEN: u64 = 220
+
+/// Decodes the body of `Share.Redirect`. `.None` is an order to stay.
+pub fn Redirection.decode(body: [u8]) -> Option<Redirection> fails { Error } {
+    let r = Reader.new(body)
+    if r.u16_le()? != 0x0400 { fail Error.Malformed { part: .Redirection } }
+    r.skip(2)?
+    let to = Redirection { session: r.u32_le()? }
+    let flags = r.u32_le()?
+    let address = r.text_if(flags & 0x0001 != 0)?
+    if flags & 0x0002 != 0 { to.token = r.counted()?.to_vec() }
+    to.user = r.text_if(flags & 0x0004 != 0)?
+    to.domain = r.text_if(flags & 0x0008 != 0)?
+    if flags & 0x0010 != 0 { to.password = r.counted()?.to_vec() }
+    let full_name = r.text_if(flags & 0x0100 != 0)?
+    let short_name = r.text_if(flags & 0x0200 != 0)?
+    if flags & 0x1000 != 0 { let _ = r.counted()? } // what the client said first, which it knows
+    if flags & 0x8000 != 0 {
+        let name = r.counted()?
+        if flags & 0x4000 != 0 { to.handover = name.to_vec() }
+    }
+    if flags & 0x1_0000 != 0 { to.fingerprint = fingerprint_in(utf16_to_str(r.counted()?))? }
+    if to.token.len() > MAX_TOKEN { fail Error.Unsupported { part: .Redirection } }
+    // A token finds its way from where the client is already.
+    if to.token.is_empty() {
+        for name in [full_name, address, short_name] {
+            if name is .Some(host) && !host.is_empty() { to.hosts.push(host.clone()) }
+        }
+    }
+    if flags & 0x0080 != 0 { .None } else { .Some(to) }
+}
+
+priv fn Reader.text_if(mut r: Reader, present: bool) -> Option<str> fails { Error } {
+    if present { .Some(utf16_to_str(r.counted()?)) } else { .None }
+}
+
+/// The fingerprint of the certificate in a TARGET_CERTIFICATE_CONTAINER, which is a list of typed elements.
+priv fn fingerprint_in(text: str) -> Option<str> fails { Error } {
+    let digits = ""
+    for c in text.chars() { if !(c == '\r' || c == '\n') { digits.push_char(c) } }
+    let bytes = std.enc.base64_decode_vec(digits, .Standard) catch { _ => fail Error.Malformed { part: .Redirection } }
+    let r = Reader.new(bytes)
+    while r.remaining() > 0 {
+        let (kind, encoding) = (r.u32_le()?, r.u32_le()?)
+        let element = r.counted()?
+        if (kind, encoding) == (32, 1) { return .Some(std.enc.hex_str(std.crypto.sha256(element))) }
+    }
+    .None
+}
+
+/// What to ask the next server for.
+pub fn ClientOptions.redirected(move options: ClientOptions, to: Redirection) -> ClientOptions {
+    options.token = to.token.clone()
+    options.data.session = to.session
+    if to.user is .Some(user) { options.info.user = user.clone() }
+    if to.domain is .Some(domain) { options.info.domain = domain.clone() }
+    if !to.password.is_empty() {
+        options.info.password = utf16_to_str(to.password)
+        options.info.sealed_password = to.password.clone()
+        options.info.auto_logon = true
+        options.offer = Offer { nla: true, handover: !to.handover.is_empty() }
+    }
+    options.handover = to.handover.clone()
+    options
+}

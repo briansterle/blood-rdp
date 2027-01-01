@@ -1,0 +1,22 @@
+namespace rdp.nla
+
+test "a handover login is what the next server expects" {
+    let login = Login { user: "ann", domain: "", password: "" }
+    let sent: Vec<u8> = []
+    push_handover(b"\x01\0\x01\0\x01\0\x03\0", b"ID", login, b"x\0\0\0", mut sent)?
+    assert sent == b"\x01\0\x02\0\x01\0\x02\0ID\x08\0a\0n\0n\0\0\0\x02\0\0\0\x04\0x\0\0\0".to_vec()
+}
+
+priv fn denial(verdict: [u8]) -> Option<Denial> fails { Error, rdp.Error } {
+    read_verdict(verdict) catch {
+        Error.Denied(why) => return .Some(why),
+        e => fail e,
+    }
+    .None
+}
+
+test "the verdict on a handover login is understood" {
+    assert denial(b"\x01\0\x04\0\x01\0\0\0\0\0")? == .None
+    assert denial(b"\x01\0\x04\0\x01\0\x2E\x05\0\0")? == .Some(.WrongPassword)
+    assert denial(b"\x01\0\x04\0\x01\0\x09\0\0\0")? == .Some(.Other { status: 9 })
+}

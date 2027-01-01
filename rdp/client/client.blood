@@ -23,13 +23,17 @@ pub linear struct Client {
     pub reason: u32
     /// The server said goodbye.
     priv dismissed: bool
+    /// Where the server wants the client to go.
+    priv redirection: Option<rdp.Redirection>
 }
+
+priv enum Start { Active(rdp.Session), Redirected(rdp.Redirection) }
 
 /// As many pointer shapes as the capabilities promise to keep, and one more, as some servers count from one.
 const POINTER_SLOTS: u16 = 26
 
 /// Connects over `link`, which must already be secured, and answers until the session is active.
-priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, deadline: rdp.link.Deadline) -> rdp.Session needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, deadline: rdp.link.Deadline) -> Start needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let state = handshake.secured(mut link.tx)
     while true {
         link.flush()?
@@ -44,8 +48,9 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, d
                     .Continue(next) => state = next,
                     .Active(session) => {
                         link.flush()?
-                        return session
+                        return .Active(session)
                     }
+                    .Redirected(to) => return .Redirected(to),
                     .Secure { .. } => fail rdp.Error.Malformed { part: .Negotiation },
                 }
             }
@@ -55,10 +60,12 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, d
 }
 
 /// Connects to `host` before the `deadline`. `trust` sees the certificate's SHA-256 before anything
-/// secret is sent.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+/// secret is sent. `.Err` means that this server knows a better one: connect there with the options that
+/// `rdp.ClientOptions.redirected` makes.
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: [u8; 32] -> bool) -> Result<Client, rdp.Redirection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let computer = options.data.name.clone()
+    let (handover, prepared) = (options.handover.clone(), info.sealed_password.clone())
     let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
     let fd = rdp.link.dial(host, port, deadline)?
     let hello: Vec<u8> = []
@@ -82,14 +89,24 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
     errdefer link.close()
     let fingerprint = link.fingerprint()?
     if !trust(fingerprint) { fail rdp.link.Error.Untrusted { fingerprint: std.enc.hex_str(fingerprint) } }
-    if security == .Nla { link.log_in(login, host, deadline)? }
-    let session = activate(mut link, move secured, deadline)?
+    match security {
+        .Nla => link.log_in(login, host, deadline)?,
+        .Handover => link.take_over(login, handover, prepared, deadline)?,
+        .Legacy | .Tls | .NlaEx => {}
+    }
+    let session = match activate(mut link, move secured, deadline)? {
+        .Active(session) => session,
+        .Redirected(to) => {
+            link.close()
+            return .Err(to)
+        }
+    }
     let screen = Screen.new(session.desktop)
     let sound_channel: Option<rdp.ChannelId> = .None
     for channel in session.channels {
         if channel.name == rdp.SOUND_CHANNEL { sound_channel = .Some(channel.id) }
     }
-    Client {
+    .Ok(Client {
         link
         assembler: rdp.Assembler.new(0x100_0000)
         pipeline: Pipeline.open(session)
@@ -107,7 +124,8 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, dea
         screen
         reason: 0
         dismissed: false
-    }
+        redirection: .None
+    })
 }
 
 priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8], deadline: rdp.link.Deadline) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { rdp.link.Error, rdp.Error } {
@@ -119,7 +137,7 @@ priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8
     let unused: Vec<u8> = []
     match handshake.step(rx.view_of(), mut unused)? {
         .Secure { handshake: next, security } => (next, security),
-        .Continue | .Active => fail rdp.Error.Malformed { part: .Negotiation },
+        .Continue | .Active | .Redirected => fail rdp.Error.Malformed { part: .Negotiation },
     }
 }
 
@@ -284,6 +302,10 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp
                 .Pointer(body) => if rdp.PointerUpdate.decode_slow(body)? is .Some(update) { c.point(update) },
                 .ErrorInfo { code } => c.reason = code,
                 .DemandActive { share: id, capabilities } => c.restart(id, capabilities),
+                .Redirect(order) => if rdp.Redirection.decode(order)? is .Some(to) {
+                    c.redirection = .Some(to)
+                    fail rdp.link.Error.Closed
+                },
                 _ => {} // session control that needs no answer
             }
         }
@@ -346,6 +368,9 @@ pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sy
     c.process()?
     if ended { fail rdp.link.Error.Closed }
 }
+
+/// Where to go on, if the session ended because the server sent the client elsewhere.
+pub fn Client.take_redirection(mut c: Client) -> Option<rdp.Redirection> { std.mem.take(mut c.redirection) }
 
 /// Whether the server ended the session on purpose, asked once the connection has failed. What the
 /// server said last may still lie unread.

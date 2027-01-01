@@ -45,6 +45,7 @@ priv fn connect(move options: ClientOptions, server: ServerOptions) -> (Session,
                     .Continue(next) => .Running(next),
                     .Secure { handshake, .. } => .Running(handshake.secured(mut up)),
                     .Active(session) => .Active(session),
+                    .Redirected(_) => fail Error.Malformed { part: .Redirection },
                 },
             }
         }

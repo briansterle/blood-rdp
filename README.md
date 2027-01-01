@@ -58,6 +58,9 @@ The server hears which layout your keyboard has when you connect.
 Windows servers with Remote Desktop Services give each computer a license. It is
 kept in ~/.config/blood-rdp/licenses and shown again the next time.
 
+If a server sends the client on to another one, as farms and GNOME's remote login
+do, the client follows.
+
 It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
 progressive), ClearCodec and planar pictures, and plain bitmaps from older
 servers.

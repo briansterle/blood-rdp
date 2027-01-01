@@ -35,6 +35,8 @@ pub fn Reader.take(mut r: Reader, count: u64) -> [u8] fails { Error } {
     let .Some(v) = r.inner.take(count) else { fail Error.Truncated { at: r.pos() } }
     v
 }
+/// Bytes after their number, which is a `u32`.
+pub fn Reader.counted(mut r: Reader) -> [u8] fails { Error } { r.take(r.u32_le()?.to_u64())? }
 /// Everything not read yet.
 pub fn Reader.rest(mut r: Reader) -> [u8] {
     r.inner.take(r.remaining()) ?? []

@@ -22,6 +22,20 @@ pub fn Link.log_in(mut link: Link, login: rdp.nla.Login, host: str, deadline: De
     link.flush()?
 }
 
+/// Logs in as the server told that has sent the client here. `handover` and `password` come from it.
+pub fn Link.take_over(mut link: Link, login: rdp.nla.Login, handover: [u8], password: [u8], deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
+    rdp.nla.push_handover(link.read_exactly(rdp.nla.HANDOVER_GREETING, deadline)?, handover, login, password, mut link.tx)?
+    link.flush()?
+    rdp.nla.read_verdict(link.read_exactly(rdp.nla.HANDOVER_VERDICT, deadline)?)?
+}
+
+priv fn Link.read_exactly(mut link: Link, count: u64, deadline: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error } {
+    while link.rx.len() < count { link.fill_within(deadline)? }
+    let bytes = link.rx.view_range(0, count).to_vec()
+    link.rx.consume(count)
+    bytes
+}
+
 /// Makes the client log in, and returns who it is. `lookup` gives a password hash by user and domain.
 pub fn Link.check_login(mut link: Link, computer: str, deadline: Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> rdp.nla.Login needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
     let nonce: [u8; 8] = [0; 8]
