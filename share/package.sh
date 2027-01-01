@@ -66,6 +66,7 @@ build_rpm() {
     cat > "$topdir/SPECS/blood-rdp.spec" <<EOF
 %global debug_package %{nil}
 %global _build_id_links none
+%global source_date_epoch_from_changelog 0
 %global privlibdir $privlibdir
 %global __provides_exclude_from ^%{privlibdir}/.*\$
 %global __requires_exclude ^libwgpu_native\\.so.*\$
@@ -115,6 +116,10 @@ install -m 644 "$root/share/blood-rdp.svg" %{buildroot}%{_datadir}/icons/hicolor
 install -m 644 "$root/share/blood-rdp.xml" %{buildroot}%{_datadir}/mime/packages/blood-rdp.xml
 install -d %{buildroot}%{privlibdir}
 install -m 755 "$stage/libwgpu_native.so" %{buildroot}%{privlibdir}/libwgpu_native.so
+for pkg in blood-rdp blood-rdp-server blood-rdp-manager; do
+    install -d "%{buildroot}%{_datadir}/licenses/\$pkg"
+    install -m 644 "$root/LICENSE" "%{buildroot}%{_datadir}/licenses/\$pkg/LICENSE"
+done
 
 %post -n blood-rdp-manager
 $desktop_refresh
@@ -123,18 +128,18 @@ $desktop_refresh
 $desktop_refresh
 
 %files
-%license $root/LICENSE
+%license %{_datadir}/licenses/blood-rdp/LICENSE
 %{_bindir}/blood-rdp
 %{_mandir}/man1/blood-rdp.1*
 
 %files -n blood-rdp-server
-%license $root/LICENSE
+%license %{_datadir}/licenses/blood-rdp-server/LICENSE
 %{_bindir}/blood-rdp-server
 %{_mandir}/man1/blood-rdp-server.1*
 %{_prefix}/lib/systemd/user/blood-rdp-server.service
 
 %files -n blood-rdp-manager
-%license $root/LICENSE
+%license %{_datadir}/licenses/blood-rdp-manager/LICENSE
 %{_bindir}/blood-rdp-manager
 %{_mandir}/man1/blood-rdp-manager.1*
 %{_datadir}/applications/blood-rdp.desktop
@@ -172,7 +177,7 @@ deb_deps() {
             fi
             printf '%s\n' "$pkg" >> "$dep_list"
         done <<EOF
-$(awk '/=> \//{print $1, $3} /^\t\/.*ld-linux/{print $1, $1}' "$ldd_out")
+$(awk '/=> \//{print $1, $3} /^\t\/.*ld-linux/{s=$1; sub(".*/", "", s); print s, $1}' "$ldd_out")
 EOF
         rm -f "$ldd_out"
     done
