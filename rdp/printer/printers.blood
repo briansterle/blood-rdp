@@ -184,8 +184,7 @@ pub fn Printers.pump_deferred(mut p: Printers, mut out: Vec<Vec<u8>>) needs { Sy
     while i < p.pending.len() {
         let job_id = p.pending[i].job_id
         // Preserve order: skip later writes for the same job until the earlier one completes.
-        let blocked = false
-        for j in 0..i { if p.pending[j].job_id == job_id { blocked = true; break } }
+        let blocked = for j in 0..i { if p.pending[j].job_id == job_id { break true } } else { false }
         if blocked {
             i += 1
             continue
