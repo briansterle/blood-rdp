@@ -67,7 +67,8 @@ int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
 }
 
 static void *open_library(void) {
-    static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so", "libopenh264.dylib"};
+    static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so",
+                                        "@rpath/libopenh264.dylib", "libopenh264.dylib"}; /* macOS */
     void *library = NULL;
     for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     return library;
