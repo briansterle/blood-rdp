@@ -36,7 +36,7 @@ typedef struct rw_window {
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
     int wake[2];         /* a pipe that tells it of a change */
-    int fd;
+    SDL_AtomicInt fd;    /* the session's socket */
     char *clip;
     size_t clip_len;
 } rw_window;
@@ -80,7 +80,7 @@ static int SDLCALL watch(void *data) {
     for (;;) {
         int wants = SDL_GetAtomicInt(&w->wants);
         if (wants & WANT_END) return 0;
-        struct pollfd p[2] = {{.fd = w->wake[0], .events = POLLIN}, {.fd = wants ? w->fd : -1}};
+        struct pollfd p[2] = {{.fd = w->wake[0], .events = POLLIN}, {.fd = wants ? SDL_GetAtomicInt(&w->fd) : -1}};
         if (wants & WANT_DATA) p[1].events |= POLLIN;
         if (wants & WANT_ROOM) p[1].events |= POLLOUT;
         if (poll(p, 2, -1) < 0) continue;
@@ -96,6 +96,14 @@ static int SDLCALL watch(void *data) {
         e.type = w->socket_event;
         SDL_PushEvent(&e);
     }
+}
+
+enum { MAX_TITLE = 256 };
+
+static void copy_title(char name[MAX_TITLE], const uint8_t *title, size_t n) {
+    size_t len = n < MAX_TITLE - 1 ? n : MAX_TITLE - 1;
+    memcpy(name, title, len);
+    name[len] = 0;
 }
 
 static void want(rw_window *w, int wants) {
@@ -191,17 +199,15 @@ static void leave_bus_alone(void) {
 }
 
 rw_window *rw_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, int32_t fd) {
-    char name[256];
-    size_t len = n < sizeof name - 1 ? n : sizeof name - 1;
-    memcpy(name, title, len);
-    name[len] = 0;
+    char name[MAX_TITLE];
+    copy_title(name, title, n);
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     leave_bus_alone();
     if (!SDL_Init(SDL_INIT_VIDEO)) return NULL;
     rw_window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
-    w->fd = fd;
+    SDL_SetAtomicInt(&w->fd, fd);
     w->wake[0] = w->wake[1] = -1;
     w->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window || rw_resize(w, width, height) != 0) { rw_close(w); return NULL; }
@@ -309,6 +315,27 @@ void rw_point(rw_window *w, const uint32_t *pixels, size_t count, uint32_t width
 }
 
 void rw_hide_pointer(rw_window *w) { (void)w; SDL_HideCursor(); }
+
+/* Belongs to the session on another socket from now on, or to none if `fd` is negative. */
+void rw_follow(rw_window *w, int32_t fd) {
+    SDL_SetAtomicInt(&w->fd, fd);
+    want(w, fd < 0 ? 0 : WANT_DATA);
+    if (fd < 0 || !(SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS)) return;
+    /* The new session has not heard yet which locks are on. */
+    SDL_Event e;
+    SDL_zero(e);
+    e.window.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    e.window.windowID = SDL_GetWindowID(w->window);
+    SDL_PushEvent(&e);
+}
+
+void rw_rename(rw_window *w, const uint8_t *title, size_t n) {
+    char name[MAX_TITLE];
+    copy_title(name, title, n);
+    SDL_SetWindowTitle(w->window, name);
+}
+
+void rw_hide(rw_window *w) { SDL_HideWindow(w->window); }
 
 /* Call after looking at the socket, to hear about the next data, and about room to send if asked. */
 void rw_listen(rw_window *w, int32_t room) { want(w, room ? WANT_DATA | WANT_ROOM : WANT_DATA); }

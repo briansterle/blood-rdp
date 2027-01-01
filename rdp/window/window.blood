@@ -22,6 +22,9 @@ pub extern service Sys {
     priv fn clipboard_copy(w: Handle, mut out: [u8]) -> u64 = "rw_clipboard_copy"
     priv fn set_clipboard(w: Handle, data: [u8], picture: i32) = "rw_set_clipboard"
     priv fn has_focus(w: Handle) -> i32 = "rw_has_focus"
+    priv fn follow(w: Handle, fd: i32) = "rw_follow"
+    priv fn rename(w: Handle, title: [u8]) = "rw_rename"
+    priv fn hide(w: Handle) = "rw_hide"
 }
 
 @derive(Copy, Eq, Show)
@@ -83,6 +86,16 @@ pub fn Window.point(w: Window, pointer: rdp.Pointer) needs { Sys } {
 /// Waits for the next data on the socket, and with `room` also until it takes more.
 pub fn Window.listen(w: Window, room: bool) needs { Sys } { Sys.listen(w.handle, if room { 1 } else { 0 }) }
 
+/// Wakes for another session's socket from now on, or for none.
+pub fn Window.follow(mut w: Window, fd: Option<std.os.BorrowedFd>) needs { Sys } {
+    w.held.clear()
+    Sys.follow(w.handle, match fd { .Some(one) => one.raw_fd(), .None => -1 })
+}
+
+pub fn Window.rename(w: Window, title: str) needs { Sys } { Sys.rename(w.handle, std.bytes.of_str(title)) }
+
+pub fn Window.hide(w: Window) needs { Sys } { Sys.hide(w.handle) }
+
 /// Whether what is typed goes to this window.
 pub fn Window.has_focus(w: Window) -> bool needs { Sys } { Sys.has_focus(w.handle) != 0 }
 
@@ -109,9 +122,9 @@ pub fn Window.set_clipboard(w: Window, clip: rdp.Clip) needs { Sys } {
     }
 }
 
-/// Appends everything that has happened. Sleeps until something does, unless there is `other_work`.
-pub fn Window.wait(mut w: Window, mut events: Vec<Event>, other_work: bool) needs { Sys } {
-    let timeout: i32 = if other_work { 0 } else { -1 }
+/// Appends everything that has happened. Sleeps until something does, but no longer than `limit_ms`.
+pub fn Window.wait(mut w: Window, mut events: Vec<Event>, limit_ms: Option<u32>) needs { Sys } {
+    let timeout: i32 = match limit_ms { .Some(ms) => ms.to_i32(), .None => -1 }
     let raw = RawEvent { kind: 0, code: 0, down: 0, x: 0, y: 0, locks: 0 }
     while Sys.next(w.handle, timeout, mut raw) != 0 {
         timeout = 0

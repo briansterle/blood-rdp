@@ -1,0 +1,35 @@
+/// What a server says when it ends a session, from MS-RDPBCGR 2.2.5.1.1.
+namespace rdp.client
+
+@derive(Eq, Show)
+pub enum Goodbye {
+    /// The user logged off or disconnected there, so nothing went wrong.
+    Wanted,
+    Forced { why: str },
+}
+
+/// What the reason `code` means. Zero stands for no reason at all.
+pub fn Goodbye.of(code: u32) -> Option<Goodbye> {
+    match code {
+        0 => .None,
+        0xB | 0xC => .Some(.Wanted),
+        1 => .Some(.Forced { why: "an administrator ended the session" }),
+        2 => .Some(.Forced { why: "an administrator logged you off" }),
+        3 => .Some(.Forced { why: "the session was idle for too long" }),
+        4 => .Some(.Forced { why: "the session has reached its time limit" }),
+        5 => .Some(.Forced { why: "someone else connected to this session" }),
+        6 => .Some(.Forced { why: "the server is out of memory" }),
+        7 => .Some(.Forced { why: "the server denied the connection" }),
+        9 => .Some(.Forced { why: "the account may not log on remotely" }),
+        0xA => .Some(.Forced { why: "the server does not take saved passwords" }),
+        licence if licence >= 0x100 && licence <= 0x10A => .Some(.Forced { why: "the server has a problem with its licenses" }),
+        _ => .Some(.Forced { why: "the server ended the session with code $code" }),
+    }
+}
+
+test "a goodbye tells what the user wanted from what was forced on them" {
+    assert Goodbye.of(0) == .None
+    assert Goodbye.of(0xC) == .Some(.Wanted)
+    assert Goodbye.of(5) == .Some(.Forced { why: "someone else connected to this session" })
+    assert Goodbye.of(0x1129) == .Some(.Forced { why: "the server ended the session with code 4393" })
+}

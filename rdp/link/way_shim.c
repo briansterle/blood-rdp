@@ -1,11 +1,33 @@
-/* What the system has measured on a TCP connection. Trusted native code. */
+/* What the system knows about a TCP connection. Trusted native code. */
+#include <netinet/in.h>
 #include <stdint.h>
 #include <string.h>
-
+#include <sys/socket.h>
 #if defined(__linux__)
 #include <linux/tcp.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#else
+#include <netinet/tcp.h>
+#endif
+
+static void set(int fd, int level, int option, int value) { setsockopt(fd, level, option, &value, sizeof value); }
+
+/* Ends the connection if the other end is silent for `seconds`. The system asks it when nothing else is
+ * on the way. */
+void rl_expect_answers(int32_t fd, int32_t seconds) {
+    int pause = seconds / 4 > 0 ? seconds / 4 : 1;
+#if defined(__APPLE__)
+    set(fd, IPPROTO_TCP, TCP_KEEPALIVE, pause);
+    set(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, seconds);
+#else
+    set(fd, IPPROTO_TCP, TCP_KEEPIDLE, pause);
+    set(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, seconds * 1000);
+#endif
+    set(fd, IPPROTO_TCP, TCP_KEEPINTVL, pause);
+    set(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
+    set(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
+}
+
+#if defined(__linux__)
 
 /* Fills `way` with the bytes per second that the connection has lately carried, and by how many
  * microseconds a packet now takes longer than at best. Returns 0, or -1 if that is not known. */

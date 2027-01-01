@@ -38,6 +38,10 @@ one over plain TLS. It remembers the certificate of each server on the first
 connection and refuses to connect if it changes. The certificates are kept in
 ~/.config/blood-rdp/known_hosts.
 
+If the network fails, the window stays, with a darker picture, and the client
+connects again until you close it. A gap of some seconds does not end the session
+at all.
+
 It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
 progressive), ClearCodec and planar pictures, and plain bitmaps from older
 servers.

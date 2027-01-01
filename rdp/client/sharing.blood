@@ -103,7 +103,7 @@ pub fn Client.share(mut c: Client, names: [str], computer: str) {
 }
 
 /// From now on, sending returns at once when the network is slow. Wait for room if `is_full`.
-pub fn Client.stop_waiting(mut c: Client) needs { std.sys.Net, std.os.Libc } fails { rdp.link.Error } { c.link.stop_waiting()? }
+pub fn Client.stop_waiting(mut c: Client) needs { std.sys.Net, std.os.Libc, rdp.link.Sys } fails { rdp.link.Error } { c.link.stop_waiting()? }
 
 /// Whether the network has yet to take data.
 pub fn Client.is_full(c: Client) -> bool { c.link.is_full() }

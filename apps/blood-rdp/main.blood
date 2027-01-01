@@ -47,10 +47,24 @@ priv fn channels(args: Cli) -> Vec<rdp.ChannelRequest> {
     wanted
 }
 
+/// What the environment holds for this program.
+priv struct Surroundings {
+    password: str
+    /// Where the certificates of known servers are kept.
+    folder: str
+}
+
+priv fn surroundings() -> Surroundings needs { std.sys.Env } fails { Stop } {
+    let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
+    Surroundings { password: std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? "", folder }
+}
+
+/// How long connecting may take, in milliseconds.
+priv fn limit_of(args: Cli) -> u64 { args.timeout.saturating_mul(1000) }
+
 /// Connects, unless the server's certificate changed since it was first seen.
-priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let size = parse_size(args.size)?
-    let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
+priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    let Surroundings { password, folder } = around.clone()
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
@@ -64,11 +78,10 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
     let server = "${args.host}:${args.port}"
-    let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
     let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
     let known = pinned(pins, server)
     let started = std.time.Timer.start()
-    let client = rdp.client.Client.connect(args.host, args.port, options, rdp.link.Deadline.after(args.timeout.saturating_mul(1000))) { fingerprint =>
+    let client = rdp.client.Client.connect(args.host, args.port, options, rdp.link.Deadline.after(limit_ms)) { fingerprint =>
         match known {
             .Some(pin) => args.replace_pin || pin == std.enc.hex_str(fingerprint),
             .None => true,
@@ -92,7 +105,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
 }
 
 priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
-    let client = connect(args)?
+    let client = connect(args, surroundings()?, parse_size(args.size)?, limit_of(args))?
     defer client.close()
     let drawing = std.time.Timer.start()
     client.drain()?
@@ -153,27 +166,150 @@ priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Aud
     }
 }
 
-/// Runs the session in a window until the user closes it or the server ends it.
-priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+/// Runs sessions in one window until the user closes it or the server ends the session. If only the
+/// network fails, another session takes the place of the lost one.
+priv fn interactive(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
-    let client = connect(args)?
-    defer client.close()
-    client.share(names, "blood-rdp")
-    client.stop_waiting()?
-    let waits_for_room = false
-    let size = client.session.desktop
-    // The size of the window, and the one the server was last asked for.
-    let (wanted, asked) = (rdp.MonitorLayout.primary(size, 100), rdp.MonitorLayout.primary(size, 100))
-    let waiting = std.time.Timer.start()
-    let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
+    let around = surroundings()?
+    let connecting = std.time.Timer.start()
+    let client = connect(args, around, parse_size(args.size)?, limit_of(args))?
+    // What was quick once should be so again. A way that is still broken is better tried anew than waited for.
+    let limit_ms = std.num.min(std.num.max(connecting.elapsed_ms() * 3, MIN_RETRY_MS), limit_of(args))
+    let title = "${args.host} - Blood-RDP"
+    let window = rdp.window.Window.open(title, client.session.desktop, client.fd()) catch {
+        e => {
+            client.close()
+            fail e
+        }
+    }
     defer window.close()
-    if args.no_sound { client.refuse_sound() }
     let audio: Option<rdp.window.Audio> = if args.no_sound { .None } else { rdp.window.Audio.open() }
     defer {
         if move audio is .Some(a) { a.close() }
     }
+    let wanted = rdp.MonitorLayout.primary(client.session.desktop, 100)
+    while run(args, move client, mut window, mut folders, names, audio, mut wanted)? is .Some(last) {
+        let size = rdp.Desktop { width: last.width.to_u16(), height: last.height.to_u16() }
+        folders.forget()
+        std.sys.Stdio.eprintln("lost the server: connecting again")
+        window.rename("$title (connecting again)")
+        window.point(.Default)
+        let .Some(next) = connect_again(args, around, size, limit_ms, mut window, dimmed(last), mut wanted)? else { return }
+        client = next
+        window.rename(title)
+        window.follow(.Some(client.fd()))
+    }
+}
+
+/// Shortest time to let an attempt to connect again run, and to leave between two of them.
+const MIN_RETRY_MS: u64 = 4000
+const RETRY_PAUSE_MS: u64 = 1000
+
+/// The picture at half its brightness, which shows that it is old.
+priv fn dimmed(picture: rdp.codec.Image) -> rdp.codec.Image {
+    rdp.codec.Image { width: picture.width, height: picture.height, pixels: [(p >> 1) & 0x7F_7F7F for p in picture.pixels] }
+}
+
+/// Tries once to connect again. `.None` means that the network is still gone, and any other problem is
+/// one that waiting does not solve.
+priv fn attempt(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64) -> Option<rdp.client.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys } fails { Stop } {
+    let client = connect(args, around, size, limit_ms) catch {
+        rdp.link.Error.Unreachable { .. } | rdp.link.Error.Network(_) | rdp.link.Error.TimedOut | rdp.link.Error.Closed => return .None,
+        rdp.link.Error.Untrusted { .. } => fail Stop { message: "the network came back, but the server's certificate has changed" },
+        rdp.link.Error.Tls(e) => fail Stop { message: "the network came back, but TLS failed: $e" },
+        rdp.nla.Error.Denied(denial) => fail Stop { message: "the network came back, but the server refused the login: $denial" },
+        rdp.nla.Error.Intercepted | rdp.nla.Error.Tampered | rdp.nla.Error.Unsupported => fail Stop { message: "the network came back, but the login is not safe any more" },
+        rdp.Error.Refused(refusal) => fail Stop { message: "the network came back, but the server refused: $refusal" },
+        rdp.Error.Truncated { .. } | rdp.Error.Malformed { .. } | rdp.Error.Unsupported { .. } => fail Stop { message: "the network came back, but the server broke the protocol" },
+        Stop { message } => fail Stop { message },
+    }
+    .Some(client)
+}
+
+/// Connects again, however often that takes. The window answers meanwhile, and `.None` means that the
+/// user closed it.
+priv fn connect_again(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u64, mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: rdp.MonitorLayout) -> Option<rdp.client.Client> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.window.Error } {
+    // The user agreed to one new certificate, not to any that comes later.
+    let same = Cli { replace_pin: false, ..args.clone() }
+    window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: picture.width, height: picture.height })?
+    while true {
+        let since = std.time.Timer.start()
+        let closed = false
+        let outcome = scope {
+            let task = fork { attempt(same, around, size, limit_ms)? }
+            while !task.is_finished() { closed = closed || !keep_open(mut window, picture, mut wanted) }
+            task.join()
+        }
+        match move outcome {
+            .Ok(.Some(client)) => {
+                if !closed { return .Some(client) }
+                client.close()
+            }
+            .Ok(.None) => {}
+            .Err(stop) => fail stop,
+        }
+        while !closed && since.elapsed_ms() < RETRY_PAUSE_MS { closed = !keep_open(mut window, picture, mut wanted) }
+        if closed { return .None }
+    }
+    .None
+}
+
+/// Lets a window without a session live on for a moment. Returns whether it is still there and wanted.
+priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: rdp.MonitorLayout) -> bool needs { rdp.window.Sys } {
+    let events: Vec<rdp.window.Event> = []
+    window.wait(mut events, .Some(50))
+    for event in events {
+        match event {
+            .Quit => {
+                window.hide()
+                return false
+            }
+            .Resized { size, scale } => wanted = rdp.MonitorLayout.primary(size, scale),
+            .Exposed => if (try window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
+            .Input(_) | .Readable | .Clipboard => {}
+        }
+    }
+    true
+}
+
+/// A session that ends sooner than this did not fall to the network, and would only end again.
+const MIN_SESSION_MS: u64 = 3000
+
+/// Runs one session to its end. Returns its last picture if the connection was lost, and `.None` if the
+/// user has left.
+priv fn run(args: Cli, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) -> Option<rdp.codec.Image> needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+    defer client.close()
+    defer window.follow(.None)
+    let begun = std.time.Timer.start()
+    talk(args, mut client, mut window, mut folders, names, audio, mut wanted) catch {
+        rdp.link.Error.Network(_) | rdp.link.Error.Closed => {
+            let dismissed = client.was_dismissed()
+            match rdp.client.Goodbye.of(client.reason) {
+                .Some(.Wanted) => return .None,
+                .Some(.Forced { why }) => fail Stop { message: why },
+                .None => {}
+            }
+            if dismissed || begun.elapsed_ms() < MIN_SESSION_MS { fail rdp.link.Error.Closed }
+            return .Some(client.screen.image.clone())
+        }
+        e => fail e,
+    }
+    .None
+}
+
+/// Carries everything between the window and the server until the user closes the window.
+priv fn talk(args: Cli, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, names: [str], audio: Option<rdp.window.Audio>, mut wanted: rdp.MonitorLayout) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+    client.share(names, "blood-rdp")
+    client.stop_waiting()?
+    if args.no_sound { client.refuse_sound() }
+    let waits_for_room = false
+    let size = client.session.desktop
+    window.resize(size)?
+    // The size that the server was last asked for.
+    let asked = rdp.MonitorLayout.primary(size, 100)
+    let waiting = std.time.Timer.start()
     let events: Vec<rdp.window.Event> = []
     let input: Vec<rdp.Input> = []
     if window.clipboard() is .Some(clip) { client.set_clipboard(clip)? }
@@ -187,9 +323,10 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         }
         // Dragging an edge makes many sizes. The server hears the newest one when it is done with the last.
         if wanted != asked && ((asked.width, asked.height) == (size.width.to_u32(), size.height.to_u32()) || waiting.elapsed_ms() > RESIZE_MS) {
-            asked = wanted
-            waiting = std.time.Timer.start()
-            client.request(asked)?
+            if client.request(wanted)? {
+                asked = wanted
+                waiting = std.time.Timer.start()
+            }
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
         match client.take_clipboard() {
@@ -207,7 +344,7 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         if exposed || !damage.is_empty() { window.show(client.screen.image, damage)? }
         events.clear()
         input.clear()
-        window.wait(mut events, client.has_errand())
+        window.wait(mut events, if client.has_errand() { .Some(0) } else { .None })
         for event in events {
             match event {
                 .Quit => return,
@@ -241,7 +378,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, std.os.Libc } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         try {
             match args.screenshot {

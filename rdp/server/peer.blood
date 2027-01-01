@@ -88,7 +88,7 @@ pub linear struct Peer {
 
 /// Takes a fresh TCP connection through security and the handshake. If `options` ask for a login,
 /// `lookup` gives a password hash by user and domain.
-pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc, rdp.tls.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let (handshake, tls, security) = greet(fd, identity, options, deadline) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
@@ -209,6 +209,12 @@ pub fn Peer.close(move p: Peer) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys }
     link.flush() ?? ()
     link.close()
 }
+
+/// Tells the client that its user logged off, so that it does not take the end for a failure.
+pub fn Peer.log_off(mut p: Peer) { rdp.Share.ErrorInfo { code: LOGGED_OFF }.encode(p.session.sender, mut p.link.tx) }
+
+/// The reason for closing that stands for a logoff, from MS-RDPBCGR 2.2.5.1.1.
+const LOGGED_OFF: u32 = 0xC
 
 /// What happened to the client's clipboard since the last call.
 pub fn Peer.take_clipboard(mut p: Peer) -> Option<rdp.ClipboardNews> { p.clipboard.take_news() }

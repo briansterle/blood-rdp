@@ -113,16 +113,22 @@ pub fn Link.server_key(link: Link) -> Vec<u8> needs { rdp.tls.Sys } fails { Erro
     link.tls.server_key() catch { e => fail Error.Tls(e) }
 }
 
-/// Makes `receive` and `flush` return at once from now on, instead of waiting for the network.
-pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc } fails { Error } {
+/// How long the other end may stay silent when it owes an answer. Then the network counts as gone.
+const MAX_SILENCE_S: i32 = 16
+
+/// Makes `receive` and `flush` return at once from now on, instead of waiting for the network. They
+/// fail if the network is gone.
+pub fn Link.stop_waiting(mut link: Link) needs { std.sys.Net, std.os.Libc, Sys } fails { Error } {
     std.sys.Net.set_nonblocking(link.fd, true) catch { e => fail Error.Network(e) }
+    Sys.expect_answers(link.fd().raw_fd(), MAX_SILENCE_S)
     // Without this option everything still works, only later.
     std.os.set_option(link.fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, MAX_UNSENT) ?? ()
 }
 
-/// What the system tells about a connection, from `way_shim.c`.
+/// What the system knows about a connection, from `way_shim.c`.
 pub shareable extern service Sys {
     priv fn way(fd: i32, mut out: [u64]) -> i32 = "rl_way"
+    priv fn expect_answers(fd: i32, seconds: i32) = "rl_expect_answers"
 }
 
 /// What the system knows about the way to the other end, if it tells.
