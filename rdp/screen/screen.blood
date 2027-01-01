@@ -8,6 +8,8 @@ pub shareable extern service Sys {
     priv fn open(name: [u8], cookie: [u8]) -> Option<Handle> = "rs_open"
     priv fn close(s: Handle) = "rs_close"
     priv fn fd(s: Handle) -> i32 = "rs_fd"
+    priv fn wait(s: Handle, timeout_ms: i32) -> i32 = "rs_wait"
+    priv fn wake(s: Handle) = "rs_wake"
     priv fn width(s: Handle) -> u32 = "rs_width"
     priv fn height(s: Handle) -> u32 = "rs_height"
     priv fn collect(s: Handle, mut rects: [u32]) -> i64 = "rs_collect"
@@ -16,6 +18,7 @@ pub shareable extern service Sys {
     priv fn key(s: Handle, code: u32, down: i32) = "rs_key"
     priv fn button(s: Handle, button: u32, down: i32) = "rs_button"
     priv fn move_to(s: Handle, x: i32, y: i32) = "rs_move"
+    priv fn wheel(s: Handle, delta: i32, horizontal: i32) = "rs_wheel"
     priv fn locks(s: Handle, num: i32, caps: i32) = "rs_locks"
     priv fn unicode(s: Handle, unit: u32) = "rs_unicode"
     priv fn flush(s: Handle) = "rs_flush"
@@ -66,6 +69,18 @@ pub fn Screen.size(s: Screen) -> rdp.Desktop needs { Sys } {
     rdp.Desktop { width: Sys.width(s.handle).to_u16(), height: Sys.height(s.handle).to_u16() }
 }
 
+/// Copyable handle allowing a waiter task to block on `Screen` changes without moving it.
+@derive(Copy)
+pub struct ScreenWait { priv handle: Handle }
+
+pub fn Screen.waiter(s: Screen) -> ScreenWait { ScreenWait { handle: s.handle } }
+
+/// Blocks until something changes, `wake` is called, or `timeout_ms` elapses. Returns 1 when signaled,
+/// 0 on timeout, and -1 when closed.
+pub fn ScreenWait.wait(w: ScreenWait, timeout_ms: i32) -> i32 needs { Sys } { Sys.wait(w.handle, timeout_ms) }
+
+pub fn ScreenWait.wake(w: ScreenWait) needs { Sys } { Sys.wake(w.handle) }
+
 /// Becomes readable when something changes. Call `changes` once before waiting on it, because an
 /// earlier call may already have read what it announces.
 pub fn Screen.fd(s: Screen) -> i32 needs { Sys } { Sys.fd(s.handle) }
@@ -112,7 +127,13 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
     if events.len() == 0 { return }
     for event in events {
         match event {
-            .Scancode { code, extended, key } => if rdp.keycode(code, extended) is .Some(one) { s.press(one, key) },
+            .Scancode { code, extended, key } => {
+                if std.os.target() is .Windows {
+                    s.press(win_scancode(code, extended), key)
+                } else if rdp.keycode(code, extended) is .Some(one) {
+                    s.press(one, key)
+                }
+            },
             .Move { x, y } => Sys.move_to(s.handle, x.to_i32(), y.to_i32()),
             .Press { button, key, x, y } => {
                 Sys.move_to(s.handle, x.to_i32(), y.to_i32())
@@ -126,7 +147,13 @@ pub fn Screen.play(mut s: Screen, events: [rdp.Input]) needs { Sys } {
                 hold(mut s.buttons, number, key)
                 Sys.button(s.handle, number, if key == .Down { 1 } else { 0 })
             }
-            .Wheel { delta, horizontal, .. } => s.scroll(delta.to_i32(), horizontal),
+            .Wheel { delta, horizontal, .. } => {
+                if std.os.target() is .Windows {
+                    Sys.wheel(s.handle, delta.to_i32(), if horizontal { 1 } else { 0 })
+                } else {
+                    s.scroll(delta.to_i32(), horizontal)
+                }
+            },
             .Locks { bits } => Sys.locks(s.handle, (bits & 2).to_i32(), (bits & 4).to_i32()),
             // A character is typed as a whole, as its key may be borrowed for another one next.
             .Unicode { unit, key: .Down } => Sys.unicode(s.handle, unit.to_u32()),

@@ -8,6 +8,9 @@ void *rs_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cooki
 }
 void rs_close(void *s) { (void)s; }
 int32_t rs_fd(void *s) { (void)s; return -1; }
+int32_t rs_wait(void *s, int32_t timeout_ms) { (void)s; (void)timeout_ms; return -1; }
+void rs_wake(void *s) { (void)s; }
+void rs_wheel(void *s, int32_t delta, int32_t horizontal) { (void)s; (void)delta; (void)horizontal; }
 uint32_t rs_width(void *s) { (void)s; return 0; }
 uint32_t rs_height(void *s) { (void)s; return 0; }
 int64_t rs_collect(void *s, uint32_t *rects, size_t n) { (void)s; (void)rects; (void)n; return -1; }

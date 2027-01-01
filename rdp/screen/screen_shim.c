@@ -120,6 +120,9 @@ fail:
 }
 
 int32_t rs_fd(rs_screen *s) { return xcb_get_file_descriptor(s->x); }
+int32_t rs_wait(rs_screen *s, int32_t timeout_ms) { (void)s; (void)timeout_ms; return -1; }
+void rs_wake(rs_screen *s) { (void)s; }
+void rs_wheel(rs_screen *s, int32_t delta, int32_t horizontal) { (void)s; (void)delta; (void)horizontal; }
 uint32_t rs_width(rs_screen *s) { return s->width; }
 uint32_t rs_height(rs_screen *s) { return s->height; }
 
