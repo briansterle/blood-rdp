@@ -138,7 +138,11 @@ int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, 
     SDL_Surface *s = SDL_GetWindowSurface(w->window);
     if (!s || s->w < w->width || s->h < w->height) { w->stale = true; return 0; } /* a resize is on its way */
     uint8_t *to = (uint8_t *)s->pixels + (size_t)r.y * (size_t)s->pitch + (size_t)r.x * 4;
-    if (!SDL_ConvertPixels(r.w, r.h, SDL_PIXELFORMAT_XRGB8888, from, w->width * 4, s->format, to, s->pitch)) return -1;
+    /* Row by row: given several rows of equal pitch, SDL copies whole rows, past the rectangle's end. */
+    for (int row = 0; row < r.h; row++, from += w->width, to += s->pitch) {
+        if (s->format == SDL_PIXELFORMAT_XRGB8888) memcpy(to, from, (size_t)r.w * 4);
+        else if (!SDL_ConvertPixels(r.w, 1, SDL_PIXELFORMAT_XRGB8888, from, w->width * 4, s->format, to, s->pitch)) return -1;
+    }
     return SDL_UpdateWindowSurfaceRects(w->window, &r, 1) ? 0 : -1;
 }
 
