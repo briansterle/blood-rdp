@@ -328,10 +328,19 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
         2 => events.push(.Readable),
         3 => {
             let usage = raw.code.to_u32()
-            match w.keys.stroke(usage, key) {
-                .Send => if key_input(usage, key) is .Some(input) { events.push(.Input(input)) },
-                .Toggle => return true,
-                .Drop => {}
+            if std.os.target() is .MacOs {
+                let mapped: Vec<(u32, rdp.Key)> = []
+                let toggle = w.keys.mac_step(usage, key, mut mapped)
+                for (out_usage, out_key) in mapped {
+                    if key_input(out_usage, out_key) is .Some(input) { events.push(.Input(input)) }
+                }
+                if toggle { return true }
+            } else {
+                match w.keys.stroke(usage, key) {
+                    .Send => if key_input(usage, key) is .Some(input) { events.push(.Input(input)) },
+                    .Toggle => return true,
+                    .Drop => {}
+                }
             }
         }
         4 => {
@@ -353,6 +362,13 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
                 5 => .Forward,
                 _ => return false,
             }
+            if std.os.target() is .MacOs && key == .Down {
+                let flushed: Vec<(u32, rdp.Key)> = []
+                w.keys.mac_flush_gui(mut flushed)
+                for (out_usage, out_key) in flushed {
+                    if key_input(out_usage, out_key) is .Some(input) { events.push(.Input(input)) }
+                }
+            }
             events.push(.Input(.Press { button, key, x: w.x, y: w.y }))
         }
         6 => {
@@ -361,7 +377,8 @@ priv fn Window.translate(mut w: Window, raw: RawEvent, mut events: Vec<Event>) -
         }
         7 => {
             if key == .Up {
-                for usage in w.keys.release() { if key_input(usage, .Up) is .Some(input) { events.push(.Input(input)) } }
+                let released = if std.os.target() is .MacOs { w.keys.mac_release() } else { w.keys.release() }
+                for usage in released { if key_input(usage, .Up) is .Some(input) { events.push(.Input(input)) } }
             } else { events.push(.Input(.Locks { bits: raw.locks.to_u8() })) }
         }
         8 => events.push(.Exposed),

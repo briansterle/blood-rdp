@@ -36,3 +36,132 @@ test "the server hears of no release without a press" {
     assert keys.release() == [4u32]
     assert keys.stroke(4, .Up) == .Drop
 }
+
+priv fn mac_play(seq: [(u32, rdp.Key)]) -> Vec<(u32, rdp.Key)> {
+    let keys = Keys {}
+    let out: Vec<(u32, rdp.Key)> = []
+    for (usage, dir) in seq { let _ = keys.mac_step(usage, dir, mut out) }
+    out
+}
+
+/// Checks every emitted sequence leaves zero keys held, never emits an orphan Up, and never
+/// emits a duplicate Down.
+priv fn check_balanced(seq: [(u32, rdp.Key)]) {
+    let out = mac_play(seq)
+    let server: Vec<u32> = []
+    for (usage, dir) in out {
+        match dir {
+            .Down => {
+                assert !server.contains(usage)
+                server.push(usage)
+            }
+            .Up => {
+                assert server.contains(usage)
+                server.retain { other => other != usage }
+            }
+        }
+    }
+    assert server.is_empty()
+}
+
+/// Generates every valid down-before-up ordering of `usages` and checks it.
+priv fn check_all_orders(usages: [u32], state: Vec<u8>, mut seq: Vec<(u32, rdp.Key)>) {
+    let done = true
+    for i in 0..usages.len() {
+        if state[i] < 2 { done = false }
+    }
+    if done {
+        check_balanced(seq)
+        return
+    }
+    for i in 0..usages.len() {
+        if state[i] == 0 {
+            let next = state.clone()
+            next[i] = 1
+            seq.push((usages[i], .Down))
+            check_all_orders(usages, next, mut seq)
+            seq.truncate(seq.len() - 1)
+        } else if state[i] == 1 {
+            let next = state.clone()
+            next[i] = 2
+            seq.push((usages[i], .Up))
+            check_all_orders(usages, next, mut seq)
+            seq.truncate(seq.len() - 1)
+        }
+    }
+}
+
+test "macOS Cmd shortcuts map C, X, V, A, Z, F to Ctrl" {
+    for letter in [4u32, 6, 9, 25, 27, 29] { // A, C, F, V, X, Z
+        assert mac_play([(LGUI, .Down), (letter, .Down), (letter, .Up), (LGUI, .Up)])
+            == [(LCTRL, .Down), (letter, .Down), (letter, .Up), (LCTRL, .Up)]
+        assert mac_play([(RGUI, .Down), (letter, .Down), (RGUI, .Up), (letter, .Up)])
+            == [(LCTRL, .Down), (letter, .Down), (LCTRL, .Up), (letter, .Up)]
+    }
+    // Cmd+Shift+Z reaches the server as Ctrl+Shift+Z (Redo).
+    assert mac_play([(LGUI, .Down), (225, .Down), (29, .Down), (29, .Up), (225, .Up), (LGUI, .Up)])
+        == [(225, .Down), (LCTRL, .Down), (29, .Down), (29, .Up), (225, .Up), (LCTRL, .Up)]
+    // Holding Cmd while pressing C then V keeps Ctrl held cleanly.
+    assert mac_play([(LGUI, .Down), (6, .Down), (6, .Up), (25, .Down), (25, .Up), (LGUI, .Up)])
+        == [(LCTRL, .Down), (6, .Down), (6, .Up), (25, .Down), (25, .Up), (LCTRL, .Up)]
+}
+
+test "macOS Cmd+Q, W, H, M are dropped for SDL's menu" {
+    for letter in [11u32, 16, 20, 26] { // H, M, Q, W
+        assert mac_play([(LGUI, .Down), (letter, .Down), (letter, .Up), (LGUI, .Up)]).is_empty()
+        assert mac_play([(LGUI, .Down), (letter, .Down), (LGUI, .Up), (letter, .Up)]).is_empty()
+        assert mac_play([(LGUI, .Down), (letter, .Down), (LGUI, .Up)]).is_empty()
+    }
+}
+
+test "macOS Cmd alone and with other keys still acts as the Windows key" {
+    assert mac_play([(LGUI, .Down), (LGUI, .Up)]) == [(LGUI, .Down), (LGUI, .Up)]
+    assert mac_play([(RGUI, .Down), (RGUI, .Up)]) == [(RGUI, .Down), (RGUI, .Up)]
+    // E (usage 8) is not mapped, so Cmd is flushed as LGUI before E.
+    assert mac_play([(LGUI, .Down), (8, .Down), (8, .Up), (LGUI, .Up)])
+        == [(LGUI, .Down), (8, .Down), (8, .Up), (LGUI, .Up)]
+    // Mouse click flushes a pending Cmd key as the Windows key.
+    let keys = Keys {}
+    let out: Vec<(u32, rdp.Key)> = []
+    let _ = keys.mac_step(LGUI, .Down, mut out)
+    assert out.is_empty()
+    keys.mac_flush_gui(mut out)
+    assert out == [(LGUI, .Down)]
+    let _ = keys.mac_step(LGUI, .Up, mut out)
+    assert out == [(LGUI, .Down), (LGUI, .Up)]
+}
+
+test "macOS key down and up in every order leaves no key held" {
+    let seq: Vec<(u32, rdp.Key)> = []
+    check_all_orders([LGUI, 6], [0u8, 0], mut seq) // Cmd+C
+    check_all_orders([LGUI, 20], [0u8, 0], mut seq) // Cmd+Q
+    check_all_orders([LGUI, 8], [0u8, 0], mut seq) // Cmd+E (Windows key)
+    check_all_orders([LGUI, 225, 29], [0u8, 0, 0], mut seq) // Cmd+Shift+Z
+    check_all_orders([LGUI, LCTRL, 6], [0u8, 0, 0], mut seq) // Cmd+Ctrl+C
+    check_all_orders([LGUI, RGUI, 6], [0u8, 0, 0], mut seq) // both Cmds + C
+    check_all_orders([LGUI, RGUI, 8], [0u8, 0, 0], mut seq) // both Cmds + E
+}
+
+test "macOS focus loss releases every key the server thinks is held" {
+    let keys = Keys {}
+    let out: Vec<(u32, rdp.Key)> = []
+    let _ = keys.mac_step(LGUI, .Down, mut out)
+    let _ = keys.mac_step(6, .Down, mut out)
+    assert out == [(LCTRL, .Down), (6, .Down)]
+    assert keys.mac_release() == [LCTRL, 6]
+    let after: Vec<(u32, rdp.Key)> = []
+    let _ = keys.mac_step(6, .Up, mut after)
+    let _ = keys.mac_step(LGUI, .Up, mut after)
+    assert after.is_empty()
+}
+
+test "macOS Cmd key state resets cleanly after swallowed menu key and focus loss" {
+    let keys = Keys {}
+    let out: Vec<(u32, rdp.Key)> = []
+    let _ = keys.mac_step(LGUI, .Down, mut out)
+    let _ = keys.mac_step(11, .Down, mut out) // Cmd+H hides window
+    assert keys.mac_release().is_empty()
+    let _ = keys.mac_step(11, .Down, mut out)
+    let _ = keys.mac_step(11, .Up, mut out)
+    assert out == [(11u32, .Down), (11u32, .Up)]
+}

@@ -25,8 +25,23 @@ pub fn key_input(usage: u32, key: rdp.Key) -> Option<rdp.Input> {
 }
 
 const ENTER: u32 = 40
-const CTRLS: [u32; 2] = [224, 228]
-const ALTS: [u32; 2] = [226, 230]
+const LCTRL: u32 = 224
+const LALT: u32 = 226
+const LGUI: u32 = 227
+const RCTRL: u32 = 228
+const RALT: u32 = 230
+const RGUI: u32 = 231
+const CTRLS: [u32; 2] = [LCTRL, RCTRL]
+const ALTS: [u32; 2] = [LALT, RALT]
+const GUIS: [u32; 2] = [LGUI, RGUI]
+
+priv fn is_gui(usage: u32) -> bool { usage == LGUI || usage == RGUI }
+priv fn is_ctrl(usage: u32) -> bool { usage == LCTRL || usage == RCTRL }
+priv fn is_mod(usage: u32) -> bool { usage >= LCTRL && usage <= RGUI }
+/// Cmd+A, C, F, V, X, Z reach the server as Ctrl with the same letter on macOS.
+priv fn is_mac_ctrl(usage: u32) -> bool { usage is 4 | 6 | 9 | 25 | 27 | 29 }
+/// Cmd+H, M, Q, W are taken by SDL's own menu on macOS.
+priv fn is_mac_menu(usage: u32) -> bool { usage is 11 | 16 | 20 | 26 }
 
 /// What to do about a key.
 @derive(Copy, Eq, Show)
@@ -42,9 +57,33 @@ pub struct Keys {
     priv held: Vec<u32> = []
     /// Whether the Enter that is down now was for this window.
     priv taken: bool = false
+    /// Keys sent down to the server and not yet released (macOS Cmd mapping).
+    priv sent: Vec<u32> = []
+    /// Physical Cmd keys held down, waiting to see if they act as Ctrl or Windows key.
+    priv pending_gui: Vec<u32> = []
+    /// Whether a held Cmd key already became Ctrl or a menu shortcut.
+    priv gui_used: bool = false
+    /// Whether `LCTRL` is held synthetically because of a Cmd shortcut.
+    priv fake_ctrl: bool = false
+    /// Menu shortcut keys swallowed while down, so their release is dropped too.
+    priv swallowed: Vec<u32> = []
 }
 
 priv fn Keys.holds(k: Keys, usages: [u32]) -> bool { k.held.contains(usages[0]) || k.held.contains(usages[1]) }
+
+priv fn Keys.emit(mut k: Keys, usage: u32, key: rdp.Key, mut out: Vec<(u32, rdp.Key)>) {
+    match key {
+        .Down => {
+            if !k.sent.contains(usage) { k.sent.push(usage) }
+            out.push((usage, .Down))
+        }
+        .Up => {
+            if !k.sent.contains(usage) { return }
+            k.sent.retain { other => other != usage }
+            out.push((usage, .Up))
+        }
+    }
+}
 
 pub fn Keys.stroke(mut k: Keys, usage: u32, key: rdp.Key) -> Stroke {
     if usage == ENTER && k.taken {
@@ -65,8 +104,116 @@ pub fn Keys.stroke(mut k: Keys, usage: u32, key: rdp.Key) -> Stroke {
     .Send
 }
 
+/// Sends any pending Cmd key as a Windows key before a non-shortcut action such as a click.
+pub fn Keys.mac_flush_gui(mut k: Keys, mut out: Vec<(u32, rdp.Key)>) {
+    if k.pending_gui.is_empty() { return }
+    let pending = std.mem.take(mut k.pending_gui)
+    for gui in pending { k.emit(gui, .Down, mut out) }
+}
+
+/// Handles a key event on macOS, translating Cmd+C/X/V/A/Z/F to Ctrl+<letter>, dropping
+/// Cmd+Q/W/H/M (taken by SDL's menu), and leaving Cmd alone as the Windows key. Returns whether
+/// Ctrl+Alt+Enter toggled full screen.
+pub fn Keys.mac_step(mut k: Keys, usage: u32, key: rdp.Key, mut out: Vec<(u32, rdp.Key)>) -> bool {
+    if usage == ENTER && k.taken {
+        k.taken = key == .Down
+        return false
+    }
+    let was_held = k.held.contains(usage)
+    if key == .Up {
+        k.held.retain { other => other != usage }
+        if k.swallowed.contains(usage) {
+            k.swallowed.retain { other => other != usage }
+            return false
+        }
+        if !was_held { return false }
+        if is_gui(usage) {
+            let pending = k.pending_gui.contains(usage)
+            k.pending_gui.retain { other => other != usage }
+            if pending {
+                if !k.gui_used && !k.holds(GUIS) {
+                    k.emit(usage, .Down, mut out)
+                    k.emit(usage, .Up, mut out)
+                }
+            } else {
+                k.emit(usage, .Up, mut out)
+            }
+            if !k.holds(GUIS) {
+                k.gui_used = false
+                if k.fake_ctrl {
+                    k.fake_ctrl = false
+                    if !k.holds(CTRLS) { k.emit(LCTRL, .Up, mut out) }
+                }
+            }
+            return false
+        }
+        // Synthetic Ctrl stays down until the Cmd key that started it is released.
+        if usage == LCTRL && k.fake_ctrl { return false }
+        k.emit(usage, .Up, mut out)
+        return false
+    }
+    if usage == ENTER && !was_held && k.holds(CTRLS) && k.holds(ALTS) {
+        k.taken = true
+        return true
+    }
+    if !was_held { k.held.push(usage) }
+    if k.swallowed.contains(usage) { return false }
+    if is_gui(usage) {
+        if was_held { return false }
+        if k.sent.any(is_gui) {
+            k.emit(usage, .Down, mut out)
+        } else if !k.gui_used {
+            k.pending_gui.push(usage)
+        }
+        return false
+    }
+    if is_ctrl(usage) {
+        if usage == LCTRL && k.fake_ctrl {
+            k.fake_ctrl = false
+            return false
+        }
+        k.emit(usage, .Down, mut out)
+        return false
+    }
+    if k.holds(GUIS) && !k.sent.any(is_gui) {
+        if !was_held && is_mac_menu(usage) {
+            k.gui_used = true
+            k.pending_gui.clear()
+            k.swallowed.push(usage)
+            return false
+        }
+        if !was_held && is_mac_ctrl(usage) {
+            k.gui_used = true
+            k.pending_gui.clear()
+            if !k.sent.contains(LCTRL) && !k.sent.contains(RCTRL) {
+                k.fake_ctrl = true
+                k.emit(LCTRL, .Down, mut out)
+            }
+            k.emit(usage, .Down, mut out)
+            return false
+        }
+        // Keep Cmd pending across Shift/Alt so combos like Cmd+Shift+Z still translate.
+        if !is_mod(usage) && !k.gui_used && !was_held {
+            k.mac_flush_gui(mut out)
+        }
+    }
+    k.emit(usage, .Down, mut out)
+    false
+}
+
 /// Lets go of everything, as the window does when it loses the focus.
 pub fn Keys.release(mut k: Keys) -> Vec<u32> {
     k.taken = false
     std.mem.take(mut k.held)
+}
+
+/// Lets go of every key the server believes is held on macOS.
+pub fn Keys.mac_release(mut k: Keys) -> Vec<u32> {
+    k.taken = false
+    k.held.clear()
+    k.pending_gui.clear()
+    k.gui_used = false
+    k.fake_ctrl = false
+    k.swallowed.clear()
+    std.mem.take(mut k.sent)
 }
