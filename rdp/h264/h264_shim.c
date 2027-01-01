@@ -41,7 +41,7 @@ void rh_close(rh_encoder *e) {
     free(e);
 }
 
-static int start(rh_encoder *e, int quantizer, int threads) {
+static int start(rh_encoder *e, int quantizer, int threads, bool small) {
     int (*create)(ISVCEncoder **);
     *(void **)&create = lib_sym(e->library, "WelsCreateSVCEncoder");
     *(void **)&e->destroy = lib_sym(e->library, "WelsDestroySVCEncoder");
@@ -50,8 +50,8 @@ static int start(rh_encoder *e, int quantizer, int threads) {
     (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_TRACE_LEVEL, &quiet);
     SEncParamExt p;
     if ((*e->encoder)->GetDefaultParams(e->encoder, &p) != 0) return -1;
-    /* The mode for screens takes nine times as long, however little changed. */
-    p.iUsageType = CAMERA_VIDEO_REAL_TIME;
+    /* The mode for screens finds what was scrolled, which can halve a picture, but takes three to nine times as long. */
+    p.iUsageType = small ? SCREEN_CONTENT_REAL_TIME : CAMERA_VIDEO_REAL_TIME;
     p.iPicWidth = e->width;
     p.iPicHeight = e->height;
     p.fMaxFrameRate = 60;
@@ -104,14 +104,14 @@ static rh_lib open_library(void) {
 #endif
 }
 
-/* NULL if there is no encoder, or if it refuses. */
-rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads) {
+/* NULL if there is no encoder, or if it refuses. Pictures are `small` or quickly made, where there is a choice. */
+rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads, bool small) {
     rh_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->width = (int)width;
     e->height = (int)height;
     e->library = open_library();
-    if (e->library && start(e, (int)quantizer, (int)threads) == 0) return e;
+    if (e->library && start(e, (int)quantizer, (int)threads, small) == 0) return e;
     e->system = rh_mf_encoder_open(width, height, quantizer, threads);
     if (e->system) return e;
     rh_close(e);

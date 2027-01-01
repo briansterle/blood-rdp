@@ -1,0 +1,10 @@
+namespace rdp.server
+
+test "video is small on a slow network, and not on a large desktop" {
+    let (usual, large) = (1920u64 * 1200, 3840u64 * 2160)
+    assert should_be_small(usual, .Some(12_000), false)
+    assert !should_be_small(usual, .None, true)
+    assert !should_be_small(large, .Some(12_000), true)
+    // In between it stays as it is, as each change costs a large picture.
+    assert !should_be_small(usual, .Some(64_000), false) && should_be_small(usual, .Some(64_000), true)
+}

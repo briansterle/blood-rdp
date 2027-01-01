@@ -5,7 +5,7 @@ namespace rdp.h264
 priv struct Handle { priv raw: u64 }
 
 pub shareable extern service Sys {
-    priv fn open(width: u32, height: u32, quantizer: u32, threads: u32) -> Option<Handle> = "rh_open"
+    priv fn open(width: u32, height: u32, quantizer: u32, threads: u32, small: bool) -> Option<Handle> = "rh_open"
     priv fn close(e: Handle) = "rh_close"
     priv fn encode(e: Handle, planes: [u8]) -> i64 = "rh_encode"
     priv fn set_quantizer(e: Handle, quantizer: u32) -> i32 = "rh_set_quantizer"
@@ -27,12 +27,13 @@ pub enum Error {
 }
 
 /// Turns one picture after another into a stream that only makes sense as a whole.
-pub linear struct Encoder { priv handle: Handle, pub quantizer: u8 }
+pub linear struct Encoder { priv handle: Handle, pub quantizer: u8, pub small: bool }
 
-/// `quantizer` goes from 0, the best picture, to 51, the smallest.
-pub fn Encoder.open(planes: Planes, quantizer: u8, threads: u32) -> Encoder needs { Sys } fails { Error } requires quantizer < 52 && threads > 0 {
-    let .Some(handle) = Sys.open(planes.width.to_u32(), planes.height.to_u32(), quantizer.to_u32(), threads) else { fail .Unavailable }
-    Encoder { handle, quantizer }
+/// `quantizer` goes from 0, the best picture, to 51, the smallest. Looking for what was only scrolled makes pictures
+/// `small`, but takes much longer.
+pub fn Encoder.open(planes: Planes, quantizer: u8, threads: u32, small: bool) -> Encoder needs { Sys } fails { Error } requires quantizer < 52 && threads > 0 {
+    let .Some(handle) = Sys.open(planes.width.to_u32(), planes.height.to_u32(), quantizer.to_u32(), threads, small) else { fail .Unavailable }
+    Encoder { handle, quantizer, small }
 }
 
 pub fn Encoder.close(move e: Encoder) needs { Sys } {

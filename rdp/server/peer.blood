@@ -29,6 +29,18 @@ priv fn video_threads(width: u64, height: u64) -> u32 {
     if pixels <= 1_000_000 { 1 } else if pixels <= 2_500_000 { 2 } else { 4 }
 }
 
+/// With less than `SCARCE` for a picture, video should be small rather than quickly made, until there is `AMPLE` again.
+/// Changing that takes a key frame. In a desktop of more pixels than `SEARCHED` it would take too long.
+const SCARCE: u64 = 32 * 1024
+const AMPLE: u64 = 128 * 1024
+const SEARCHED: u64 = 2_500_000
+
+/// Whether video should be small, if it `is` or is not so far.
+fn should_be_small(pixels: u64, budget: Option<u64>, is: bool) -> bool {
+    let .Some(most) = budget else { return false }
+    pixels <= SEARCHED && most < (if is { AMPLE } else { SCARCE })
+}
+
 /// Fewest changed tiles among which to search for content that only moved.
 const MIN_SEARCHED: u64 = 4
 
@@ -588,10 +600,13 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { rdp.h264.S
     for tile in tiles { p.moving_mask[tile.y / rdp.codec.TILE * p.moving_columns + tile.x / rdp.codec.TILE] = false }
     p.coded.clear()
     let budget = p.pipeline.pace.budget()
+    let was_small = (p.video is .Some(video)) && video.small
+    let small = should_be_small(image.width * image.height, budget, was_small)
+    if small != was_small && std.mem.take(mut p.video) is .Some(other) { other.close() }
     if p.video is .None && budget is .Some(_) { p.quantizer = COARSE }
     rdp.graphics.push_h264_areas(mut p.coded, tiles, p.quantizer)
     let whole = rdp.codec.Rect { x: 0, y: 0, width: image.width, height: image.height }
-    match p.encode_planes() {
+    match p.encode_planes(small) {
         true => {
             p.pipeline.draw(.H264, whole, p.coded, mut p.link.tx)
             p.quantizer = next_quantizer(p.quantizer, p.coded.len(), budget)
@@ -614,10 +629,10 @@ priv fn next_quantizer(last: u8, size: u64, budget: Option<u64>) -> u8 {
     else { last }
 }
 
-priv fn Peer.encode_planes(mut p: Peer) -> bool needs { rdp.h264.Sys } {
+priv fn Peer.encode_planes(mut p: Peer, small: bool) -> bool needs { rdp.h264.Sys } {
     let encoder = match std.mem.take(mut p.video) {
         .Some(open) => open,
-        .None => rdp.h264.Encoder.open(p.planes, p.quantizer, video_threads(p.session.desktop.width.to_u64(), p.session.desktop.height.to_u64())) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
+        .None => rdp.h264.Encoder.open(p.planes, p.quantizer, video_threads(p.session.desktop.width.to_u64(), p.session.desktop.height.to_u64()), small) catch { rdp.h264.Error.Unavailable | rdp.h264.Error.Failed => return false },
     }
     let coded = try {
         encoder.set_quantizer(p.quantizer)?

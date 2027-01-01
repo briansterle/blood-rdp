@@ -17,27 +17,29 @@ priv fn is_close(a: u32, b: u32) -> bool {
     true
 }
 
-test "each picture comes back at once, also after the quality has changed" {
-    provide { Sys } {
-        let planes = Planes.new(320, 192)
-        let whole = rdp.codec.Rect { x: 0, y: 0, width: 320, height: 192 }
-        // Not every system has a codec.
-        let encoder = Encoder.open(planes, 24, 2) catch { _ => return }
-        defer encoder.close()
-        let decoder = Decoder.open()?
-        defer decoder.close()
-        let back = rdp.codec.Image.new(320, 192)
-        for time in 0..12u64 {
-            if time == 6 { encoder.set_quantizer(30)? }
-            let sent = scene(time)
-            planes.draw(sent, whole)
-            let data: Vec<u8> = []
-            encoder.encode(planes, mut data)?
-            assert !data.is_empty() && (time == 0 || data.len() < 4000)
-            assert decoder.decode_show(7, data, mut back, [0, 0, 320, 192])?
-            for (x, y) in [(10u64, 10u64), (60 + 4 * time, 80), (300, 180), (30 + 4 * time, 80)] {
-                assert is_close(back.pixels[y * 320 + x], sent.pixels[y * 320 + x])
-            }
+priv fn check_codec(small: bool) needs { Sys } fails { Error } {
+    let planes = Planes.new(320, 192)
+    let whole = rdp.codec.Rect { x: 0, y: 0, width: 320, height: 192 }
+    // Not every system has a codec.
+    let encoder = Encoder.open(planes, 24, 2, small) catch { _ => return }
+    defer encoder.close()
+    let decoder = Decoder.open()?
+    defer decoder.close()
+    let back = rdp.codec.Image.new(320, 192)
+    for time in 0..12u64 {
+        if time == 6 { encoder.set_quantizer(30)? }
+        let sent = scene(time)
+        planes.draw(sent, whole)
+        let data: Vec<u8> = []
+        encoder.encode(planes, mut data)?
+        assert !data.is_empty() && (time == 0 || data.len() < 4000)
+        assert decoder.decode_show(7, data, mut back, [0, 0, 320, 192])?
+        for (x, y) in [(10u64, 10u64), (60 + 4 * time, 80), (300, 180), (30 + 4 * time, 80)] {
+            assert is_close(back.pixels[y * 320 + x], sent.pixels[y * 320 + x])
         }
     }
+}
+
+test "each picture comes back at once, also after the quality has changed" {
+    for small in [false, true] { provide { Sys } { check_codec(small)? } }
 }
