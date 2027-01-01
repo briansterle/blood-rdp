@@ -64,6 +64,8 @@ pub linear struct Peer {
     priv clip_joiner: rdp.Joiner
     priv clipboard: rdp.Clipboard
     priv copied: Option<str>
+    /// True after Deactivate All while waiting for a non-pipeline client to reactivate.
+    priv reactivating: bool
     pub session: rdp.Session
     pub info: rdp.ClientInfo
     /// Whether the client wants pictures. False while its window is hidden.
@@ -125,6 +127,7 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         clip_joiner: rdp.Joiner.new(rdp.MAX_CLIPBOARD_MESSAGE)
         clipboard
         copied: .None
+        reactivating: false
         session
         info
         visible: true
@@ -225,12 +228,38 @@ priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64)
 /// does not show the change, so the mark would be lost.
 pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
 
+/// Moves the session to a new desktop size, via Reset in the graphics pipeline or
+/// deactivation-reactivation for clients without it.
+pub fn Peer.resize(mut p: Peer, size: rdp.Desktop) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
+    let (width, height) = (size.width.to_u64(), size.height.to_u64())
+    p.session.desktop = size
+    p.tracker = rdp.codec.Tracker.new(width, height)
+    p.motion = rdp.graphics.Motion.new(width, height)
+    p.planes = rdp.h264.Planes.new(width, height)
+    if std.mem.take(mut p.video) is .Some(encoder) { encoder.close() }
+    p.moving.clear()
+    p.taken = 0
+    p.left = 0
+    p.span = rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 }
+    p.fresh = false
+    if p.pipeline.is_ready() {
+        p.pipeline.resize(size, mut p.link.tx)
+    } else {
+        let sender = p.session.sender
+        let caps = rdp.Capabilities { width: size.width, height: size.height, surface_commands: true }
+        rdp.Share.Deactivate.encode(sender, mut p.link.tx)
+        rdp.Share.DemandActive { share: sender.share, capabilities: caps }.encode(sender, mut p.link.tx)
+        p.reactivating = true
+    }
+    p.link.flush()?
+}
+
 /// Whether there is something new to draw.
-pub fn Peer.is_behind(p: Peer) -> bool { p.visible && !p.tracker.is_clean() }
+pub fn Peer.is_behind(p: Peer) -> bool { p.visible && !p.reactivating && !p.tracker.is_clean() }
 
 /// Whether a picture has been sent only in part. Go on with `draw` once `is_full` is false, or give
 /// it up with `begin`.
-pub fn Peer.is_drawing(p: Peer) -> bool { p.visible && p.left > 0 && !p.tracker.is_clean() }
+pub fn Peer.is_drawing(p: Peer) -> bool { p.visible && !p.reactivating && p.left > 0 && !p.tracker.is_clean() }
 
 /// Whether output waits for the network. If so, wait until the socket is writable.
 pub fn Peer.is_full(p: Peer) -> bool { p.link.is_full() }
@@ -472,6 +501,19 @@ priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { st
             match share {
                 .Input(body) => rdp.decode_slow_input(body, mut events)?,
                 .Refresh => p.tracker.reset(),
+                .ConfirmActive { capabilities: peer, .. } if p.reactivating => {
+                    p.session.peer = peer
+                    rdp.Share.Synchronize.encode(p.session.sender, mut p.link.tx)
+                    rdp.Share.Control(.Cooperate).encode(p.session.sender, mut p.link.tx)
+                }
+                .Control(.RequestControl) if p.reactivating => {
+                    rdp.Share.Control(.GrantedControl).encode(p.session.sender, mut p.link.tx)
+                }
+                .FontList if p.reactivating => {
+                    rdp.Share.FontMap.encode(p.session.sender, mut p.link.tx)
+                    p.reactivating = false
+                    p.tracker.reset()
+                }
                 .SuppressOutput { visible } => {
                     p.visible = visible
                     if visible { p.tracker.reset() }

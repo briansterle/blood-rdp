@@ -165,6 +165,21 @@ priv fn Pipeline.wrap(mut p: Pipeline, mut tx: Vec<u8>) {
     p.commands.clear()
 }
 
+/// Resets the graphics output to `size` with a fresh surface.
+fn Pipeline.resize(mut p: Pipeline, size: rdp.Desktop, mut tx: Vec<u8>) {
+    p.size = size
+    if !p.is_ready() { return }
+    p.plain.clear()
+    if p.in_frame {
+        p.in_frame = false
+        p.push(.End { frame: p.frame })
+    }
+    p.push(.Reset { width: size.width.to_u32(), height: size.height.to_u32() })
+    p.push(.CreateSurface { surface: SURFACE, width: size.width, height: size.height })
+    p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
+    p.wrap(mut tx)
+}
+
 /// Whether a frame is open, with more to come.
 fn Pipeline.is_in_frame(p: Pipeline) -> bool { p.in_frame }
 

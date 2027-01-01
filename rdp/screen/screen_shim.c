@@ -103,12 +103,26 @@ static void join(uint32_t *r, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     r[3] = bottom - r[1];
 }
 
+static int resize_screen(rs_screen *s, uint32_t width, uint32_t height) {
+    if (s->shared) {
+        xcb_shm_detach(s->x, s->segment);
+        shmdt(s->shared);
+        s->shared = NULL;
+    }
+    s->width = width;
+    s->height = height;
+    if (share_memory(s) != 0) return -1;
+    xcb_damage_subtract(s->x, s->damage, XCB_NONE, XCB_NONE);
+    xcb_flush(s->x);
+    return 0;
+}
+
 /* Writes what changed since the last call as x, y, width, height, without waiting, and returns how
  * many rectangles that is. Once `rects` is full, the last one grows. -1: the display is gone. -2: it
- * changed size. */
+ * changed size and the shared memory was reopened at the new size. */
 int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
     size_t count = 0, room = n / 4;
-    int64_t result = 0;
+    uint32_t new_w = s->width, new_h = s->height;
     xcb_generic_event_t *event;
     while ((event = xcb_poll_for_event(s->x))) {
         uint8_t type = event->response_type & 0x7F;
@@ -125,12 +139,18 @@ int64_t rs_collect(rs_screen *s, uint32_t *rects, size_t n) {
             s->cursor_changed = 1;
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             xcb_configure_notify_event_t *c = (xcb_configure_notify_event_t *)event;
-            if (c->window == s->root && (c->width != s->width || c->height != s->height)) result = -2;
+            if (c->window == s->root && c->width > 0 && c->height > 0) {
+                new_w = c->width;
+                new_h = c->height;
+            }
         }
         free(event);
     }
     if (xcb_connection_has_error(s->x)) return -1;
-    return result ? result : (int64_t)count;
+    if (new_w != s->width || new_h != s->height) {
+        return resize_screen(s, new_w, new_h) == 0 ? -2 : -1;
+    }
+    return (int64_t)count;
 }
 
 /* If the pointer got a new shape since the last call, writes its width, height and the pixel that

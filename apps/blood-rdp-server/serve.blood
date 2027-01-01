@@ -51,7 +51,19 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, selection
             if sel.take() is .Some(text) { peer.set_clipboard(text)? }
         }
         screen.play(events)
-        screen.changes(mut areas)?
+        let resized = false
+        screen.changes(mut areas) catch {
+            rdp.screen.Error.Resized => { resized = true }
+            e => fail e,
+        }
+        if resized {
+            let new_size = screen.size()
+            image = rdp.codec.Image.new(new_size.width.to_u64(), new_size.height.to_u64())
+            later.clear()
+            areas.clear()
+            peer.resize(new_size)?
+            continue
+        }
         if screen.take_pointer() is .Some(shape) { peer.point(shape)? }
         for area in areas { remember(mut later, area) }
         let rest = peer.rest()
