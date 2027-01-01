@@ -413,7 +413,8 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
         if move mic is .Some(m) { m.close() }
     }
     wanted.window = rdp.MonitorLayout.primary(client.session.desktop, 100)
-    while run(args, move client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted)? is .Some(gap) {
+    let was_short = false
+    while run(args, move client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted, mut was_short)? is .Some(gap) {
         let size = rdp.Desktop { width: gap.picture.width.to_u16(), height: gap.picture.height.to_u16() }
         folders.forget()
         printers.forget()
@@ -513,11 +514,12 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
     true
 }
 
-/// A session that ends sooner than this did not fall to the network, and would only end again.
+/// The network may take a session that is younger than this, but when it takes two in a row, a third would only end
+/// again.
 const MIN_SESSION_MS: u64 = 3000
 
 /// Runs one session to its end. Returns `.None` if the user has left, and else how to go on.
-priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted) -> Option<Gap> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted, mut was_short: bool) -> Option<Gap> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.SignalSys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     defer client.close()
     defer window.follow(.None)
     defer {
@@ -533,7 +535,9 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
                 .Some(.Forced { why }) => fail Stop { message: why },
                 .None => {}
             }
-            if dismissed || begun.elapsed_ms() < MIN_SESSION_MS { fail rdp.link.Error.Closed }
+            let is_short = begun.elapsed_ms() < MIN_SESSION_MS
+            if dismissed || is_short && was_short { fail rdp.link.Error.Closed }
+            was_short = is_short
             return .Some(Gap { picture: dimmed(client.screen.image), to: .None })
         }
         e => fail e,
