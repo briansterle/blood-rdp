@@ -50,9 +50,11 @@ pub enum DriveNews {
     Asked,
 }
 
-/// The handshake of one client, which offers a folder for each of its `names`.
+/// The handshake of one client, which offers a folder for each of its `names`, and optionally printers.
 pub struct Drives {
     priv names: Vec<str>
+    priv printers: Vec<PrinterInfo>
+    priv wants_printers: bool
     priv computer: str
     priv minor: u16
     priv confirmed: bool
@@ -60,17 +62,61 @@ pub struct Drives {
     priv logged_on: bool
     /// Whether the server will tell when the user has logged on.
     priv tells: bool
+    priv server_printers: bool
+    priv announced_drives: bool
+    priv announced_printers: u64
 }
 
 /// Requests name a folder by its place in `names`, counted from 1.
 pub fn Drives.new(move names: Vec<str>, computer: str) -> Drives {
-    Drives { names, computer: computer.clone(), minor: 0, confirmed: false, capable: false, logged_on: false, tells: false }
+    Drives {
+        names
+        printers: []
+        wants_printers: false
+        computer: computer.clone()
+        minor: 0
+        confirmed: false
+        capable: false
+        logged_on: false
+        tells: false
+        server_printers: false
+        announced_drives: false
+        announced_printers: 0
+    }
+}
+
+/// Tells the handshake to advertise `CAP_PRINTER_TYPE` when the server offers it.
+pub fn Drives.enable_printers(mut d: Drives) { d.wants_printers = true }
+
+/// Sets the printers to announce. If the handshake is already complete, appends `DEVICE_LIST` to `out`.
+pub fn Drives.set_printers(mut d: Drives, move printers: Vec<PrinterInfo>, mut out: Vec<Vec<u8>>) {
+    let keep = std.num.min(printers.len(), MAX_PRINTERS)
+    let limited = printers
+    limited.truncate(keep)
+    d.printers = limited
+    d.wants_printers = true
+    if d.capable && d.confirmed { d.announce(mut out) }
+}
+
+/// Index into the announced printer list if `device` names a printer rather than a folder.
+pub fn Drives.printer_index(d: Drives, device: u32) -> Option<u64> {
+    let drives = d.names.len()
+    let id = device.to_u64()
+    if id > drives && id <= drives + d.printers.len() { .Some(id - drives - 1) } else { .None }
 }
 
 /// Handles one whole `rdpdr` message and appends the replies of the handshake to `out`.
 pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> DriveNews fails { Error } {
     let r = Reader.new(message)
-    if r.u16_le()? != CORE { return .Nothing } // about printers
+    let component = r.u16_le()?
+    if component == PRINTER_COMPONENT {
+        if (try r.u16_le()) is .Ok(packet) {
+            // Malformed or unhandled printer cache/XPS events are ignored without killing the channel.
+            let _ = try decode_printer_event(packet, r.rest())
+        }
+        return .Nothing
+    }
+    if component != CORE { return .Nothing }
     match r.u16_le()? {
         SERVER_ANNOUNCE => {
             r.skip(2)?
@@ -79,6 +125,9 @@ pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> Dr
             d.minor = std.num.min(minor, VERSION_MINOR)
             d.confirmed = false
             d.capable = false
+            d.server_printers = false
+            d.announced_drives = false
+            d.announced_printers = 0
             out.push(encode_id(d.minor, if minor < VERSION_MINOR_VISTA { other_id(id) } else { id }))
             out.push(encode_name(d.computer))
             return .Restarted
@@ -86,8 +135,9 @@ pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> Dr
         SERVER_CAPABILITY => {
             let offer = ServerOffer.decode(r.rest())?
             d.tells = offer.extended & SAYS_LOGGED_ON != 0
+            d.server_printers = offer.printers
             d.capable = true
-            out.push(encode_capabilities(d.minor, offer))
+            out.push(encode_capabilities(d.minor, offer, !d.names.is_empty(), d.wants_printers))
             if d.confirmed { d.announce(mut out) }
         }
         CLIENT_ID_CONFIRM => {
@@ -108,19 +158,34 @@ pub fn Drives.receive(mut d: Drives, message: [u8], mut out: Vec<Vec<u8>>) -> Dr
     .Nothing
 }
 
-/// Offers the folders, once the user has logged on.
-priv fn Drives.announce(d: Drives, mut out: Vec<Vec<u8>>) {
-    if d.names.is_empty() || !(d.logged_on || !d.tells || d.minor <= VERSION_MINOR_XP) { return }
+/// Offers folders and printers that have not been announced yet, once the user has logged on.
+priv fn Drives.announce(mut d: Drives, mut out: Vec<Vec<u8>>) {
+    if !(d.logged_on || !d.tells || d.minor <= VERSION_MINOR_XP) { return }
+    let send_drives = !d.announced_drives && !d.names.is_empty()
+    let send_printers = d.server_printers && d.announced_printers < d.printers.len()
+    let printer_count = if send_printers { d.printers.len() - d.announced_printers } else { 0 }
+    let total = (if send_drives { d.names.len() } else { 0 }) + printer_count
+    if total == 0 { return }
     let list = begin_drive_message(DEVICE_LIST)
-    list.push_u32_le(d.names.len().to_u32())
-    for i in 0..d.names.len() {
-        let safe = device_name(d.names[i])
-        list.push_u32_le(FILE_SYSTEM_DEVICE)
-        list.push_u32_le(i.to_u32() + 1)
-        for at in 0..8 { list.push(if at < safe.len() { safe[at] } else { 0 }) }
-        list.push_u32_le(safe.len().to_u32() + 1)
-        list.push_bytes(safe)
-        list.push(0)
+    list.push_u32_le(total.to_u32())
+    if send_drives {
+        for i in 0..d.names.len() {
+            let safe = device_name(d.names[i])
+            list.push_u32_le(FILE_SYSTEM_DEVICE)
+            list.push_u32_le(i.to_u32() + 1)
+            for at in 0..8 { list.push(if at < safe.len() { safe[at] } else { 0 }) }
+            list.push_u32_le(safe.len().to_u32() + 1)
+            list.push_bytes(safe)
+            list.push(0)
+        }
+        d.announced_drives = true
+    }
+    if send_printers {
+        let base = d.names.len()
+        for i in d.announced_printers..d.printers.len() {
+            encode_printer_device((base + i + 1).to_u32(), (i + 1).to_u32(), d.printers[i].clone(), mut list)
+        }
+        d.announced_printers = d.printers.len()
     }
     out.push(list)
 }
@@ -146,7 +211,7 @@ priv fn other_id(id: u32) -> u32 {
 }
 
 @derive(Copy)
-struct ServerOffer { kinds: u32 = IO_KINDS, extended: u32 = 0, drives: bool = false }
+struct ServerOffer { kinds: u32 = IO_KINDS, extended: u32 = 0, drives: bool = false, printers: bool = false }
 
 fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
     let r = Reader.new(body)
@@ -166,6 +231,7 @@ fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
                 set.skip(4)?
                 offer.extended = set.u32_le()?
             }
+            PRINTER_SET => offer.printers = true,
             DRIVE_SET => offer.drives = true,
             _ => {}
         }
@@ -173,9 +239,12 @@ fn ServerOffer.decode(body: [u8]) -> ServerOffer fails { Error } {
     offer
 }
 
-priv fn encode_capabilities(minor: u16, offer: ServerOffer) -> Vec<u8> {
+priv fn encode_capabilities(minor: u16, offer: ServerOffer, has_drives: bool, has_printers: bool) -> Vec<u8> {
+    let send_drives = has_drives && offer.drives
+    let send_printers = has_printers && offer.printers
+    let count: u16 = 1 + (if send_drives { 1 } else { 0 }) + (if send_printers { 1 } else { 0 })
     let out = begin_drive_message(CLIENT_CAPABILITY)
-    out.push_u16_le(if offer.drives { 2 } else { 1 })
+    out.push_u16_le(count)
     out.push_u16_le(0)
     out.push_u16_le(GENERAL_SET)
     out.push_u16_le(44)
@@ -190,7 +259,12 @@ priv fn encode_capabilities(minor: u16, offer: ServerOffer) -> Vec<u8> {
     out.push_u32_le(ASYNC_IO)
     out.push_u32_le(0)
     out.push_u32_le(0) // devices needed before the user logs on
-    if offer.drives {
+    if send_printers {
+        out.push_u16_le(PRINTER_SET)
+        out.push_u16_le(8)
+        out.push_u32_le(PRINTER_SET_VERSION)
+    }
+    if send_drives {
         out.push_u16_le(DRIVE_SET)
         out.push_u16_le(8)
         out.push_u32_le(SET_VERSION)
