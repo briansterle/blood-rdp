@@ -6,6 +6,8 @@ pub enum Goodbye {
     /// The user logged off or disconnected there, so nothing went wrong.
     Wanted,
     Forced { why: str },
+    /// Something failed there that may well work the next time.
+    Stumbled { why: str },
 }
 
 /// What the reason `code` means. Zero stands for no reason at all.
@@ -22,6 +24,7 @@ pub fn Goodbye.of(code: u32) -> Option<Goodbye> {
         7 => .Some(.Forced { why: "the server denied the connection" }),
         9 => .Some(.Forced { why: "the account may not log on remotely" }),
         0xA => .Some(.Forced { why: "the server does not take saved passwords" }),
+        0x112F => .Some(.Stumbled { why: "the graphics of the server failed" }),
         licence if licence >= 0x100 && licence <= 0x10A => .Some(.Forced { why: "the server has a problem with its licenses" }),
         _ => .Some(.Forced { why: "the server ended the session with code $code" }),
     }
@@ -31,5 +34,6 @@ test "a goodbye tells what the user wanted from what was forced on them" {
     assert Goodbye.of(0) == .None
     assert Goodbye.of(0xC) == .Some(.Wanted)
     assert Goodbye.of(5) == .Some(.Forced { why: "someone else connected to this session" })
+    assert Goodbye.of(0x112F) is .Some(.Stumbled { .. })
     assert Goodbye.of(0x1129) == .Some(.Forced { why: "the server ended the session with code 4393" })
 }

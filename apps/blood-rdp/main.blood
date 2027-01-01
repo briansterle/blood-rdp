@@ -529,14 +529,17 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
     talk(args, mut client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted) catch {
         rdp.link.Error.Network(_) | rdp.link.Error.Closed => {
             if client.take_redirection() is .Some(to) { return .Some(Gap { picture: client.screen.image.clone(), to: .Some(to) }) }
+            let is_short = begun.elapsed_ms() < MIN_SESSION_MS
             let dismissed = client.was_dismissed()
             match rdp.client.Goodbye.of(client.reason) {
                 .Some(.Wanted) => return .None,
                 .Some(.Forced { why }) => fail Stop { message: why },
-                .None => {}
+                .Some(.Stumbled { why }) => {
+                    if is_short && was_short { fail Stop { message: "$why twice in a row" } }
+                    std.sys.Stdio.eprintln(why)
+                }
+                .None => if dismissed || is_short && was_short { fail rdp.link.Error.Closed },
             }
-            let is_short = begun.elapsed_ms() < MIN_SESSION_MS
-            if dismissed || is_short && was_short { fail rdp.link.Error.Closed }
             was_short = is_short
             return .Some(Gap { picture: dimmed(client.screen.image), to: .None })
         }
