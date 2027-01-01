@@ -26,6 +26,7 @@ pub struct Editor {
     pub password: Secret = Secret {}
     pub name: str = ""
     pub group: str = ""
+    pub gateway: str = ""
     pub size: Option<Size> = .None
     pub full_screen: bool = false
 }
@@ -134,7 +135,7 @@ pub enum Effect {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Search, Host, User, Name, Group }
+pub enum Field { Search, Host, User, Name, Group, Gateway }
 
 pub enum Msg {
     Go(Page)

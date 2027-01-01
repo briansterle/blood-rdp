@@ -9,6 +9,7 @@ priv const PANEL_ID: ui.Id = ui.key("root").child("sheet").child("center").child
 pub const HOST_ID: ui.Id = PANEL_ID.child("host").child("input")
 pub const USER_ID: ui.Id = PANEL_ID.child("user").child("input")
 pub const PASSWORD_ID: ui.Id = PANEL_ID.child("password").child("input")
+pub const GATEWAY_ID: ui.Id = PANEL_ID.child("tabs").child("fields").child("gateway").child("input")
 pub const SUBMIT_ID: ui.Id = PANEL_ID.child("buttons").child("submit")
 
 priv fn draw_sheet(mut v: ui.View<Msg>, s: State, sheet: Sheet, skin: Skin) {
@@ -47,14 +48,20 @@ priv fn heading_and_text(mut v: ui.View<Msg>, title: str, text: str, skin: Skin)
 }
 
 /// The buttons of a dialog, with the default one last. `extra` goes to the left. Without `cancel`
-/// the default button only closes the dialog.
-priv fn buttons(mut v: ui.View<Msg>, submit: str, enabled: bool, skin: Skin, cancel: bool = true, extra: || -> Option<(str, Msg)>) {
+/// the default button only closes the dialog. `problem` says what keeps the default button from
+/// working.
+priv fn buttons(mut v: ui.View<Msg>, submit: str, enabled: bool, skin: Skin, cancel: bool = true, problem: str = "", extra: || -> Option<(str, Msg)>) {
     v.row("buttons", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         if extra() is .Some((label, msg)) {
             push(mut v, "extra", label, .Plain, true, skin, msg.clone())
             v.on_key(.Enter, ui.Mods {}, msg)
         }
-        v.spacer("rest", .Fill, pt(1.0))
+        if problem.is_empty() {
+            v.spacer("rest", .Fill, pt(1.0))
+        } else {
+            line(mut v, "problem", problem, 11.5, ui.FACE_REGULAR, skin.colors.warning)
+            v.describe_live_polite()
+        }
         if cancel {
             push(mut v, "cancel", "Cancel", .Plain, true, skin, .Dismiss)
             v.on_key(.Enter, ui.Mods {}, .Dismiss)
@@ -86,7 +93,7 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
     }
     v.spacer("gap2", .Fill, pt(2.0))
     // The tabs sit on the upper edge of the box with their fields.
-    v.stack("tabs", ui.Box { h: pt(128.0) }) { mut v =>
+    v.stack("tabs", ui.Box { h: pt(161.0) }) { mut v =>
         v.col("back", ui.Box.fill()) { mut v =>
             v.spacer("half", .Fill, pt(12.0))
             let well = v.style(ui.Style { radius: 7.0, bg: .Some(c.well), border_w: 1.0, border: .Some(c.line.scale_alpha(0.7)) })
@@ -100,6 +107,7 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
                 .General => {
                     form_row(mut v, "name", "Friendly name", skin) { mut v => entry(mut v, Blank { field: .Name, label: "Friendly name", hint: "Optional", value: e.name.clone() }, skin) }
                     form_row(mut v, "group", "Group", skin) { mut v => combo(mut v, Blank { field: .Group, label: "Group", hint: "Saved Devices", value: e.group.clone() }, .Group, s.groups().len(), skin) }
+                    form_row(mut v, "gateway", "Gateway", skin) { mut v => entry(mut v, Blank { field: .Gateway, label: "Gateway", hint: "Optional", value: e.gateway.clone() }, skin) }
                 }
                 .Display => {
                     form_row(mut v, "size", "Resolution", skin) { mut v =>
@@ -115,13 +123,14 @@ priv fn editor_form(mut v: ui.View<Msg>, s: State, e: Editor, skin: Skin) {
             }
         }
     }
-    buttons(mut v, if adding { "Add" } else { "Save" }, e.ready() is .Some(_), skin) { .None }
+    buttons(mut v, if adding { "Add" } else { "Save" }, e.ready() is .Some(_), skin, true, e.problem()) { .None }
 }
 
 priv fn logon_form(mut v: ui.View<Msg>, s: State, logon: Logon, skin: Skin) {
     let .Some(at) = s.find(logon.id) else { return }
     let pc = s.devices[at].pc
-    heading_and_text(mut v, "Enter Your Credentials", "They will be used to connect to ${pc.title()}.", skin)
+    let shared = if pc.gateway is .Some(gateway) { " The gateway ${gateway.text()} gets them too." } else { "" }
+    heading_and_text(mut v, "Enter Your Credentials", "They will be used to connect to ${pc.title()}.$shared", skin)
     v.spacer("gap", .Fill, pt(4.0))
     form_row(mut v, "user", "User name", skin) { mut v => entry(mut v, Blank { field: .User, label: "User name", hint: "user, DOMAIN\\user or user@domain", value: logon.user.clone() }, skin) }
     form_row(mut v, "password", "Password", skin) { mut v => password_entry(mut v, "", logon.password, skin) }
@@ -141,10 +150,12 @@ priv fn remove_question(mut v: ui.View<Msg>, s: State, id: u64, skin: Skin) {
 
 priv fn problem_report(mut v: ui.View<Msg>, s: State, problem: Problem, skin: Skin) {
     let .Some(at) = s.find(problem.id) else { return }
-    let advice = advise(s.devices[at].pc, problem.reason)
+    let pc = s.devices[at].pc
+    let advice = advise(pc, problem.reason)
     heading_and_text(mut v, advice.title, advice.text, skin)
-    // The program's own words about a login speak of its command line.
-    if !advice.login && !problem.text.is_empty() {
+    // The program's own words about a missing login speak of its command line. Those about a wrong one
+    // only matter where a gateway may have refused it.
+    if (!advice.login || pc.gateway is .Some(_)) && problem.reason != .Session(.LoginRequired) && !problem.text.is_empty() {
         let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(skin.colors.soft) })
         v.text("reason", "Details: ${problem.text}", small)
     }
@@ -153,7 +164,9 @@ priv fn problem_report(mut v: ui.View<Msg>, s: State, problem: Problem, skin: Sk
 
 priv fn certificate_question(mut v: ui.View<Msg>, s: State, doubt: Doubt, skin: Skin) {
     let .Some(at) = s.find(doubt.id) else { return }
-    heading_and_text(mut v, "The identity of ${s.devices[at].pc.title()} has changed", "Its certificate is not the one from your earlier visits. That is normal after the PC was set up again or got a new certificate. Otherwise another machine may be answering in its place, to read your password and what you do. Nothing has been sent yet.", skin)
+    let d = s.devices[at]
+    let (who, pc) = if d.pc.gateway is .Some(_) { ("${d.pc.title()} or its gateway", "machine") } else { (d.pc.title(), "PC") }
+    heading_and_text(mut v, "The identity of $who has changed", "Its certificate is not the one from your earlier visits. That is normal after the $pc was set up again or got a new certificate. Otherwise another machine may be answering in its place, to read your password and what you do. Nothing has been sent to it yet.", skin)
     v.spacer("gap", .Fill, pt(2.0))
     fingerprint(mut v, "old", "Known certificate (SHA-256)", doubt.old, skin)
     fingerprint(mut v, "new", "Certificate shown now", doubt.new, skin)

@@ -15,6 +15,14 @@ test "addresses that cannot work are refused" {
     }
 }
 
+test "gateways are written like addresses, but have the port of HTTPS" {
+    assert Gateway.parse(" gate.example ")? == Gateway { host: "gate.example", port: 443 }
+    assert Gateway.parse("gate.example:443")?.text() == "gate.example"
+    assert Gateway.parse("gate.example:3389")?.text() == "gate.example:3389"
+    assert Gateway.parse("[fe80::1]:8443")?.text() == "[fe80::1]:8443"
+    for text in ["", "-u", "https://gate.example", "gate:0"] { assert (try Gateway.parse(text)) is .Err(_) }
+}
+
 test "accounts read a domain in front of the user" {
     assert Account.parse("CORP\\ana") == .Some(Account { user: "ana", domain: "CORP" })
     assert Account.parse("ana@corp.example") == .Some(Account { user: "ana@corp.example" })

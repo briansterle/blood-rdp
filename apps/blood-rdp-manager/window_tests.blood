@@ -127,6 +127,35 @@ test "an edit keeps what the form does not show" {
     }
 }
 
+test "a gateway is kept with the computer and used for its sessions" {
+    provide { Pretend } {
+        let d = Desk.open(three())
+        d.send(.Edit { id: 1 })
+        d.input(.Focus { id: GATEWAY_ID })
+        d.write("gate.example:")
+        // Not yet an address, which the dialog says, and keeps what was saved.
+        assert d.scene.a11y.speak(PANEL_ID.child("buttons").child("problem")).contains("gateway")
+        d.key(.Enter)
+        assert d.state.sheet is .Some(.Editor(_)) && saved().computers.is_empty()
+        d.write("8443")
+        assert d.scene.rect_of(PANEL_ID.child("buttons").child("problem")) is .None
+        d.key(.Enter)
+        let gateway: Option<Gateway> = .Some(Gateway { host: "gate.example", port: 8443 })
+        assert d.state.sheet is .None && saved().computers[0].gateway == gateway
+
+        d.send(.Connect { id: 1 })
+        assert d.scene.a11y.speak(PANEL_ID.child("text")).contains("gate.example:8443 gets them too")
+        d.key(.Enter)
+        assert SessionsControl.orders()[0].gateway == gateway
+
+        d.send(.Edit { id: 1 })
+        assert d.state.sheet is .Some(.Editor(editor)) && editor.gateway == "gate.example:8443"
+        d.send(.Type { field: .Gateway, text: " " })
+        d.send(.Submit)
+        assert saved().computers[0].gateway is .None
+    }
+}
+
 test "a card's menu works with the mouse and the keys, and removal asks first" {
     provide { Pretend } {
         let d = Desk.open(three())
@@ -382,6 +411,29 @@ test "a vault keeps the password for one address and account, and drops it with 
     }
 }
 
+test "a saved password never goes to another gateway" {
+    provide { Pretend } {
+        let state = three()
+        state.machine.vault = true
+        state.devices[0].pc.account = .Some(Account { user: "ana" })
+        let d = Desk.open(state)
+        d.send(.Edit { id: 1 })
+        d.input(.Focus { id: PASSWORD_ID })
+        d.write("hunter2")
+        d.send(.Submit)
+        assert ui.desktop.MemoryCredentialCtrl.contains("blood-rdp", "ana at zebra.example:3389")
+        d.send(.Edit { id: 1 })
+        d.send(.Type { field: .Gateway, text: "gate.example" })
+        d.send(.Submit)
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+        d.send(.Connect { id: 1 })
+        d.write("hunter2")
+        d.send(.SetRemember(true))
+        d.send(.Submit)
+        assert ui.desktop.MemoryCredentialCtrl.contains("blood-rdp", "ana at zebra.example:3389 through gate.example:443")
+    }
+}
+
 test "without a vault a password in the form is never kept" {
     provide { Pretend } {
         let d = Desk.open(three())
@@ -427,5 +479,20 @@ test "the same file comes back after a restart" {
         let (again, _) = load(Machine {})
         assert again.settings == d.state.settings && again.devices.len() == 3
         assert again.theme() is .Dark
+    }
+}
+
+test "behind a gateway a refusal says which machine it came from" {
+    provide { Pretend } {
+        let d = Desk.open(three())
+        d.state.devices[0].pc.gateway = .Some(Gateway { host: "gate.example" })
+        for (id, shown) in [(1u64, true), (2, false)] {
+            d.send(.Connect { id })
+            d.key(.Enter)
+            SessionsControl.report(id, .Failed { reason: .Session(.WrongLogin), text: "the gateway does not take the user name or password" })
+            d.send(.Poll)
+            assert (d.scene.rect_of(PANEL_ID.child("reason")) is .Some(_)) == shown
+            d.key(.Escape)
+        }
     }
 }

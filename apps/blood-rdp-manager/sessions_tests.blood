@@ -1,7 +1,15 @@
 namespace blood_rdp_manager
 
+priv fn corp(move password: str) -> Order {
+    Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: Size { width: 800, height: 600 }, full_screen: true, password, accept: .Some("bb") }
+}
+
 /// Puts a stand-in for the session program first on `PATH` and runs it until it ends.
 priv fn play(script: str, move password: str, secs: u64) -> Vec<Report> needs { std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, StartError } {
+    play_order(script, corp(password), secs)?
+}
+
+priv fn play_order(script: str, order: Order, secs: u64) -> Vec<Report> needs { std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, StartError } {
     let folder = std.r#test.TempDir.new()?
     defer folder.close_quiet()
     let program = std.sys.AtomicFile.create(folder.join("blood-rdp")?, 0o755)?
@@ -11,7 +19,7 @@ priv fn play(script: str, move password: str, secs: u64) -> Vec<Report> needs { 
     std.sys.Env.Test.set("PATH", "${folder.path()}:/usr/bin:/bin")
     let reports: Vec<Report> = []
     provide { Sessions.Live } {
-        Sessions.start(7, Order { title: "Build box", address: Address { host: "build", port: 3390 }, account: .Some(Account { user: "ana", domain: "CORP" }), size: Size { width: 800, height: 600 }, full_screen: true, password, accept: .Some("bb") })?
+        Sessions.start(7, order)?
         let timer = std.time.Timer.start()
         while timer.elapsed_ms() < secs * 1000 {
             for report in Sessions.poll() {
@@ -64,6 +72,13 @@ test "the password is in the child's environment and not on its command line" {
         assert reports == [failed("build --managed --title Build box --port 3390 --size 800x600 --full-screen -u ana -d CORP --replace-pin bb | s3cret =$$")]
         let without = play(fail_with("$${BLOOD_RDP_PASSWORD-none}"), "", 10)?
         assert without == [failed("none")]
+    }
+}
+
+test "a session goes through the gateway of its computer" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let order = Order { gateway: .Some(Gateway { host: "gate" }), ..corp("") }
+        assert play_order(fail_with("$$*"), order, 10)? == [failed("build --managed --title Build box --port 3390 --size 800x600 --gateway gate --full-screen -u ana -d CORP --replace-pin bb")]
     }
 }
 

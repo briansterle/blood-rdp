@@ -8,6 +8,7 @@ pub struct Order {
     /// What its window is called.
     pub title: str
     pub address: Address
+    pub gateway: Option<Gateway> = .None
     pub account: Option<Account>
     pub size: Size
     pub full_screen: bool = false
@@ -144,6 +145,10 @@ priv fn session_program() -> Option<str> needs { std.sys.Process, std.sys.Env, s
 /// The command line for `order`. It never holds the password.
 priv fn session_args(order: Order) -> Vec<str> {
     let args = [order.address.host.clone(), "--managed", "--title", order.title.clone(), "--port", "${order.address.port}", "--size", order.size.text()]
+    if order.gateway is .Some(gateway) {
+        args.push("--gateway")
+        args.push(gateway.text())
+    }
     if order.full_screen { args.push("--full-screen") }
     if order.account is .Some(account) {
         args.push("-u")
@@ -160,9 +165,13 @@ priv fn session_args(order: Order) -> Vec<str> {
     args
 }
 
+/// Whether `blood-rdp` takes a secret from the variable `name`. Those that this program was started
+/// with are not for every session.
+priv fn is_secret(name: str) -> bool { name is "BLOOD_RDP_PASSWORD" | "BLOOD_RDP_GATEWAY_PASSWORD" | "BLOOD_RDP_GATEWAY_TOKEN" }
+
 /// This program's environment, and the password for the session alone.
 priv fn session_env(password: str) -> Vec<str> needs { std.sys.Env } {
-    let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "BLOOD_RDP_PASSWORD"]
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if !is_secret(name)]
     if !password.is_empty() { env.push("BLOOD_RDP_PASSWORD=$password") }
     env
 }

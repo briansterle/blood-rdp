@@ -161,9 +161,12 @@ priv fn next_news(mut s: State) {
     }
 }
 
-/// Where a saved password is filed. It names the computer too, so that changing the address never
-/// sends a password to another machine.
-pub fn vault_key(address: Address, account: Account) -> str { "${account.text()} at ${address.host}:${address.port}" }
+/// Where the password of `account` on `pc` is filed. It names all that get it, so that changing the
+/// address or the gateway never sends a password to another machine.
+pub fn vault_key(pc: Computer, account: Account) -> str {
+    let place = "${account.text()} at ${pc.address.host}:${pc.address.port}"
+    if pc.gateway is .Some(gateway) { "$place through ${gateway.host}:${gateway.port}" } else { place }
+}
 
 priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
     let .Some(at) = s.find(id) else { return }
@@ -177,7 +180,7 @@ priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
     }
     let pc = s.devices[at].pc
     match pc.account {
-        .Some(account) if s.machine.vault => s.todo.push(.FindPassword { id, key: vault_key(pc.address, account) }),
+        .Some(account) if s.machine.vault => s.todo.push(.FindPassword { id, key: vault_key(pc, account) }),
         _ => s.ask(.Logon(Logon.of(s.devices[at])), mut cmds),
     }
 }
@@ -185,7 +188,7 @@ priv fn connect(mut s: State, id: u64, mut cmds: ui.Cmds<Msg>) {
 priv fn start(mut s: State, at: u64, move account: Option<Account>, move password: str) {
     let d = s.devices[at].clone()
     if !(d.phase is .Idle) { return }
-    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, account, size: d.pc.size ?? s.settings.size, full_screen: d.pc.full_screen, password })
+    launch(mut s, at, Order { title: d.pc.title(), address: d.pc.address, gateway: d.pc.gateway, account, size: d.pc.size ?? s.settings.size, full_screen: d.pc.full_screen, password })
 }
 
 priv fn launch(mut s: State, at: u64, move order: Order) {
@@ -236,6 +239,7 @@ priv fn fill(move sheet: Sheet, msg: Msg) -> Sheet {
                 .Type { field: .User, text } => editor.user = text.clone(),
                 .Type { field: .Name, text } => editor.name = text.clone(),
                 .Type { field: .Group, text } => editor.group = text.clone(),
+                .Type { field: .Gateway, text } => editor.gateway = text.clone(),
                 .TypePassword(change) => editor.password.edit(change),
                 .ShowTab(tab) => editor.tab = tab,
                 .SetSize(size) => editor.size = size,
@@ -271,7 +275,7 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
                 s.devices[at].pc.account = account.clone()
                 s.save()
                 if s.machine.vault && !logon.password.is_empty() {
-                    s.todo.push(.KeepPassword { key: vault_key(s.devices[at].pc.address, known), password: logon.password.text() })
+                    s.todo.push(.KeepPassword { key: vault_key(s.devices[at].pc, known), password: logon.password.text() })
                 }
             }
             close_sheet(mut s)
@@ -310,15 +314,16 @@ priv fn keep(mut s: State, editor: Editor, pc: Computer) {
     }
     s.save()
     if s.machine.vault && !editor.password.is_empty() && pc.account is .Some(account) {
-        s.todo.push(.KeepPassword { key: vault_key(pc.address, account), password: editor.password.text() })
+        s.todo.push(.KeepPassword { key: vault_key(pc, account), password: editor.password.text() })
     }
 }
 
 /// Drops the saved password of `pc` if no entry on the list uses it.
 priv fn forget(mut s: State, pc: Computer) {
     let .Some(account) = pc.account else { return }
-    let used = s.devices.find_index(|d| d.pc.address == pc.address && d.pc.account == pc.account) is .Some(_)
-    if s.machine.vault && !used { s.todo.push(.ForgetPassword { key: vault_key(pc.address, account) }) }
+    let key = vault_key(pc, account)
+    let used = s.devices.find_index(|d| d.pc.account is .Some(one) && vault_key(d.pc, one) == key) is .Some(_)
+    if s.machine.vault && !used { s.todo.push(.ForgetPassword { key }) }
 }
 
 /// The form for changing `d`.
@@ -329,15 +334,25 @@ pub fn Editor.of(d: Device) -> Editor {
         user: if d.pc.account is .Some(account) { account.text() } else { "" }
         name: d.pc.name.clone()
         group: d.pc.group.clone()
+        gateway: if d.pc.gateway is .Some(gateway) { gateway.text() } else { "" }
         size: d.pc.size
         full_screen: d.pc.full_screen
     }
 }
 
-/// The computer that the form describes, or `.None` while the address is not usable.
+/// The computer that the form describes, or `.None` while an address is not usable.
 pub fn Editor.ready(e: Editor) -> Option<Computer> {
     let address = Address.parse(e.host) catch { BadAddress {} => return .None }
-    .Some(Computer { address, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size, full_screen: e.full_screen })
+    let gateway: Option<Gateway> = .None
+    if !e.gateway.trim().is_empty() { gateway = .Some(Gateway.parse(e.gateway) catch { BadAddress {} => return .None }) }
+    .Some(Computer { address, gateway, name: e.name.trim(), account: Account.parse(e.user), group: e.group.trim(), size: e.size, full_screen: e.full_screen })
+}
+
+/// What is wrong with the addresses in the form. An empty one is not wrong yet.
+pub fn Editor.problem(e: Editor) -> str {
+    if !e.host.trim().is_empty() && (try Address.parse(e.host)) is .Err(_) { return "The PC name is not a host name or address." }
+    if !e.gateway.trim().is_empty() && (try Gateway.parse(e.gateway)) is .Err(_) { return "The gateway is not a host name or address." }
+    ""
 }
 
 pub fn Logon.of(d: Device) -> Logon {
