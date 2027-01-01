@@ -5,6 +5,13 @@ namespace rdp.client
 const MAX_KEPT: u64 = 25 * 1024 * 1024
 const MAX_SLOTS: u16 = 25_600
 const MAX_SURFACES: u64 = 256
+/// Largest single surface (256 MiB of 32-bit pixels) and aggregate across all surfaces (512 MiB).
+const MAX_SURFACE_PIXELS: u64 = 64 * 1024 * 1024
+const MAX_TOTAL_SURFACE_PIXELS: u64 = 128 * 1024 * 1024
+
+priv fn valid_surface_size(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= 32_766 && height <= 32_766 && width.to_u64() * height.to_u64() <= MAX_SURFACE_PIXELS
+}
 
 priv struct Surface {
     id: u16
@@ -119,14 +126,24 @@ priv fn Canvas.backed_id(c: Canvas) -> Option<u16> {
 fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     match command {
         .Reset { width, height } => {
-            if width == 0 || height == 0 || width > 32_766 || height > 32_766 { fail rdp.codec.Error.Malformed }
+            if !valid_surface_size(width, height) { fail rdp.codec.Error.Malformed }
             for id in [s.id for s in c.surfaces] { c.drop_surface(id) }
             if (screen.image.width, screen.image.height) != (width.to_u64(), height.to_u64()) {
                 screen.resize(rdp.Desktop { width: width.to_u16(), height: height.to_u16() })
             }
         }
         .CreateSurface { surface, width, height } => {
-            if c.surfaces.len() >= MAX_SURFACES { fail rdp.codec.Error.Malformed }
+            if !valid_surface_size(width.to_u32(), height.to_u32()) { fail rdp.codec.Error.Malformed }
+            let existing: u64 = 0
+            let used: u64 = 0
+            for s in c.surfaces {
+                let px = s.image.width * s.image.height
+                used += px
+                if s.id == surface { existing = px }
+            }
+            let incoming = width.to_u64() * height.to_u64()
+            if used - existing + incoming > MAX_TOTAL_SURFACE_PIXELS { fail rdp.codec.Error.Malformed }
+            if c.surfaces.len() >= MAX_SURFACES && existing == 0 { fail rdp.codec.Error.Malformed }
             match c.backed_id() {
                 .Some(id) if id == surface => {
                     c.detach(mut screen)
@@ -186,10 +203,19 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
         }
         .Keep { surface, slot, area } => {
             if slot > MAX_SLOTS { fail rdp.codec.Error.Malformed }
-            let copy = c.surfaces[c.find(surface)?].image.cut(area)
+            let idx = c.find(surface)?
+            let clipped = c.surfaces[idx].image.clip(area)
+            let old = if slot.to_u64() < c.kept.len() {
+                match c.kept[slot.to_u64()] {
+                    .Some(img) => img.pixels.len(),
+                    .None => 0,
+                }
+            } else { 0 }
+            let incoming = clipped.width * clipped.height
+            if c.kept_pixels - old + incoming > MAX_KEPT { fail rdp.codec.Error.Malformed }
+            let copy = c.surfaces[idx].image.cut(clipped)
             c.drop_kept(slot)
             c.kept_pixels += copy.pixels.len()
-            if c.kept_pixels > MAX_KEPT { fail rdp.codec.Error.Malformed }
             while c.kept.len() <= slot.to_u64() { c.kept.push(.None) }
             c.kept[slot.to_u64()] = .Some(copy)
         }

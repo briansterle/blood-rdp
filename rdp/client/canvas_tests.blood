@@ -1,0 +1,10 @@
+namespace rdp.client
+
+test "oversized reset and surface commands are rejected before allocating" {
+    assert !valid_surface_size(0, 100)
+    assert !valid_surface_size(100, 0)
+    assert !valid_surface_size(32_766, 32_766)
+    assert !valid_surface_size(65_535, 65_535)
+    assert valid_surface_size(7680, 4320)
+    assert valid_surface_size(15_360, 2160)
+}
