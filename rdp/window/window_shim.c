@@ -426,6 +426,10 @@ static bool start_video(void) {
     SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"); /* in full screen it is for the server */
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0"); /* the other monitors stay in use */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if defined(__APPLE__)
+    SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1"); /* a flick on the trackpad rolls on, as everywhere on a Mac */
+    SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");  /* a key held down repeats */
+#endif
     leave_bus_alone();
     return SDL_Init(SDL_INIT_VIDEO);
 }
