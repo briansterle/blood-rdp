@@ -31,10 +31,11 @@ bench/bench.py compares clients and servers over emulated links. Run it with
 Client
 ------
 
-    BLOOD_RDP_PASSWORD=... blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--no-sound]
+    blood-rdp HOST -u NAME [-d DOMAIN] [--port PORT] [--size WxH] [--no-sound]
 
-With a password the client logs in with network level authentication, without
-one over plain TLS. It remembers the certificate of each server on the first
+The client asks for the password, or takes it from BLOOD_RDP_PASSWORD. With a
+password it logs in with network level authentication, without one over plain TLS,
+where some servers ask on their own screen. It remembers the certificate of each server on the first
 connection and refuses to connect if it changes. The certificates are kept in
 ~/.config/blood-rdp/known_hosts.
 
@@ -61,10 +62,11 @@ which has to be in the same folder or in PATH, for each one you open.
 Server
 ------
 
-    BLOOD_RDP_PASSWORD=... blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N] [--start COMMAND]
+    blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N] [--start COMMAND]
 
 Shares an X11 display with up to 32 clients at a time. They all see and control
-the same screen. Only NAME may connect. Without -u there is no login, and anyone
+the same screen. Only NAME may connect, with the password that the server asks for
+when it starts or finds in BLOOD_RDP_PASSWORD. Without -u there is no login, and anyone
 who can reach the port sees the screen and can use it. The server listens on
 127.0.0.1 unless --bind says otherwise.
 

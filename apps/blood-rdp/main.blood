@@ -47,16 +47,27 @@ priv fn channels(args: Cli) -> Vec<rdp.ChannelRequest> {
     wanted
 }
 
-/// What the environment holds for this program.
+/// What this program finds around it when it starts.
 priv struct Surroundings {
     password: str
     /// Where the certificates of known servers are kept.
     folder: str
 }
 
-priv fn surroundings() -> Surroundings needs { std.sys.Env } fails { Stop } {
+/// The password from the environment, or else from the terminal. It is empty if the user gives none.
+priv fn find_password(args: Cli) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    if std.sys.Env.var("BLOOD_RDP_PASSWORD") is .Some(password) { return password }
+    if args.user.is_empty() || !std.sys.Stdio.is_tty(0) { return "" }
+    let typed = std.sys.Tty.prompt_no_echo("Password of ${args.user} on ${args.host}: ", MAX_PASSWORD) catch { _ => fail Stop { message: "no password given" } }
+    std.text.from_utf8_lossy(typed.view_of())
+}
+
+/// Longest password to type, in bytes. Windows takes 127 characters.
+const MAX_PASSWORD: u64 = 512
+
+priv fn surroundings(args: Cli) -> Surroundings needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Stop } {
     let .Some(folder) = pins_folder() else { fail Stop { message: "HOME is not set, so known servers cannot be checked" } }
-    Surroundings { password: std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? "", folder }
+    Surroundings { password: find_password(args)?, folder }
 }
 
 /// How long connecting may take, in milliseconds.
@@ -104,8 +115,8 @@ priv fn connect(args: Cli, around: Surroundings, size: rdp.Desktop, limit_ms: u6
     client
 }
 
-priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
-    let client = connect(args, surroundings()?, parse_size(args.size)?, limit_of(args))?
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
+    let client = connect(args, surroundings(args)?, parse_size(args.size)?, limit_of(args))?
     defer client.close()
     let drawing = std.time.Timer.start()
     client.drain()?
@@ -168,11 +179,11 @@ priv fn handle_sound(mut client: rdp.client.Client, audio: Option<rdp.window.Aud
 
 /// Runs sessions in one window until the user closes it or the server ends the session. If only the
 /// network fails, another session takes the place of the lost one.
-priv fn interactive(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.drive.Sys, rdp.link.Sys, std.os.Libc } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let folders = rdp.drive.Folders.new()
     defer folders.close()
     let names = open_folders(args, mut folders)?
-    let around = surroundings()?
+    let around = surroundings(args)?
     let connecting = std.time.Timer.start()
     let client = connect(args, around, parse_size(args.size)?, limit_of(args))?
     // What was quick once should be so again. A way that is still broken is better tried anew than waited for.
@@ -394,7 +405,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, connect once with --replace-pin. New one: $fingerprint"),
             rdp.link.Error.Network(e) => complain("network error: $e"),
             rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
-            rdp.Error.Refused(.NlaRequired) => complain("the server wants a user name and password: give -u and set BLOOD_RDP_PASSWORD"),
+            rdp.Error.Refused(.NlaRequired) => complain("the server wants a user name and a password: give -u, and the password when asked or in BLOOD_RDP_PASSWORD"),
             rdp.Error.Refused(refusal) => complain("the server refused: $refusal"),
             rdp.Error.Truncated { at } => complain("the server sent a PDU cut short at byte $at"),
             rdp.Error.Malformed { part } => complain("the server broke the protocol in $part"),
