@@ -185,7 +185,10 @@ priv fn session_args(order: Order) -> Vec<str> {
 
 /// Whether `blood-rdp` takes a secret from the variable `name`. Those that this program was started
 /// with are not for every session.
-priv fn is_secret(name: str) -> bool { name is "BLOOD_RDP_PASSWORD" | "BLOOD_RDP_GATEWAY_PASSWORD" | "BLOOD_RDP_GATEWAY_TOKEN" }
+priv fn is_secret(name: str) -> bool {
+    let key = if std.os.target() is .Windows { name.upper() } else { name.clone() }
+    key is "BLOOD_RDP_PASSWORD" | "BLOOD_RDP_GATEWAY_PASSWORD" | "BLOOD_RDP_GATEWAY_TOKEN"
+}
 
 /// This program's environment, and the password for the session alone.
 priv fn session_env(password: str) -> Vec<str> needs { std.sys.Env } {

@@ -40,10 +40,14 @@ priv fn run(mut state: State, folder: Option<str>) needs { Outside } {
 pub fn load(move machine: Machine) -> (State, Option<str>) needs { std.sys.Fs, std.sys.Env } {
     let .Some(folder) = library_folder() else {
         let state = State.open(.Ready(Library {}), machine)
-        state.notice = "HOME is not set, so there is no place for the list of computers. Changes will not be saved."
+        state.notice = if std.os.target() is .Windows {
+            "APPDATA and USERPROFILE are not set, so there is no place for the list of computers. Changes will not be saved."
+        } else {
+            "HOME is not set, so there is no place for the list of computers. Changes will not be saved."
+        }
         return (state, .None)
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = if std.os.target() is .Windows { "" } else { std.sys.Env.var("HOME") ?? "" }
     machine.folder = if !home.is_empty() && folder.starts_with("$home/") { "~${folder[home.len()..folder.len()]}" } else { folder.clone() }
     match try open_library(folder) {
         .Ok(opened) => (State.open(opened, machine), .Some(folder)),

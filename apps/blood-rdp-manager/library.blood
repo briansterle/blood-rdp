@@ -49,13 +49,13 @@ pub enum Opened {
 /// Where the files go, or `.None` if the user has no home folder.
 pub fn library_folder() -> Option<str> needs { std.sys.Env } {
     let .Some(config) = std.sys.config_dir() else { return .None }
-    .Some("$config/blood-rdp")
+    .Some(std.path.join(config, "blood-rdp"))
 }
 
 /// Reads the list. A damaged file is renamed, never overwritten. If this fails, the file is as it
 /// was and the caller must not save over it.
 pub fn open_library(folder: str) -> Opened needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$folder/computers.json"
+    let path = std.path.join(folder, "computers.json")
     if !std.sys.Fs.exists(path)? { return .Ready(Library {}) }
     let bytes = std.sys.Fs.read(path)?
     try {
@@ -71,8 +71,8 @@ pub fn open_library(folder: str) -> Opened needs { std.sys.Fs } fails { std.sys.
 /// Moves a damaged file to a free name and returns that name.
 priv fn set_aside(folder: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let n: u64 = 1
-    while std.sys.Fs.exists("$folder/computers.damaged-$n.json")? { n += 1 }
-    let kept = "$folder/computers.damaged-$n.json"
+    while std.sys.Fs.exists(std.path.join(folder, "computers.damaged-$n.json"))? { n += 1 }
+    let kept = std.path.join(folder, "computers.damaged-$n.json")
     std.sys.Fs.rename(path, kept)?
     kept
 }
@@ -81,7 +81,7 @@ priv fn set_aside(folder: str, path: str) -> str needs { std.sys.Fs } fails { st
 pub fn save_library(folder: str, library: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     // Names of computers and users are nobody else's business.
-    let file = std.sys.AtomicFile.create("$folder/computers.json", 0o600)?
+    let file = std.sys.AtomicFile.create(std.path.join(folder, "computers.json"), 0o600)?
     file.write_all("${std.json.encode_pretty(library)}\n") catch { error => { file.abort(); fail error } }
     file.commit_durable(.Stable)?
 }

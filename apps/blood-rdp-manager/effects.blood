@@ -65,12 +65,28 @@ pub fn system_theme() -> Option<ui.tokens.Theme> needs { std.sys.Process } {
         let (ok, out) = ask("/usr/bin/defaults", ["read", "-g", "AppleInterfaceStyle"])
         return .Some(if ok && out.contains("Dark") { .Dark } else { .Light })
     }
+    if std.os.target() is .Windows {
+        let (ok, out) = ask("reg.exe", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"])
+        if !ok { return .None }
+        return parse_windows_theme(out)
+    }
     let (ok, out) = ask("busctl", [
         "--user", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme",
     ])
     if !ok { return .None }
     .Some(if out.trim().ends_with("u 1") { .Dark } else { .Light })
+}
+
+/// Reads the `AppsUseLightTheme` value from `reg.exe query` output.
+pub fn parse_windows_theme(out: str) -> Option<ui.tokens.Theme> {
+    for line in out.lines() {
+        let trimmed = line.trim()
+        if !trimmed.contains("AppsUseLightTheme") { continue }
+        if trimmed.ends_with(" 0x0") || trimmed.ends_with("\t0x0") { return .Some(.Dark) }
+        if trimmed.ends_with(" 0x1") || trimmed.ends_with("\t0x1") { return .Some(.Light) }
+    }
+    .None
 }
 
 /// Runs a small tool. Returns whether it succeeded, and what it printed.

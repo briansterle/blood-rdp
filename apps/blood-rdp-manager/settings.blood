@@ -16,7 +16,7 @@ priv fn settings_page(mut v: ui.View<Msg>, s: State, skin: Skin) {
                 }
             }
             part(mut v, "data", "Your data", skin) { mut v =>
-                setting(mut v, "list", "Saved PCs", "${s.machine.folder}/computers.json", skin) { mut _v => }
+                setting(mut v, "list", "Saved PCs", std.path.join(s.machine.folder, "computers.json"), skin) { mut _v => }
                 setting(mut v, "passwords", "Passwords", if s.machine.vault { "Kept in the credential store of your system, and only if you ask for it." } else { "Never saved. Blood-RDP asks for the password each time." }, skin) { mut _v => }
             }
         }

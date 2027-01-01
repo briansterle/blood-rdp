@@ -59,3 +59,10 @@ test "a file that cannot be read stops the caller instead of looking empty" {
         assert (try save_library("/c", sample())) is .Err(_)
     }
 }
+
+test "windows theme output parses dark and light values" {
+    assert parse_windows_theme("\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n") is .Some(.Dark)
+    assert parse_windows_theme("    AppsUseLightTheme\tREG_DWORD\t0x1\n") is .Some(.Light)
+    assert parse_windows_theme("ERROR: The system was unable to find the specified registry key or value.\r\n") is .None
+    assert parse_windows_theme("    AppsUseLightTheme    REG_DWORD    0x10\r\n") is .None
+}
