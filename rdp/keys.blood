@@ -1,4 +1,4 @@
-namespace rdp.screen
+namespace rdp
 
 /// X keycodes of keys with the E0 prefix, as pairs of scan code and keycode.
 const EXTENDED: [(u8, u32); 29] = [
@@ -19,7 +19,7 @@ const IRREGULAR: [(u8, u32); 18] = [
 ]
 
 /// The X keycode of a PC scan code. Linux numbers keys after scan codes, and X adds 8.
-priv fn keycode(code: u8, extended: bool) -> Option<u32> {
+pub fn keycode(code: u8, extended: bool) -> Option<u32> {
     if extended { return find(EXTENDED, code) }
     if (code >= 1 && code <= 0x53) || (code >= 0x56 && code <= 0x58) { return .Some(code.to_u32() + 8) }
     find(IRREGULAR, code)

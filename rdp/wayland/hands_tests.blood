@@ -1,0 +1,62 @@
+namespace rdp.wayland
+
+/// What `events` do, one after the other.
+priv fn all_of(mut h: Hands, events: [rdp.Input]) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for event in events { h.do(event, mut acts) }
+    acts
+}
+
+test "keys have the numbers of Linux, and the client's repetitions are left out" {
+    let h = Hands.new()
+    let a: rdp.Input = .Scancode { code: 0x1E, extended: false, key: .Down }
+    let up: rdp.Input = .Scancode { code: 0x48, extended: true, key: .Down }
+    assert all_of(mut h, [a, a, up]) == [Act.Key { number: 30, key: .Down }, .Key { number: 103, key: .Down }]
+    assert all_of(mut h, [.Scancode { code: 0x1E, extended: false, key: .Up }, .Scancode { code: 0x1E, extended: false, key: .Up }]) == [Act.Key { number: 30, key: .Up }]
+    assert all_of(mut h, [.Scancode { code: 0xFF, extended: true, key: .Down }]).is_empty()
+}
+
+test "who leaves lets go of what is still down" {
+    let h = Hands.new()
+    let _ = all_of(mut h, [.Scancode { code: 0x1D, extended: false, key: .Down }, .Press { button: .Left, key: .Down, x: 1, y: 2 }])
+    let acts: Vec<Act> = []
+    h.release(mut acts)
+    assert acts == [Act.Key { number: 29, key: .Up }, .Button { number: 0x110, key: .Up }]
+    acts.clear()
+    h.release(mut acts)
+    assert acts.is_empty()
+}
+
+test "a click happens where the client saw it" {
+    let h = Hands.new()
+    assert all_of(mut h, [.Press { button: .Right, key: .Down, x: 7, y: 9 }]) == [Act.Move { x: 7, y: 9 }, .Button { number: 0x111, key: .Down }]
+}
+
+priv fn wheel(delta: i16, horizontal: bool) -> rdp.Input { .Wheel { delta, horizontal, x: 0, y: 0 } }
+
+test "the wheel turns by whole notches, or smoothly in between" {
+    let h = Hands.new()
+    assert all_of(mut h, [wheel(240, false)]) == [Act.Notches { count: -2, horizontal: false }]
+    assert all_of(mut h, [wheel(120, true)]) == [Act.Notches { count: 1, horizontal: true }]
+    assert all_of(mut h, [wheel(-30, false)]) == [Act.Scroll { amount: 30, horizontal: false }]
+}
+
+priv fn typed(unit: u16) -> rdp.Input { .Unicode { unit, key: .Down } }
+
+test "characters of two units are typed as one, and halves are not" {
+    let h = Hands.new()
+    assert all_of(mut h, [typed(0xE9)]) == [Act.Character { code: 0xE9, key: .Down }, .Character { code: 0xE9, key: .Up }]
+    assert all_of(mut h, [typed(0xD83D), typed(0xDE00)])[0] == Act.Character { code: 0x1F600, key: .Down }
+    assert all_of(mut h, [typed(0xDE00)]).is_empty()
+    assert all_of(mut h, [.Unicode { unit: 0xE9, key: .Up }]).is_empty()
+}
+
+test "only lock keys in another state are pressed" {
+    let h = Hands.new()
+    let acts: Vec<Act> = []
+    h.lock(2, true, true, mut acts)
+    assert acts == [Act.Key { number: 58, key: .Down }, .Key { number: 58, key: .Up }]
+    acts.clear()
+    h.lock(4 | 2, true, true, mut acts)
+    assert acts.is_empty()
+}

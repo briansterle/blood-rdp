@@ -5,7 +5,7 @@ priv struct Cli {
     @cli.Command(last_wins: true, default: "127.0.0.1", value_name: "ADDRESS", help: "address to listen on") bind: str
     @cli.Command(last_wins: true, default: "3389", value_name: "PORT", help: "port to listen on") port: u16
     @cli.Command(short: "u", last_wins: true, default: "", value_name: "USER", help: "who may connect, with the password in BLOOD_RDP_PASSWORD; without it, anyone may") user: str
-    @cli.Command(last_wins: true, default: "", value_name: "DISPLAY", help: "X11 display to share, by default the one in DISPLAY") display: str
+    @cli.Command(last_wins: true, default: "", value_name: "DISPLAY", help: "X11 display to share; by default the desktop that this runs in") display: str
     @cli.Command(last_wins: true, value_name: "COMMAND", help: "share a desktop of its own that runs COMMAND, in the size of the client's window") start: Option<str>
     @cli.Command(help: "show a moving test picture instead of the screen") demo: bool
     @cli.Command(help: "stop after the first client leaves") once: bool
@@ -38,7 +38,7 @@ priv fn find_password(args: Cli) -> str needs { std.sys.Env, std.sys.Stdio, std.
 const MAX_PASSWORD: u64 = 512
 
 /// Serves the next of the `arrivals` until it leaves.
-priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u64>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, host: Option<rdp.desktop.Host>, sound_hub: Option<rdp.sound.Hub>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error, rdp.desktop.Failed } {
+priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u64>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, host: Option<rdp.desktop.Host>, desk: Option<Desk>, sound_hub: Option<rdp.sound.Hub>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.seat.Error, rdp.desktop.Failed } {
     if args.demo {
         let peer = accept(arrivals, present, identity, account, rdp.ServerOptions {}, mut totals)?
         defer peer.close()
@@ -51,14 +51,14 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         defer peer.close()
         let place = own.enter(peer.session.desktop, peer.keyboard)?
         rdp.desktop.set_monitors(place, peer.monitors())
-        let screen = rdp.screen.Screen.open(place.display, place.cookie)?
+        let screen = rdp.seat.Seat.open(.X11 { name: place.display.clone(), cookie: place.cookie.clone() })?
         defer screen.close()
         // Another client may have asked for its own size by now.
         if screen.size() != peer.session.desktop { peer.resize(screen.size())? }
         let begun = std.time.Timer.start()
-        attach(mut peer, mut screen, place, true, sound_hub, mut totals) catch {
+        attach(mut peer, mut screen, .Some(place), sound_hub, mut totals) catch {
             // This desktop ends with its command, which is how people log off. Nobody does that at once.
-            rdp.screen.Error.Lost => {
+            rdp.seat.Error.Lost => {
                 if begun.elapsed_ms() < MIN_VISIT_MS { fail rdp.desktop.Failed { reason: "the command of --start ended at once" } }
                 peer.log_off()
             }
@@ -66,7 +66,17 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
         }
         return
     }
-    let screen = rdp.screen.Screen.open(args.display, []) catch {
+    if desk is .Some(own) {
+        // The login comes first, as the desktop shows or even asks its user that somebody is there.
+        let peer = accept(arrivals, present, identity, account, rdp.ServerOptions { desktop: own.last_size() }, mut totals)?
+        defer peer.close()
+        let screen = own.enter()?
+        defer own.leave(screen)
+        if screen.size() != peer.session.desktop { peer.resize(screen.size())? }
+        attach(mut peer, mut screen, .None, sound_hub, mut totals)?
+        return
+    }
+    let screen = rdp.seat.Seat.open(.X11 { name: args.display.clone(), cookie: [] }) catch {
         e => {
             if arrivals.try_recv() is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
             fail e
@@ -75,15 +85,11 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u6
     defer screen.close()
     let peer = accept(arrivals, present, identity, account, rdp.ServerOptions { desktop: .Some(screen.size()) }, mut totals)?
     defer peer.close()
-    attach(mut peer, mut screen, rdp.desktop.Place { display: args.display.clone(), cookie: [], authority: "" }, false, sound_hub, mut totals)?
+    attach(mut peer, mut screen, .None, sound_hub, mut totals)?
 }
 
-/// Adds the clipboard and the sound at `place`, and shares its screen. Only one of our `own` follows the client's window.
-priv fn attach(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, place: rdp.desktop.Place, own: bool, sound_hub: Option<rdp.sound.Hub>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.sys.Stdio, std.os.Libc, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
-    let selection = rdp.selection.Selection.open(place.display, place.cookie)
-    defer {
-        if move selection is .Some(sel) { sel.close() }
-    }
+/// Adds the sound and shares the screen. Only one of our `own` follows the client's window.
+priv fn attach(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.sys.Stdio, std.os.Libc, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
     let sound_listener: Option<rdp.sound.Listener> = match sound_hub {
         .Some(hub) => hub.listen(),
         .None => .None,
@@ -91,7 +97,7 @@ priv fn attach(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, place: 
     defer {
         if move sound_listener is .Some(sl) { sl.close() }
     }
-    share(mut peer, mut screen, if own { .Some(place.clone()) } else { .None }, selection, sound_hub, sound_listener, mut totals)?
+    share(mut peer, mut screen, own, sound_hub, sound_listener, mut totals)?
 }
 
 priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u64>, identity: rdp.tls.Identity, account: Option<Account>, options: rdp.ServerOptions, mut totals: Totals) -> rdp.server.Peer needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
@@ -140,13 +146,19 @@ const MIN_VISIT_MS: u64 = 2000
 const LOGIN_MS: u64 = 60_000
 
 /// Serves every client that comes, each in a task of its own.
-priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } fails { Stop } {
+priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } fails { Stop } {
     let account = account(args)?
     let identity = load_identity()?
     let host = own_host(args)?
     defer {
         if move host is .Some(own) { own.close() }
     }
+    let desk: Option<Desk> = if host is .None && args.display.is_empty() && !args.demo { Desk.find() } else { .None }
+    defer {
+        if move desk is .Some(own) { own.close() }
+    }
+    // A program may stop reading what it pastes, and its pipe should not end the server.
+    if desk is .Some(_) { std.sys.Process.ignore_sigpipe() }
     let sound_hub = rdp.sound.Hub.open()
     defer {
         if sound_hub is .Some(hub) { hub.close() }
@@ -182,7 +194,7 @@ priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.s
                 .Ok(_) => {}
                 .Err(.Full { item } | .Closed { item }) => std.sys.Net.close_quiet(move item),
             }
-            serving.push_linear(fork { attend(arrivals, present, args, identity, account, host, sound_hub) })
+            serving.push_linear(fork { attend(arrivals, present, args, identity, account, host, desk, sound_hub) })
             if args.once { break }
         }
         serving.drain_with { move task => task.join_ok() }
@@ -190,13 +202,13 @@ priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.s
 }
 
 /// Serves the next of the `arrivals` and reports how that went.
-priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u64>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, host: Option<rdp.desktop.Host>, sound_hub: Option<rdp.sound.Hub>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } {
+priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u64>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, host: Option<rdp.desktop.Host>, desk: Option<Desk>, sound_hub: Option<rdp.sound.Hub>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, rdp.mount.Sys } {
     let totals = Totals {}
-    serve(arrivals, present, args, identity, account, host, sound_hub, mut totals) catch {
+    serve(arrivals, present, args, identity, account, host, desk, sound_hub, mut totals) catch {
         rdp.link.Error.Closed => {} // the client left
-        rdp.screen.Error.Unavailable => gave_up("there is no X11 display to share"),
-        rdp.screen.Error.Lost => gave_up("the display is gone"),
-        rdp.screen.Error.Resized => gave_up("the screen changed size at a bad moment"),
+        rdp.seat.Error.Unavailable { reason } => gave_up(reason),
+        rdp.seat.Error.Lost => gave_up("the display is gone"),
+        rdp.seat.Error.Resized => gave_up("the screen changed size at a bad moment"),
         rdp.desktop.Failed { reason } => gave_up(reason),
         rdp.link.Error.Network(e) => gave_up("network: $e"),
         rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
@@ -218,7 +230,7 @@ priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, present: std.sync.Atomic<u
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, std.os.Libc, rdp.mount.Sys } {
+    provide { std.tasks.PoolTasks, rdp.link.Sys, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, std.os.Libc, rdp.mount.Sys } {
         let words = std.os.args()
         if words.len() > 0 && words[0] == rdp.desktop.KEEPER { return rdp.desktop.keep(words) }
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp-server", "")? } catch { u => return cli.report(u) }

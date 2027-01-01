@@ -13,7 +13,7 @@ Building
 Blood 0.0.30 is required. On Fedora, everything else comes from
 
     sudo dnf install make clang lld SDL3-devel libxcb-devel openh264-devel \
-                     pulseaudio-libs-devel pipewire-devel
+                     pulseaudio-libs-devel pipewire-devel libxkbcommon-devel
 
 Then:
 
@@ -108,11 +108,17 @@ Server
 
     blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N] [--start COMMAND]
 
-Shares an X11 display with up to 32 clients at a time. They all see and control
-the same screen. Only NAME may connect, with the password that the server asks for
-when it starts or finds in BLOOD_RDP_PASSWORD. Without -u there is no login, and anyone
-who can reach the port sees the screen and can use it. The server listens on
-127.0.0.1 unless --bind says otherwise.
+Shares the desktop that it runs in, on X11 or Wayland, or the X11 display :N, with up
+to 32 clients at a time. They all see and control the same screen. Only NAME may
+connect, with the password that the server asks for when it starts or finds in
+BLOOD_RDP_PASSWORD. Without -u there is no login, and anyone who can reach the port
+sees the screen and can use it. The server listens on 127.0.0.1 unless --bind says
+otherwise.
+
+On Wayland it shares the primary monitor of GNOME without a question. Other desktops
+ask at the first login what to share. Allow keyboard and mouse there too, or the
+question comes again the next time. The answer is kept in
+~/.config/blood-rdp/desktop-portal.token. Remove the file to be asked again.
 
 With --start the server shares a desktop of its own instead, which runs COMMAND,
 such as startxfce4 or openbox-session. It needs Xvfb, which is in the package
@@ -128,7 +134,9 @@ To run it whenever you are logged in, put its options into
     OPTIONS=-u NAME --start startxfce4
 
 and start it with `systemctl --user enable --now blood-rdp-server`. After
-`loginctl enable-linger` it also runs while you are not logged in.
+`loginctl enable-linger` it also runs while you are not logged in. To share your
+Wayland desktop like this, without --start, also add XDG_SESSION_TYPE=wayland, as the
+service may start before the desktop does.
 
 The folders that a client shares are in ~/tsclient while it is connected, or in
 ~/tsclient-2 and so on if there are more clients. Everybody who uses the screen can
@@ -143,8 +151,10 @@ Its certificate and key are made on the first start and kept in
 Limits
 ------
 
-The server needs X11 and resizes the session when the screen changes size. It
-never changes the size of a screen that it did not start itself. The clipboard
+The server needs X11, GNOME on Wayland, or another Wayland desktop whose portal offers
+RemoteDesktop. Only the portal of GNOME has been tried. --start needs X11. The session
+is resized when the screen changes size, but through a portal it may end then. The
+server never changes the size of a screen that it did not start itself. The clipboard
 carries plain text up to 1 MiB, pictures, and up to 16384 files and folders. The
 client fetches a picture when you leave its window, as only then you can paste it.
 What is in files moves while you paste them. The side where you do that needs

@@ -1,13 +1,13 @@
 .TH BLOOD-RDP-SERVER 1 "2027-01-01" "blood-rdp" "User Commands"
 .SH NAME
-blood-rdp-server \- Remote Desktop Protocol (RDP) server for X11
+blood-rdp-server \- Remote Desktop Protocol (RDP) server
 .SH SYNOPSIS
 .B blood-rdp-server
 .RI [ OPTION ].\|.\|.
 .SH DESCRIPTION
 .B blood-rdp-server
-shares an X11 display over RDP with up to 32 simultaneous clients, who all see
-and control the same screen.
+shares the desktop that it runs in, on X11 or Wayland, over RDP with up to 32
+simultaneous clients, who all see and control the same screen.
 It listens on
 .B 127.0.0.1:3389
 by default.
@@ -49,8 +49,7 @@ or a terminal prompt.
 Without this option, anyone may connect.
 .TP
 .BI \-\-display " DISPLAY"
-X11 display to share (default: the value of
-.BR DISPLAY ).
+X11 display to share (default: the desktop that the server runs in).
 With
 .BR \-\-start ,
 this must be a display number such as
@@ -85,8 +84,19 @@ If unset on a terminal,
 .B blood-rdp-server
 prompts for it.
 .TP
+.BR WAYLAND_DISPLAY ", " XDG_SESSION_TYPE
+If the first is set or the second is
+.BR wayland ,
+the server shares the Wayland desktop of this session, unless
+.B \-\-display
+or
+.B \-\-start
+is given.
+GNOME shares its primary monitor without a question.
+Other desktops ask at the first login what to share.
+.TP
 .B DISPLAY
-Default X11 display when neither
+Default X11 display outside of Wayland when neither
 .B \-\-display
 nor
 .B \-\-start
@@ -104,6 +114,10 @@ is unset.
 .TP
 .I ~/.config/blood-rdp/server.pem
 Server TLS certificate and private key (mode 0600), generated on first start.
+.TP
+.I ~/.config/blood-rdp/desktop-portal.token
+The answer that a Wayland desktop gave about sharing (mode 0600).
+Remove it to be asked again.
 .TP
 .I ~/.config/blood-rdp/server.conf
 Environment file read by the

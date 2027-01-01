@@ -1,0 +1,151 @@
+/// How to speak with a desktop.
+namespace rdp.wayland
+
+/// Where a session is, and what its picture has to be called for the pointer.
+@derive(Eq, Show)
+enum Route {
+    /// GNOME itself.
+    Mutter { session: str, stream: str },
+    /// The desktop portals. The pointer counts in the units of the desktop, of which `width` and `height` make the
+    /// whole picture.
+    Portal { session: str, node: u32, width: f64, height: f64 },
+}
+
+const MUTTER: str = "org.gnome.Mutter.RemoteDesktop"
+const MUTTER_PATH: str = "/org/gnome/Mutter/RemoteDesktop"
+const MUTTER_SESSION: str = "org.gnome.Mutter.RemoteDesktop.Session"
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const PORTAL_INPUT: str = "org.freedesktop.portal.RemoteDesktop"
+const PORTAL_CLIPBOARD: str = "org.freedesktop.portal.Clipboard"
+const PORTAL_SESSION: str = "org.freedesktop.portal.Session"
+
+/// What GNOME takes for a notch of the wheel.
+const NOTCH_UNITS: f64 = 10.0
+/// That a wheel scrolled, and not a finger.
+const FROM_WHEEL: u32 = 2
+
+/// The call for one thing that a hand does.
+fn Route.act(r: Route, act: Act, size: rdp.Desktop) -> rdp.bus.Message {
+    match r {
+        .Mutter { session, stream } => {
+            let (member, body): (str, Vec<rdp.bus.Value>) = match act {
+                .Key { number, key } => ("NotifyKeyboardKeycode", [.U32(number), .Bool(key == .Down)]),
+                .Character { code, key } => ("NotifyKeyboardKeysym", [.U32(code), .Bool(key == .Down)]),
+                .Button { number, key } => ("NotifyPointerButton", [.I32(number.to_i32()), .Bool(key == .Down)]),
+                .Move { x, y } => ("NotifyPointerMotionAbsolute", [.Text(stream.clone()), .number(x.to_f64()), .number(y.to_f64())]),
+                .Notches { count, horizontal } => ("NotifyPointerAxisDiscrete", [.U32(axis(horizontal)), .I32(count)]),
+                .Scroll { amount, horizontal } => {
+                    let (right, down) = units(amount, horizontal)
+                    ("NotifyPointerAxis", [.number(right), .number(down), .U32(FROM_WHEEL)])
+                }
+            }
+            rdp.bus.Message.call(MUTTER, session, MUTTER_SESSION, member, body)
+        }
+        .Portal { session, node, width, height } => {
+            let (member, rest): (str, Vec<rdp.bus.Value>) = match act {
+                .Key { number, key } => ("NotifyKeyboardKeycode", [.I32(number.to_i32()), state(key)]),
+                .Character { code, key } => ("NotifyKeyboardKeysym", [.I32(code.to_i32()), state(key)]),
+                .Button { number, key } => ("NotifyPointerButton", [.I32(number.to_i32()), state(key)]),
+                .Move { x, y } => {
+                    let right = x.to_f64() * width / size.width.to_f64()
+                    let down = y.to_f64() * height / size.height.to_f64()
+                    ("NotifyPointerMotionAbsolute", [.U32(node), .number(right), .number(down)])
+                }
+                .Notches { count, horizontal } => ("NotifyPointerAxisDiscrete", [.U32(axis(horizontal)), .I32(count)]),
+                .Scroll { amount, horizontal } => {
+                    let (right, down) = units(amount, horizontal)
+                    ("NotifyPointerAxis", [.number(right), .number(down)])
+                }
+            }
+            let body: Vec<rdp.bus.Value> = [.Path(session.clone()), .options([])]
+            for value in move rest { body.push(value) }
+            rdp.bus.Message.call(PORTAL, PORTAL_PATH, PORTAL_INPUT, member, body)
+        }
+    }
+}
+
+priv fn axis(horizontal: bool) -> u32 { if horizontal { 1 } else { 0 } }
+
+priv fn state(key: rdp.Key) -> rdp.bus.Value { .U32(if key == .Down { 1 } else { 0 }) }
+
+/// How far to scroll right and down.
+priv fn units(amount: i32, horizontal: bool) -> (f64, f64) {
+    let way = amount.to_f64() / NOTCH.to_f64() * NOTCH_UNITS
+    if horizontal { (way, 0.0) } else { (0.0, way) }
+}
+
+/// A call about the clipboard.
+fn Route.clipboard(r: Route, member: str, move body: Vec<rdp.bus.Value>) -> rdp.bus.Message {
+    match r {
+        .Mutter { session, .. } => rdp.bus.Message.call(MUTTER, session, MUTTER_SESSION, member, body),
+        .Portal { session, .. } => {
+            let all: Vec<rdp.bus.Value> = [.Path(session.clone())]
+            for value in move body { all.push(value) }
+            rdp.bus.Message.call(PORTAL, PORTAL_PATH, PORTAL_CLIPBOARD, member, all)
+        }
+    }
+}
+
+/// What the two call the list of forms that a clipboard has.
+fn Route.forms_name(r: Route) -> str {
+    match r {
+        .Mutter { .. } => "mime-types",
+        .Portal { .. } => "mime_types",
+    }
+}
+
+/// What a desktop says by itself.
+@derive(Eq, Show)
+enum News {
+    /// The session is over.
+    Closed,
+    /// Somebody copied something that is to be had in these forms.
+    Copied(Vec<str>),
+    /// Somebody wants to paste what we have, in this form.
+    Wanted { form: str, serial: u32 },
+    /// It does not concern us.
+    Other,
+}
+
+/// What a signal tells about the session.
+fn Route.hear(r: Route, m: rdp.bus.Message) -> News {
+    if m.kind != .Signal { return .Other }
+    let body = m.body
+    match r {
+        .Mutter { session, .. } => {
+            if m.path != session || m.interface != MUTTER_SESSION { return .Other }
+            match m.member {
+                "Closed" => .Closed,
+                "SelectionOwnerChanged" if body.len() == 1 => copied(body[0], "mime-types", "session-is-owner"),
+                "SelectionTransfer" if body.len() == 2 => wanted(body[0], body[1]),
+                _ => .Other,
+            }
+        }
+        .Portal { session, .. } => {
+            if m.path == session && m.interface == PORTAL_SESSION && m.member == "Closed" { return .Closed }
+            if m.interface != PORTAL_CLIPBOARD || body.is_empty() || body[0].text() != .Some(session.clone()) { return .Other }
+            match m.member {
+                "SelectionOwnerChanged" if body.len() == 2 => copied(body[1], "mime_types", "session_is_owner"),
+                "SelectionTransfer" if body.len() == 3 => wanted(body[1], body[2]),
+                _ => .Other,
+            }
+        }
+    }
+}
+
+priv fn copied(options: rdp.bus.Value, forms: str, ours: str) -> News {
+    if options.find(ours) == .Some(.Bool(true)) { return .Other }
+    // Without forms nobody owns the clipboard any more, and what was copied last stays.
+    match options.find(forms) {
+        .Some(list) => .Copied(list.all_texts()),
+        .None => .Other,
+    }
+}
+
+priv fn wanted(name: rdp.bus.Value, number: rdp.bus.Value) -> News {
+    match (name.text(), number.u32()) {
+        (.Some(form), .Some(serial)) => .Wanted { form, serial },
+        _ => .Other,
+    }
+}

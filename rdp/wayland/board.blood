@@ -1,0 +1,269 @@
+/// The clipboard of a session.
+namespace rdp.wayland
+
+/// What copied things can be, the best first.
+const FORMS: [(str, Kind); 7] = [
+    ("text/uri-list", .Files),
+    ("text/plain;charset=utf-8", .Text),
+    ("UTF8_STRING", .Text),
+    ("text/plain", .Text),
+    ("image/png", .Picture),
+    ("x-special/gnome-copied-files", .CopiedFiles),
+    ("x-special/mate-copied-files", .CopiedFiles),
+]
+
+/// The last one is a list of files that says whether they are copied or cut. We give it and do not ask for it.
+@derive(Copy, Eq, Show)
+priv enum Kind { Files, Text, Picture, CopiedFiles }
+
+priv fn Kind.limit(k: Kind) -> u64 {
+    match k {
+        .Text => rdp.MAX_CLIPBOARD_TEXT,
+        .Picture => rdp.MAX_CLIPBOARD_PICTURE,
+        .Files | .CopiedFiles => rdp.MAX_URI_LIST,
+    }
+}
+
+priv fn Kind.of(form: str) -> Option<Kind> {
+    for (name, kind) in FORMS { if name == form { return .Some(kind) } }
+    .None
+}
+
+/// The best form of what somebody copied.
+fn best_of(forms: [str]) -> Option<(str, Kind)> {
+    for (name, kind) in FORMS { if kind != .CopiedFiles && forms.any({ form => form == name }) { return .Some((name.clone(), kind)) } }
+    .None
+}
+
+/// The forms in which we offer something.
+priv fn forms_of(kinds: [Kind]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, kind) in FORMS { if kinds.any({ one => one == kind }) { out.push(name.clone()) } }
+    out
+}
+
+priv fn clip_of(kind: Kind, move bytes: Vec<u8>) -> rdp.Clip {
+    match kind {
+        .Picture => .Picture(bytes),
+        .Files | .CopiedFiles => .Files(rdp.paths_of_uris(std.text.from_utf8_lossy(bytes))),
+        .Text => .Text(std.text.from_utf8_lossy(bytes)),
+    }
+}
+
+/// What to give to a program that wants `clip` in some form.
+fn bytes_of(clip: rdp.Clip, form: str) -> Option<Vec<u8>> {
+    match (clip, Kind.of(form)?) {
+        (.Text(text), .Text) => .Some(of_text(text)),
+        (.Picture(png), .Picture) => .Some(png.clone()),
+        (.Files(paths), .Files) => .Some(of_text(rdp.uris_of_paths(paths))),
+        (.Files(paths), .CopiedFiles) => .Some(of_text(rdp.copied_uris(paths))),
+        _ => .None,
+    }
+}
+
+priv fn of_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+/// What we have for the desktop.
+priv enum Offer {
+    Nothing,
+    /// A picture that is not here yet.
+    Promised,
+    Here(rdp.Clip),
+}
+
+/// Something that somebody here copied, on its way to us. It comes through `Board.source`.
+@derive(Copy)
+priv struct Arrival { kind: Kind, call: u32 }
+/// Something that we have, on its way to a program. It goes through `Board.sink`.
+@derive(Copy)
+priv struct Delivery { serial: u32, call: u32 }
+
+/// One thing at a time goes each way.
+linear struct Board {
+    priv offer: Offer
+    priv source: Option<rdp.bus.Pipe>
+    priv arrival: Option<Arrival>
+    priv arrived: Vec<u8>
+    /// What was copied last, by its forms, and what to get of it next.
+    priv forms: Vec<str>
+    priv next: Option<(str, Kind)>
+    priv clip: Option<rdp.Clip>
+    priv sink: Option<rdp.bus.Pipe>
+    priv delivery: Option<Delivery>
+    priv leaving: Vec<u8>
+    priv sent: u64
+    /// Who waits for something, as form and number.
+    priv waiting: Vec<(str, u32)>
+    priv is_wanted: bool
+}
+
+fn Board.new() -> Board {
+    Board { offer: .Nothing, source: .None, arrival: .None, arrived: [], forms: [], next: .None, clip: .None, sink: .None, delivery: .None, leaving: [], sent: 0, waiting: [], is_wanted: false }
+}
+
+fn Board.close(move b: Board) needs { rdp.bus.Sys } {
+    b.stop()
+    let Board { source, sink, .. } = move b
+    if move source is .Some(pipe) { pipe.close() }
+    if move sink is .Some(pipe) { pipe.close() }
+}
+
+/// Forgets what was on its way, as the session is another one now.
+fn Board.stop(mut b: Board) needs { rdp.bus.Sys } {
+    b.end_arrival()
+    b.end_delivery()
+    b.next = .None
+    b.waiting.clear()
+}
+
+/// Replaces a pipe and closes the one before.
+priv fn put(mut place: Option<rdp.bus.Pipe>, move pipe: Option<rdp.bus.Pipe>) needs { rdp.bus.Sys } {
+    if std.mem.replace(mut place, pipe) is .Some(old) { old.close() }
+}
+
+priv fn Board.end_arrival(mut b: Board) needs { rdp.bus.Sys } {
+    b.arrival = .None
+    b.arrived = []
+    put(mut b.source, .None)
+}
+
+priv fn Board.end_delivery(mut b: Board) needs { rdp.bus.Sys } {
+    b.delivery = .None
+    b.leaving = []
+    b.sent = 0
+    put(mut b.sink, .None)
+}
+
+/// Offers `clip` to all programs, also to those who wait for a promised picture.
+fn Board.set(mut b: Board, clip: rdp.Clip, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    let is_promised = b.offer is .Promised && clip is .Picture(_)
+    let kinds: Vec<Kind> = match clip {
+        .Text(_) => [.Text],
+        .Picture(_) => [.Picture],
+        .Files(_) => [.Files, .CopiedFiles],
+    }
+    b.offer = .Here(clip.clone())
+    if !is_promised { b.claim(kinds, mut line) }
+    b.deliver(mut line)?
+}
+
+/// Offers a picture that is not here yet.
+fn Board.promise(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
+    b.offer = .Promised
+    b.claim([.Picture], mut line)
+}
+
+priv fn Board.claim(mut b: Board, kinds: [Kind], mut line: Line) needs { rdp.bus.Sys } {
+    // Who waits for something older gets nothing from the desktop now.
+    b.waiting.clear()
+    b.is_wanted = false
+    // What we give is not for us.
+    b.next = .None
+    b.clip = .None
+    line.ask("SetSelection", [.options([(line.route.forms_name(), .texts(forms_of(kinds)))])])
+}
+
+/// Offers the same once more, in a session that is new.
+fn Board.offer_again(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
+    match b.offer {
+        .Nothing => {}
+        .Promised => b.claim([.Picture], mut line),
+        .Here(.Text(_)) => b.claim([.Text], mut line),
+        .Here(.Picture(_)) => b.claim([.Picture], mut line),
+        .Here(.Files(_)) => b.claim([.Files, .CopiedFiles], mut line),
+    }
+}
+
+/// Tells those who wait that the promised picture does not come.
+fn Board.refuse(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
+    if b.offer is .Promised { b.offer = .Nothing }
+    for (_, serial) in b.waiting { line.ask("SelectionWriteDone", [.U32(serial), .Bool(false)]) }
+    b.waiting.clear()
+}
+
+/// Whether somebody began to wait for the promised picture since the last call.
+fn Board.take_wanted(mut b: Board) -> bool { std.mem.replace(mut b.is_wanted, false) }
+
+fn Board.take_clip(mut b: Board) -> Option<rdp.Clip> { std.mem.replace(mut b.clip, .None) }
+
+/// Takes what the desktop says about the clipboard.
+fn Board.hear(mut b: Board, news: News, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    match news {
+        .Copied(forms) => {
+            b.offer = .Nothing
+            b.next = best_of(forms)
+            b.forms = forms.clone()
+            b.fetch(mut line)?
+        }
+        .Wanted { form, serial } => {
+            b.waiting.push((form.clone(), serial))
+            if b.offer is .Promised { b.is_wanted = true } else { b.deliver(mut line)? }
+        }
+        .Closed | .Other => {}
+    }
+}
+
+/// Takes an answer, if it is to a question from here.
+fn Board.hear_answer(mut b: Board, m: rdp.bus.Message, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    if b.arrival is .Some(arrival) && arrival.call == m.answers {
+        put(mut b.source, rdp.bus.Pipe.from(m))
+        if b.source is .Some(pipe) { line.group.join(pipe.fd(), false)? } else { b.end_arrival() }
+    } else if b.delivery is .Some(delivery) && delivery.call == m.answers {
+        put(mut b.sink, rdp.bus.Pipe.from(m))
+        if b.sink is .Some(pipe) { line.group.join(pipe.fd(), true)? } else { b.end_delivery() }
+    } else { rdp.bus.close_files(m) }
+}
+
+/// Moves what can be moved without waiting.
+fn Board.step(mut b: Board, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    while b.source is .Some(pipe) && b.arrival is .Some(arrival) {
+        let flow = pipe.read(mut b.arrived)
+        if flow == .Waiting { break }
+        if flow == .Moved && b.arrived.len() <= arrival.kind.limit() { continue }
+        // Only the newest of what was copied counts.
+        if flow == .Ended && b.next is .None && b.offer is .Nothing {
+            let clip = clip_of(arrival.kind, std.mem.replace(mut b.arrived, []))
+            // Links from a browser are no files, and then another form serves better.
+            if clip is .Files(paths) && paths.is_empty() {
+                b.forms.retain { form => Kind.of(form) != .Some(.Files) }
+                b.next = best_of(b.forms)
+            } else { b.clip = .Some(clip) }
+        }
+        b.end_arrival()
+    }
+    b.fetch(mut line)?
+    while b.sink is .Some(pipe) && b.delivery is .Some(delivery) {
+        let flow = pipe.write(b.leaving, mut b.sent)
+        if flow == .Waiting { break }
+        if flow == .Moved { continue }
+        b.end_delivery()
+        line.ask("SelectionWriteDone", [.U32(delivery.serial), .Bool(flow == .Ended)])
+    }
+    b.deliver(mut line)?
+}
+
+/// Asks for what was copied, unless something else is still on its way.
+priv fn Board.fetch(mut b: Board, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    if b.arrival is .Some(_) { return }
+    let .Some((form, kind)) = std.mem.replace(mut b.next, .None) else { return }
+    b.arrival = .Some(Arrival { kind, call: line.question("SelectionRead", [.Text(form)])? })
+}
+
+/// Gives the next program what it waits for, unless another one still gets something.
+priv fn Board.deliver(mut b: Board, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    while b.delivery is .None && !(b.offer is .Promised) {
+        let .Some((form, serial)) = b.waiting.try_remove(0) else { return }
+        let bytes: Option<Vec<u8>> = if b.offer is .Here(clip) { bytes_of(clip, form) } else { .None }
+        match bytes {
+            .Some(bytes) => {
+                b.leaving = bytes
+                b.delivery = .Some(Delivery { serial, call: line.question("SelectionWrite", [.U32(serial)])? })
+            }
+            .None => line.ask("SelectionWriteDone", [.U32(serial), .Bool(false)]),
+        }
+    }
+}

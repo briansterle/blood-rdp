@@ -30,14 +30,14 @@ priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
 
 /// Carries what was copied from either side to the other. The client's picture follows when a program
 /// here wants to paste it, and what is in its files when one reads them from the folder that `mount` shows.
-priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection, mut mount: rdp.mount.Mount) needs { std.sys.Stdio, rdp.selection.Sys, rdp.mount.Sys, std.os.Libc } {
+priv fn exchange(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, mut mount: rdp.mount.Mount) needs { std.sys.Stdio, rdp.seat.Sys, rdp.mount.Sys, std.os.Libc } fails { rdp.seat.Error } {
     while peer.take_clipboard() is .Some(news) {
         match news {
-            .Arrived(clip) => selection.set(clip),
-            .Offered => selection.promise(),
-            .Missing => selection.refuse(),
+            .Arrived(clip) => screen.set_clip(clip)?,
+            .Offered => screen.promise_clip()?,
+            .Missing => screen.refuse_clip()?,
             .Listed { list, files } => match mount.add(list, files) {
-                .Some(paths) => selection.set(.Files(paths)),
+                .Some(paths) => screen.set_clip(.Files(paths))?,
                 .None => std.sys.Stdio.eprintln("the client's files cannot be pasted here, as that needs fusermount3 from the package fuse3"),
             },
             .Part { stream, bytes } => mount.take(stream, bytes),
@@ -54,11 +54,11 @@ priv fn exchange(mut peer: rdp.server.Peer, selection: rdp.selection.Selection, 
             .PartWanted { stream, path, part } => peer.give_part(stream, rdp.drive.read_copied(path, part)),
         }
     }
-    if selection.take() is .Some(clip) {
+    if screen.take_clip()? is .Some(clip) {
         let is_ours = (clip is .Files(paths)) && paths.any({ path => mount.owns(path) })
         if !is_ours { peer.set_clipboard(clip) }
     }
-    if selection.is_wanted() { peer.fetch_clipboard() }
+    if screen.is_clip_wanted() { peer.fetch_clipboard() }
     mount.serve()
     for wish in mount.take_wishes() { peer.ask_part(wish) }
 }
@@ -84,7 +84,7 @@ priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 ///
 /// Nothing here runs on a timer. Input reaches the display at once, and a change reaches the client
 /// as soon as the network can take it. A screen of our `own` takes the size the client asks for.
-pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Option<rdp.desktop.Place>, selection: Option<rdp.selection.Selection>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.desktop.Sys, rdp.selection.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.screen.Error, rdp.desktop.Failed } {
+pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Option<rdp.desktop.Place>, sound_hub: Option<rdp.sound.Hub>, sound_listener: Option<rdp.sound.Listener>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.seat.Sys, rdp.desktop.Sys, rdp.sound.Sys, rdp.sound.MicSys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.seat.Error, rdp.desktop.Failed } {
     let size = screen.size()
     let image = rdp.codec.Image.new(size.width.to_u64(), size.height.to_u64())
     let events: Vec<rdp.Input> = []
@@ -94,8 +94,8 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register(mut poller, screen.fd(), SCREEN, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     std.sys.Poll.register_fd(mut poller, peer.fd(), CLIENT, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
-    if selection is .Some(sel) {
-        std.sys.Poll.register(mut poller, sel.fd(), CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
+    if screen.clipboard_fd() is .Some(fd) {
+        std.sys.Poll.register(mut poller, fd, CLIPBOARD, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
     }
     if sound_listener is .Some(sl) {
         std.sys.Poll.register(mut poller, sl.fd(), SOUND, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
@@ -138,7 +138,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
                 if got < SOUND_CHUNK_BYTES { break }
             }
         }
-        if selection is .Some(sel) { exchange(mut peer, sel, mut mount) }
+        if screen.has_clipboard() { exchange(mut peer, mut screen, mut mount)? }
         if !watches_mount && mount.fd() >= 0 {
             watches_mount = true
             std.sys.Poll.register(mut poller, mount.fd(), FILES, std.sys.Interest.of(.Readable)) catch { e => fail rdp.link.Error.Network(e) }
@@ -166,7 +166,7 @@ pub fn share(mut peer: rdp.server.Peer, mut screen: rdp.screen.Screen, own: Opti
         screen.play(events)
         let resized = false
         screen.changes(mut areas) catch {
-            rdp.screen.Error.Resized => { resized = true }
+            rdp.seat.Error.Resized => { resized = true }
             e => fail e,
         }
         if resized {

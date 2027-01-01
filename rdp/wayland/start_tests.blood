@@ -1,0 +1,20 @@
+namespace rdp.wayland
+
+priv fn parameters(x: i32, width: i32, id: str) -> rdp.bus.Value {
+    .options([("position", .Struct([.I32(x), .I32(0)])), ("size", .Struct([.I32(width), .I32(720)])), ("mapping-id", .Text(id.clone()))])
+}
+
+test "a session of the same monitor is at the same place, whatever its name" {
+    assert spot(parameters(0, 1280, "one")) == spot(parameters(0, 1280, "two"))
+}
+
+test "a monitor of another size or at another place is another place" {
+    assert spot(parameters(0, 1280, "one")) != spot(parameters(0, 1600, "one"))
+    assert spot(parameters(0, 1280, "one")) != spot(parameters(1600, 1280, "one"))
+}
+
+test "consent is remembered only if it covers keyboard and mouse" {
+    assert token_to_keep(.options([("devices", .U32(3)), ("restore_token", .Text("t"))])) == "t"
+    assert token_to_keep(.options([("devices", .U32(0)), ("restore_token", .Text("t"))])) == ""
+    assert token_to_keep(.options([("restore_token", .Text("t"))])) == ""
+}

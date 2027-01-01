@@ -1,0 +1,21 @@
+namespace rdp.wayland
+
+@derive(Eq, Show)
+pub enum Error {
+    /// There is no such desktop here, or it does not let us in.
+    Unavailable { reason: str },
+    /// The desktop went away, or its user ended the session.
+    Lost,
+    Resized,
+}
+
+/// What went wrong before a session was there.
+priv fn why(e: rdp.bus.Error) -> Error {
+    .Unavailable { reason: match e {
+        .Malformed => "the desktop says something that makes no sense",
+        .Unavailable => "the session bus cannot be reached, and the desktop is shared over it",
+        .Lost => "the session bus is gone",
+        .Silent => "the desktop does not answer",
+        .Refused { name, text } => "the desktop refuses to be shared: ${if text.is_empty() { name.clone() } else { text.clone() }}",
+    } }
+}

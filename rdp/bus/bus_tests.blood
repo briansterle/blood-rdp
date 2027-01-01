@@ -1,0 +1,116 @@
+namespace rdp.bus
+
+/// A message that GLib made, with values of most types.
+priv fn from_glib() -> Vec<u8> {
+    let all = ""
+    for line in [
+        "6c010001a8000000070000005b00000001016f00040000002f612f620000000002017300070000006f72672e612e430006017300050000006f72672e",
+        "61000000080167001873617b73767d6264616e61732875617b73767d29686179760000000301730002000000446f0000000000000300000068c3a900",
+        "4800000000000000050000006d6f646573000661617b73767d0000002000000018000000000000000400000073697a65000428696929000005000000",
+        "faffffff010000007800017500000000090000000100000000000000000000000000f83f02000000feff00000f000000010000006100000002000000",
+        "62630000000000000300000000000000000000000300000078797a02617800000000000000000000",
+    ] { all.push(line) }
+    std.enc.hex_decode_vec(all) ?? []
+}
+
+priv fn the_same() -> Message {
+    let size = Value.options([("size", .Struct([.I32(5), .I32(-6)]))])
+    let options = Value.options([("modes", .List { of: "a{sv}", items: [size] }), ("x", .U32(9))])
+    let body: Vec<Value> = [
+        .Text("hé"), options, .Bool(true), .number(1.5), .List { of: "n", items: [.I16(-2)] }, .texts(["a", "bc"]),
+        .Struct([.U32(3), .options([])]), .File(0), .Bytes(b"xyz".to_vec()), .variant(.List { of: "x", items: [] }),
+    ]
+    let m = Message.call("org.a", "/a/b", "org.a.C", "Do", body)
+    m.serial = 7
+    m
+}
+
+test "messages have the form that other programs give and read" {
+    assert Message.decode(from_glib())? == the_same()
+    // GLib puts the fields in another order, so the bytes differ.
+    let bytes = the_same().encode()
+    assert bytes.len() == from_glib().len()
+    assert length_of(bytes)? == .Some(bytes.len())
+    assert Message.decode(bytes)? == the_same()
+}
+
+test "answers, failures and signals come through with all their fields" {
+    let failure = Message {
+        kind: .Failure, serial: 3, answers: 12, error: "org.a.No", sender: ":1.5", destination: ":1.7", body: [.Text("because")]
+        file_count: 2
+    }
+    let back = Message.decode(failure.encode())?
+    assert back == failure
+    assert back.to_error() == .Refused { name: "org.a.No", text: "because" }
+    let signal = Message { path: "/a", interface: "org.a", member: "Gone", body: [] }
+    assert signal.is_signal("/a", "org.a", "Gone")
+    assert !signal.is_signal("/b", "org.a", "Gone")
+    assert Message.decode(signal.encode())? == signal
+}
+
+test "values are found by their names, whatever is around them" {
+    let v = Value.options([("a", .Variant([.variant(.U32(4))])), ("types", .Struct([.texts(["x", "y"])])), ("on", .Bool(true))])
+    assert v.find("a") == .Some(.U32(4))
+    assert v.find("b") == .None
+    assert (v.find("types") ?? .U32(0)).all_texts() == ["x", "y"]
+    assert (v.find("on") ?? .U32(0)).bool() == .Some(true)
+    assert (v.find("on") ?? .U32(0)).u32() == .None
+    assert Value.U32(1).find("a") == .None
+}
+
+test "messages that are too long, or not in our byte order, are refused before they are here" {
+    let start = the_same().encode()[..START].to_vec()
+    assert length_of(start[..15])? == .None
+    let long = start.clone()
+    long[7] = 1
+    assert (try length_of(long)) == .Err(.Malformed)
+    let big = start.clone()
+    big[0] = 'B'
+    assert (try length_of(big)) == .Err(.Malformed)
+}
+
+test "types nested without end are refused" {
+    let types: Vec<u8> = []
+    for _ in 0..200 { types.push('a') }
+    types.push('y')
+    let m = Message { serial: 1, member: "x", body: [.Variant([.List { of: std.text.from_utf8_lossy(types), items: [] }])] }
+    assert (try Message.decode(m.encode())) == .Err(.Malformed)
+}
+
+test "addresses name sockets" {
+    assert sockets_of("unix:path=/run/user/1000/bus,guid=ab") == [b"/run/user/1000/bus".to_vec()]
+    assert sockets_of("tcp:host=x;unix:abstract=/a%2db%2,guid=1;unix:path=/c") == [b"\x00/a-b%2".to_vec(), b"/c".to_vec()]
+    assert sockets_of("").is_empty()
+}
+
+test "the bus has to let us in and to pass descriptors on" {
+    assert greeting(1000)[0..29] == b"\x00AUTH EXTERNAL 31303030\r\nNEGO"[0..29]
+    assert end_of_welcome(b"OK 12ab\r\nAGREE_UNIX")? == .None
+    assert end_of_welcome(b"OK 12ab\r\nAGREE_UNIX_FD\r\nl\x02")? == .Some(24)
+    assert (try end_of_welcome(b"REJECTED EXTERNAL\r\n")) == .Err(.Unavailable)
+    assert (try end_of_welcome(b"OK 12ab\r\nERROR\r\n")) == .Err(.Unavailable)
+    let chatter: Vec<u8> = Vec.filled(300, 'O')
+    assert (try end_of_welcome(chatter)) == .Err(.Unavailable)
+}
+
+test "no decoder of messages traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let bytes = if tape.pick(2) == 0 { from_glib() } else { the_same().encode() }
+    for _ in 0..1 + tape.pick(6) {
+        let at = tape.pick(bytes.len())
+        bytes[at] = if tape.pick(2) == 0 { tape.pick(256).to_u8() } else { b"aaav({)}syu\x00\x01\xff"[tape.pick(14)] }
+    }
+    if tape.pick(3) == 0 { bytes.truncate(tape.pick(bytes.len())) }
+    let _ = try length_of(bytes)
+    let _ = try end_of_welcome(bytes)
+    let can_be_sent_again = match (try Message.decode(bytes)) {
+        .Ok(m) => {
+            for value in m.body {
+                let _ = value.find("modes")
+                let _ = value.all_texts()
+            }
+            (try Message.decode(m.encode())) is .Ok(_)
+        }
+        .Err(_) => true,
+    }
+    assert can_be_sent_again
+}

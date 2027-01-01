@@ -83,12 +83,12 @@ A Remote Desktop Protocol (RDP) client written in Blood. Connects to Windows,
 FreeRDP, xrdp, and blood-rdp-server sessions.
 
 %package -n blood-rdp-server
-Summary:        Remote Desktop Protocol (RDP) server for X11
+Summary:        Remote Desktop Protocol (RDP) server
 Recommends:     xorg-x11-server-Xvfb, setxkbmap, fuse3, pipewire, openh264
 
 %description -n blood-rdp-server
-A Remote Desktop Protocol (RDP) server written in Blood that shares an X11
-display or a private Xvfb desktop with up to 32 simultaneous clients.
+A Remote Desktop Protocol (RDP) server written in Blood that shares a
+desktop on X11 or Wayland, or one of its own in Xvfb, with up to 32 clients.
 
 %package -n blood-rdp-manager
 Summary:        Window to manage saved blood-rdp connections
@@ -241,8 +241,8 @@ build_deb() {
     dpkg-deb --root-owner-group --build "$d" "$out/blood-rdp_${version}-${release}_${arch}.deb"
 
     make_pkg "blood-rdp-server" \
-        "Remote Desktop Protocol (RDP) server for X11" \
-        "Shares an X11 display or a private Xvfb desktop with up to 32 clients." \
+        "Remote Desktop Protocol (RDP) server" \
+        "Shares a desktop on X11 or Wayland, or one of its own, with up to 32 clients." \
         "$deps_server" \
         "xvfb, x11-xkb-utils, fuse3, pipewire, libopenh264-8 | libopenh264-7"
     d="$work/deb-blood-rdp-server"

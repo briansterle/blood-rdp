@@ -1,0 +1,70 @@
+namespace rdp.wayland
+
+const SIZE: rdp.Desktop = rdp.Desktop { width: 2000, height: 1000 }
+
+priv fn gnome() -> Route { .Mutter { session: "/s", stream: "/t" } }
+/// A monitor that shows everything twice as large.
+priv fn portal() -> Route { .Portal { session: "/p", node: 5, width: 1000.0, height: 500.0 } }
+
+test "GNOME counts in pixels, and the portals in units of the desktop" {
+    let m = gnome().act(.Move { x: 300, y: 100 }, SIZE)
+    assert m.member == "NotifyPointerMotionAbsolute" && m.path == "/s"
+    assert m.body == [.Text("/t"), .number(300.0), .number(100.0)]
+    let p = portal().act(.Move { x: 300, y: 100 }, SIZE)
+    assert p.path == PORTAL_PATH
+    assert p.body == [.Path("/p"), .options([]), .U32(5), .number(150.0), .number(50.0)]
+}
+
+test "keys, buttons and the wheel have the types that each wants" {
+    assert gnome().act(.Key { number: 30, key: .Down }, SIZE).body == [.U32(30), .Bool(true)]
+    assert portal().act(.Key { number: 30, key: .Down }, SIZE).body == [.Path("/p"), .options([]), .I32(30), .U32(1)]
+    assert gnome().act(.Button { number: 0x110, key: .Up }, SIZE).body == [.I32(0x110), .Bool(false)]
+    assert gnome().act(.Notches { count: -1, horizontal: true }, SIZE).body == [.U32(1), .I32(-1)]
+    assert gnome().act(.Scroll { amount: 30, horizontal: false }, SIZE).body == [.number(0.0), .number(2.5), .U32(FROM_WHEEL)]
+    assert portal().act(.Scroll { amount: -60, horizontal: true }, SIZE).body == [.Path("/p"), .options([]), .number(-5.0), .number(0.0)]
+}
+
+priv fn signal(path: str, interface: str, member: str, move body: Vec<rdp.bus.Value>) -> rdp.bus.Message {
+    rdp.bus.Message { path: path.clone(), interface: interface.clone(), member: member.clone(), body }
+}
+
+test "what GNOME says about the clipboard" {
+    let forms: rdp.bus.Value = .Struct([.texts(["image/png", "text/html"])])
+    let copied = signal("/s", MUTTER_SESSION, "SelectionOwnerChanged", [.options([("mime-types", forms.clone()), ("session-is-owner", .Bool(false))])])
+    assert gnome().hear(copied) == .Copied(["image/png", "text/html"])
+    let ours = signal("/s", MUTTER_SESSION, "SelectionOwnerChanged", [.options([("mime-types", forms), ("session-is-owner", .Bool(true))])])
+    assert gnome().hear(ours) == .Other
+    assert gnome().hear(signal("/s", MUTTER_SESSION, "SelectionOwnerChanged", [.options([])])) == .Other
+    assert gnome().hear(signal("/s", MUTTER_SESSION, "SelectionTransfer", [.Text("image/png"), .U32(4)])) == .Wanted { form: "image/png", serial: 4 }
+    assert gnome().hear(signal("/s", MUTTER_SESSION, "SelectionTransfer", [.U32(4)])) == .Other
+    assert gnome().hear(signal("/s", MUTTER_SESSION, "Closed", [])) == .Closed
+    assert gnome().hear(signal("/other", MUTTER_SESSION, "Closed", [])) == .Other
+}
+
+priv fn copied_in(session: str) -> rdp.bus.Message {
+    signal(PORTAL_PATH, PORTAL_CLIPBOARD, "SelectionOwnerChanged", [.Path(session.clone()), .options([("mime_types", .texts(["text/plain"]))])])
+}
+
+test "what the portals say about the clipboard of this session and not of others" {
+    assert portal().hear(copied_in("/p")) == .Copied(["text/plain"])
+    assert portal().hear(copied_in("/q")) == .Other
+    assert portal().hear(signal(PORTAL_PATH, PORTAL_CLIPBOARD, "SelectionTransfer", [.Path("/p"), .Text("text/plain"), .U32(1)])) == .Wanted { form: "text/plain", serial: 1 }
+    assert portal().hear(signal("/p", PORTAL_SESSION, "Closed", [.options([])])) == .Closed
+}
+
+test "files come before text, and text before pictures" {
+    assert best_of(["image/png", "text/plain", "text/uri-list"]) == .Some(("text/uri-list", .Files))
+    assert best_of(["image/png", "STRING", "UTF8_STRING", "text/plain"]) == .Some(("UTF8_STRING", .Text))
+    assert best_of(["image/png", "image/bmp"]) == .Some(("image/png", .Picture))
+    assert best_of(["text/html", "x-special/gnome-copied-files"]) == .None
+}
+
+test "programs get what was copied in the form they ask for, or nothing" {
+    let files: rdp.Clip = .Files(["/a b"])
+    assert bytes_of(files, "text/uri-list") == .Some(b"file:///a%20b\r\n".to_vec())
+    assert bytes_of(files, "x-special/gnome-copied-files") == .Some(b"copy\nfile:///a%20b".to_vec())
+    assert bytes_of(files, "text/plain") == .None
+    assert bytes_of(.Text("hé"), "text/plain;charset=utf-8") == .Some(b"h\xC3\xA9".to_vec())
+    assert bytes_of(.Picture([1, 2]), "image/png") == .Some(b"\x01\x02".to_vec())
+    assert bytes_of(.Picture([1, 2]), "image/bmp") == .None
+}

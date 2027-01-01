@@ -1,0 +1,35 @@
+namespace rdp.wayland
+
+/// The connection to a desktop.
+linear struct Line {
+    bus: rdp.bus.Bus
+    /// All that there is to wait for: the bus, the pictures, and what is copied.
+    group: rdp.bus.Group
+    route: Route
+    /// Who answers for the desktop. Nobody else may tell us about it.
+    owner: str
+}
+
+/// Connects to the bus, without a session yet.
+fn Line.open(address: str, user: u32) -> Line needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    let bus = rdp.bus.Bus.open(address, user)?
+    errdefer { bus.close() }
+    let group = rdp.bus.Group.new()?
+    errdefer { group.close() }
+    group.join(bus.fd(), false)?
+    Line { bus, group, route: .Mutter { session: "", stream: "" }, owner: "" }
+}
+
+fn Line.close(move l: Line) needs { rdp.bus.Sys } {
+    let Line { bus, group, .. } = move l
+    group.close()
+    bus.close()
+}
+
+/// Prepares a call about the clipboard that needs no answer.
+fn Line.ask(mut l: Line, member: str, move body: Vec<rdp.bus.Value>) { l.bus.tell(l.route.clipboard(member, body)) }
+
+/// Sends a call about the clipboard, and returns the number of the answer.
+fn Line.question(mut l: Line, member: str, move body: Vec<rdp.bus.Value>) -> u32 needs { rdp.bus.Sys } fails { rdp.bus.Error } {
+    l.bus.send(l.route.clipboard(member, body))?
+}

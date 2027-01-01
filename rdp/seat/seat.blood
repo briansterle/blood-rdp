@@ -1,0 +1,134 @@
+namespace rdp.seat
+
+/// Everything below needs.
+pub layer Sys = { rdp.screen.Sys, rdp.selection.Sys, rdp.bus.Sys, rdp.cast.Sys, rdp.wayland.Xkb }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// There is nothing to share, or we may not.
+    Unavailable { reason: str },
+    /// The screen went away.
+    Lost,
+    Resized,
+}
+
+/// Where a desktop is.
+pub enum Place {
+    /// The display `name` of X11, or `$DISPLAY` if it is empty. An empty `cookie` stands for the one in the user's
+    /// Xauthority file.
+    X11 { name: str, cookie: Vec<u8> },
+    /// The desktop of the user with the number `user`, whose session bus is at `address`. `token` spares them a
+    /// question, if a session before gave one.
+    Wayland { address: str, user: u32, token: str },
+}
+
+/// One of the two lists has one element. What an enum or an option holds cannot be changed in place.
+pub linear struct Seat {
+    priv screens: Vec<rdp.screen.Screen>
+    priv selection: Option<rdp.selection.Selection>
+    priv desktops: Vec<rdp.wayland.Session>
+}
+
+pub fn Seat.open(place: Place) -> Seat needs { Sys } fails { Error } {
+    match place {
+        .X11 { name, cookie } => {
+            let screen = rdp.screen.Screen.open(name, cookie) catch { e => fail from_x11(e) }
+            let s = Seat { screens: Vec.new_linear(), selection: rdp.selection.Selection.open(name, cookie), desktops: Vec.new_linear() }
+            s.screens.push_linear(screen)
+            s
+        }
+        .Wayland { address, user, token } => {
+            let desktop = rdp.wayland.Session.open(address, user, token) catch { e => fail from_wayland(e) }
+            let s = Seat { screens: Vec.new_linear(), selection: .None, desktops: Vec.new_linear() }
+            s.desktops.push_linear(desktop)
+            s
+        }
+    }
+}
+
+pub fn Seat.close(move s: Seat) needs { Sys } {
+    let Seat { screens, selection, desktops } = move s
+    screens.drain_with { move screen => screen.close() }
+    desktops.drain_with { move desktop => desktop.close() }
+    if move selection is .Some(one) { one.close() }
+}
+
+priv fn from_x11(e: rdp.screen.Error) -> Error {
+    match e {
+        .Unavailable => .Unavailable { reason: "there is no X11 display to share" },
+        .Lost => .Lost,
+        .Resized => .Resized,
+    }
+}
+priv fn from_wayland(e: rdp.wayland.Error) -> Error {
+    match e {
+        .Unavailable { reason } => .Unavailable { reason: reason.clone() },
+        .Lost => .Lost,
+        .Resized => .Resized,
+    }
+}
+
+priv fn Seat.is_x11(s: Seat) -> bool { s.desktops.is_empty() }
+
+pub fn Seat.size(s: Seat) -> rdp.Desktop needs { Sys } { if s.is_x11() { s.screens[0].size() } else { s.desktops[0].size() } }
+
+/// What the next session on Wayland should be opened with.
+pub fn Seat.take_token(mut s: Seat) -> Option<str> { if s.is_x11() { .None } else { s.desktops[0].take_token() } }
+
+/// Becomes readable when something changes. Call `take_clip` and `changes` once before waiting on it, because an
+/// earlier call may already have read what it announces.
+pub fn Seat.fd(s: Seat) -> i32 needs { Sys } { if s.is_x11() { s.screens[0].fd() } else { s.desktops[0].fd() } }
+
+/// Becomes readable when something happens on a clipboard that `fd` does not speak for.
+pub fn Seat.clipboard_fd(s: Seat) -> Option<i32> needs { Sys } { if s.selection is .Some(one) { .Some(one.fd()) } else { .None } }
+
+/// Replaces `areas` with what changed since the last call.
+pub fn Seat.changes(mut s: Seat, mut areas: Vec<rdp.codec.Rect>) needs { Sys } fails { Error } {
+    if s.is_x11() { s.screens[0].changes(mut areas) catch { e => fail from_x11(e) } }
+    else { s.desktops[0].changes(mut areas) catch { e => fail from_wayland(e) } }
+}
+
+/// Copies `areas` of the screen into `image`, which must have its size.
+pub fn Seat.grab(mut s: Seat, areas: [rdp.codec.Rect], mut image: rdp.codec.Image) needs { Sys } fails { Error } {
+    if s.is_x11() { s.screens[0].grab(areas, mut image) catch { e => fail from_x11(e) } } else { s.desktops[0].grab(areas, mut image) }
+}
+
+/// What the pointer looks like, if that changed since the last call. `changes` notices it.
+pub fn Seat.take_pointer(mut s: Seat) -> Option<rdp.Pointer> needs { Sys } {
+    if s.is_x11() { s.screens[0].take_pointer() } else { s.desktops[0].take_pointer() }
+}
+
+/// Plays `events` at once, as if they came from this machine's own keyboard and mouse.
+pub fn Seat.play(mut s: Seat, events: [rdp.Input]) needs { Sys } {
+    if s.is_x11() { s.screens[0].play(events) } else { s.desktops[0].play(events) }
+}
+
+/// Whether there is a clipboard. An X11 display may lack what it takes.
+pub fn Seat.has_clipboard(s: Seat) -> bool { s.selection is .Some(_) || !s.is_x11() }
+
+/// What somebody copied here since the last call. This also moves on what programs paste.
+pub fn Seat.take_clip(mut s: Seat) -> Option<rdp.Clip> needs { Sys } fails { Error } {
+    if s.selection is .Some(one) { return one.take() }
+    if s.is_x11() { .None } else { s.desktops[0].take_clip() catch { e => fail from_wayland(e) } }
+}
+
+/// Offers `clip` to all programs, also to those who wait for a promised picture.
+pub fn Seat.set_clip(mut s: Seat, clip: rdp.Clip) needs { Sys } fails { Error } {
+    if s.selection is .Some(one) { one.set(clip) } else if !s.is_x11() { s.desktops[0].set_clip(clip) catch { e => fail from_wayland(e) } }
+}
+
+/// Offers a picture that is not here yet.
+pub fn Seat.promise_clip(mut s: Seat) needs { Sys } fails { Error } {
+    if s.selection is .Some(one) { one.promise() } else if !s.is_x11() { s.desktops[0].promise_clip() catch { e => fail from_wayland(e) } }
+}
+
+/// Whether somebody began to wait for the promised picture since the last call. Answer with `set_clip` or
+/// `refuse_clip`.
+pub fn Seat.is_clip_wanted(mut s: Seat) -> bool needs { Sys } {
+    if s.selection is .Some(one) { one.is_wanted() } else { !s.is_x11() && s.desktops[0].is_clip_wanted() }
+}
+
+/// Tells those who wait for the promised picture that it does not come.
+pub fn Seat.refuse_clip(mut s: Seat) needs { Sys } fails { Error } {
+    if s.selection is .Some(one) { one.refuse() } else if !s.is_x11() { s.desktops[0].refuse_clip() catch { e => fail from_wayland(e) } }
+}

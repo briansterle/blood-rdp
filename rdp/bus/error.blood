@@ -1,0 +1,15 @@
+namespace rdp.bus
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Bytes that are no message, or one that is too long.
+    Malformed,
+    /// There is no bus here, or it does not let us in.
+    Unavailable,
+    /// The bus went away.
+    Lost,
+    /// No answer in time.
+    Silent,
+    /// The other program answered with this error.
+    Refused { name: str, text: str },
+}
