@@ -77,7 +77,10 @@ priv fn Line.start_mutter(mut l: Line, session: str, before: Option<rdp.bus.Valu
     let id = l.property(MUTTER, session, MUTTER_SESSION, "SessionId")?
     let cast = l.call_for_text(CAST, CAST_PATH, CAST, "CreateSession", [.options([("remote-desktop-session-id", id)])])?
     // No name stands for the primary monitor.
-    let stream = l.call_for_text(CAST, cast, CAST_SESSION, "RecordMonitor", [.Text(""), .options([("cursor-mode", .U32(POINTER_BESIDE))])])?
+    let stream = l.call_for_text(CAST, cast, CAST_SESSION, "RecordMonitor", [.Text(""), .options([("cursor-mode", .U32(POINTER_BESIDE))])]) catch {
+        // A desktop without a monitor makes one that lasts as long as the session.
+        _ => l.call_for_text(CAST, cast, CAST_SESSION, "RecordVirtual", [.options([("cursor-mode", .U32(POINTER_BESIDE))])])?
+    }
     let place = spot(l.property(CAST, stream, CAST_STREAM, "Parameters")?)
     if before is .Some(old) && old == place { fail .Lost }
     l.route = .Mutter { session: session.clone(), stream: stream.clone() }
