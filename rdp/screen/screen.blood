@@ -4,7 +4,7 @@ namespace rdp.screen
 @repr(transparent)
 priv struct Handle { priv raw: u64 }
 
-pub extern service Sys {
+pub shareable extern service Sys {
     priv fn open(name: [u8]) -> Option<Handle> = "rs_open"
     priv fn close(s: Handle) = "rs_close"
     priv fn fd(s: Handle) -> i32 = "rs_fd"

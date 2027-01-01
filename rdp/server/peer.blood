@@ -337,6 +337,8 @@ pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net,
     }
     rx.consume(at)
     p.link.rx = rx
+    // The answers must not wait for the next reason to wake up.
+    p.link.flush()?
 }
 
 priv fn Peer.slow(mut p: Peer, pdu: [u8], mut events: Vec<rdp.Input>) needs { std.sys.Clock } fails { rdp.link.Error, rdp.Error } {

@@ -18,9 +18,11 @@ Then:
 
     blood build blood_rdp.main -o out/blood-rdp
     blood build blood_rdp_server.main -o out/blood-rdp-server
+    blood build blood_rdp_manager.main -o out/blood-rdp-manager
 
-`blood test` runs the tests. OpenH264 is loaded when a picture starts to move.
-If it is missing, the server sends everything without loss instead.
+`blood test` runs the tests. OpenH264 is loaded when it is first needed. Without
+it the server sends everything without loss, and the client does not offer H.264.
+The manager needs wgpu-native 29 in /usr/local.
 
 
 Client
@@ -33,22 +35,33 @@ one over plain TLS. It remembers the certificate of each server on the first
 connection and refuses to connect if it changes. The certificates are kept in
 ~/.config/blood-rdp/known_hosts.
 
+It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
+progressive), ClearCodec and planar pictures, and plain bitmaps from older
+servers.
+
+blood-rdp-manager is a window with your saved computers. It starts blood-rdp,
+which has to be in the same folder or in PATH, for each one you open.
+
 
 Server
 ------
 
     BLOOD_RDP_PASSWORD=... blood-rdp-server -u NAME [--bind ADDRESS] [--port PORT] [--display :N]
 
-Shares an X11 display. Only NAME may connect. Without -u there is no login, and
-anyone who can reach the port sees the screen and can use it. The server listens
-on 127.0.0.1 unless --bind says otherwise.
+Shares an X11 display with up to 32 clients at a time. They all see and control
+the same screen. Only NAME may connect. Without -u there is no login, and anyone
+who can reach the port sees the screen and can use it. The server listens on
+127.0.0.1 unless --bind says otherwise.
+
+Its certificate and key are made on the first start and kept in
+~/.config/blood-rdp/server.pem. Remove the file to get new ones.
 
 
 Limits
 ------
 
-The server needs X11, serves one client at a time and ends the session when the
-screen changes size. There is no sound, clipboard, or drive and printer sharing.
+The server needs X11 and ends the session when the screen changes size. There is
+no sound, clipboard, or drive and printer sharing.
 
 
 License

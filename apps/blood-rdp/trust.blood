@@ -25,9 +25,11 @@ pub fn read_pins(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.read_text(path)?
 }
 
-/// Records `server`, keeping every earlier pin.
-pub fn add_pin(folder: str, server: str, fingerprint: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let pins = read_pins(folder)?
+/// Records `server` in one write at the end of the file, so that clients starting together lose
+/// none of their pins.
+pub fn add_pin(folder: str, server: str, fingerprint: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
-    std.sys.write_text("$folder/known_hosts", "$pins$server $fingerprint\n")?
+    let file = std.sys.Fs.open("$folder/known_hosts", .Append)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.sys.Fs.write_all(file, std.bytes.of_str("$server $fingerprint\n"))?
 }

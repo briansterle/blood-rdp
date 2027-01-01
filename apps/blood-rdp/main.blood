@@ -73,6 +73,7 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
     let client = connect(args)?
     defer client.close()
     let drawing = std.time.Timer.start()
+    client.drain()?
     while drawing.elapsed_ms() < args.settle_ms { let _ = client.pump_for(std.time.millis(50))? }
     let png = to_png(client.screen.image) catch { _ => fail Stop { message: "cannot encode the picture" } }
     std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }

@@ -4,7 +4,7 @@ namespace rdp.h264
 @repr(transparent)
 priv struct Handle { priv raw: u64 }
 
-pub extern service Sys {
+pub shareable extern service Sys {
     priv fn open(width: u32, height: u32, quantizer: u32, threads: u32) -> Option<Handle> = "rh_open"
     priv fn close(e: Handle) = "rh_close"
     priv fn encode(e: Handle, planes: [u8]) -> i64 = "rh_encode"

@@ -25,34 +25,45 @@ priv fn account(args: Cli) -> Option<Account> needs { std.sys.Env, std.sys.Stdio
     .Some(Account { user: args.user.clone(), hash: rdp.nla.NtHash.of(password) })
 }
 
-/// Serves one client until it leaves.
-priv fn serve(move fd: std.os.Fd, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error } {
+/// Serves the next of the `arrivals` until it leaves.
+priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error, std.tasks.Timeout } {
     if args.demo {
-        let peer = accept(move fd, identity, account, .None)?
+        let peer = accept(arrivals, identity, account, .None)?
         defer peer.close()
         show_demo(mut peer, mut totals)?
         return
     }
     let screen = rdp.screen.Screen.open(args.display) catch {
         e => {
-            std.sys.Net.close_quiet(move fd)
+            if arrivals.try_recv() is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
             fail e
         }
     }
     defer screen.close()
-    let peer = accept(move fd, identity, account, .Some(screen.size()))?
+    let peer = accept(arrivals, identity, account, .Some(screen.size()))?
     defer peer.close()
     share(mut peer, mut screen, mut totals)?
 }
 
-priv fn accept(move fd: std.os.Fd, identity: rdp.tls.Identity, account: Option<Account>, desktop: Option<rdp.Desktop>) -> rdp.server.Peer needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, identity: rdp.tls.Identity, account: Option<Account>, desktop: Option<rdp.Desktop>) -> rdp.server.Peer needs { std.tasks.Tasks, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, std.tasks.Timeout } {
     let options = rdp.ServerOptions { require_nla: account is .Some(_), desktop }
-    let peer = rdp.server.Peer.accept(move fd, identity, options) { user, _ =>
-        match account {
-            .Some(known) if known.user.eq_ignore_ascii_case(user) => .Some(known.hash),
-            _ => .None,
+    // The time may run out just as the login ends. Then the client waits here, to be closed.
+    let admitted: std.sync.Channel<rdp.server.Peer> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move admitted) { move late => late.close() }
+    with_timeout(std.time.seconds(LOGIN_SECONDS)) {
+        let fd = arrivals.recv() catch { _ => fail rdp.link.Error.Closed }
+        let peer = rdp.server.Peer.accept(move fd, identity, options) { user, _ =>
+            match account {
+                .Some(known) if known.user.eq_ignore_ascii_case(user) => .Some(known.hash),
+                _ => .None,
+            }
+        }?
+        match admitted.send(move peer) {
+            .Ok(_) => {}
+            .Err(.Full { item } | .Closed { item }) => item.close(),
         }
-    }?
+    }
+    let peer = admitted.recv() catch { _ => fail rdp.link.Error.Closed }
     let size = peer.session.desktop
     std.sys.Stdio.eprintln("client ${peer.info.user} at ${size.width}x${size.height}")
     peer
@@ -61,40 +72,79 @@ priv fn accept(move fd: std.os.Fd, identity: rdp.tls.Identity, account: Option<A
 /// Says why a client was dropped. The server itself goes on.
 priv fn gave_up(reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("client failed: $reason") }
 
-priv fn run(args: Cli) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { Stop } {
+/// Most clients at a time, counting those that are still logging in.
+const MAX_CLIENTS: u64 = 32
+
+/// How long a client may take to log in. People type their password before they connect.
+const LOGIN_SECONDS: i64 = 15
+
+/// Serves every client that comes, each in a task of its own.
+priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } fails { Stop } {
     let account = account(args)?
-    let identity = rdp.tls.Identity.selfsigned("blood-rdp") catch { e => fail Stop { message: "cannot make a certificate: $e" } }
+    let identity = load_identity()?
     let ip = std.sys.IpAddr.parse(args.bind) catch { _ => fail Stop { message: "--bind must be an IP address" } }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, args.port), std.sys.ListenOptions {}) catch { e => fail Stop { message: "cannot listen: $e" } }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("listening on ${args.bind}:${args.port}")
-    while true {
-        let fd = std.sys.Net.accept(listener) catch { e => fail Stop { message: "cannot accept: $e" } }
-        let totals = Totals {}
-        serve(move fd, args, identity, account, mut totals) catch {
-            rdp.link.Error.Closed => {} // the client left
-            rdp.screen.Error.Unavailable => gave_up("there is no X11 display to share"),
-            rdp.screen.Error.Lost => gave_up("the display is gone"),
-            rdp.screen.Error.Resized => gave_up("the screen changed size, so the client has to connect again"),
-            rdp.link.Error.Network(e) => gave_up("network: $e"),
-            rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
-            rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
-            rdp.nla.Error.Denied(denial) => gave_up("login refused: $denial"),
-            rdp.nla.Error.Intercepted => gave_up("the client saw another certificate"),
-            rdp.nla.Error.Tampered => gave_up("broken login"),
-            rdp.nla.Error.Unsupported => gave_up("the client only offers login methods that are not safe"),
-            rdp.Error.Refused(refusal) => gave_up("turned down: $refusal"),
-            rdp.Error.Truncated { at } => gave_up("PDU cut short at byte $at"),
-            rdp.Error.Malformed { part } => gave_up("broken $part"),
-            rdp.Error.Unsupported { part } => gave_up("unsupported $part"),
+    // A task cannot take a socket along, so it picks it up here.
+    let arrivals: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move arrivals) { move fd => std.sys.Net.close_quiet(move fd) }
+    scope {
+        let serving: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while true {
+            let fd = std.sys.Net.accept(listener) catch {
+                e => {
+                    // Too many open files, say. That may pass, and the others should not suffer.
+                    gave_up("cannot accept: $e")
+                    std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled { .. } => break }
+                    continue
+                }
+            }
+            for _ in 0..serving.len() {
+                let .Some(task) = serving.try_remove(0) else { break }
+                if task.is_finished() { task.join_ok() } else { serving.push_linear(move task) }
+            }
+            if serving.len() >= MAX_CLIENTS {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            match arrivals.send(move fd) {
+                .Ok(_) => {}
+                .Err(.Full { item } | .Closed { item }) => std.sys.Net.close_quiet(move item),
+            }
+            serving.push_linear(fork { attend(arrivals, args, identity, account) })
+            if args.once { break }
         }
-        std.sys.Stdio.eprintln("client left after ${totals.frames} frames, ${totals.bytes} bytes")
-        if args.once { return }
+        serving.drain_with { move task => task.join_ok() }
     }
 }
 
+/// Serves the next of the `arrivals` and reports how that went.
+priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys } {
+    let totals = Totals {}
+    serve(arrivals, args, identity, account, mut totals) catch {
+        rdp.link.Error.Closed => {} // the client left
+        std.tasks.Timeout => gave_up("the login took too long"),
+        rdp.screen.Error.Unavailable => gave_up("there is no X11 display to share"),
+        rdp.screen.Error.Lost => gave_up("the display is gone"),
+        rdp.screen.Error.Resized => gave_up("the screen changed size, so the client has to connect again"),
+        rdp.link.Error.Network(e) => gave_up("network: $e"),
+        rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
+        rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
+        rdp.nla.Error.Denied(denial) => gave_up("login refused: $denial"),
+        rdp.nla.Error.Intercepted => gave_up("the client saw another certificate"),
+        rdp.nla.Error.Tampered => gave_up("broken login"),
+        rdp.nla.Error.Unsupported => gave_up("the client only offers login methods that are not safe"),
+        rdp.Error.Refused(refusal) => gave_up("turned down: $refusal"),
+        rdp.Error.Truncated { at } => gave_up("PDU cut short at byte $at"),
+        rdp.Error.Malformed { part } => gave_up("broken $part"),
+        rdp.Error.Unsupported { part } => gave_up("unsupported $part"),
+    }
+    std.sys.Stdio.eprintln("client left after ${totals.frames} frames, ${totals.bytes} bytes")
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, std.os.Libc } {
+    provide { std.tasks.PoolTasks, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, std.os.Libc } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp-server", "")? } catch { u => return cli.report(u) }
         try {
             run(args)?
