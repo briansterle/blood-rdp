@@ -294,16 +294,22 @@ static BOOL follow_size(RSCapture *c, uint32_t width, uint32_t height) {
 int64_t rs_collect(void *s, uint32_t *rects, size_t n) {
     @autoreleasepool {
         RSCapture *c = of(s);
-        size_t room = n / 4, got = 0;
+        size_t room = n / 4, got = 0, taken = 0;
         char old[64];
         pthread_mutex_lock(&c->lock);
         while (read(c->pipe[0], old, sizeof old) > 0) {}
         c->signaled = NO;
         BOOL lost = c->lost, moved = c->moved_size;
         c->moved_size = NO;
-        for (; got < c->count && got < room; got++) memcpy(rects + got * 4, &c->pending[got], sizeof(area));
-        memmove(c->pending, c->pending + got, (c->count - got) * sizeof(area));
-        c->count -= got;
+        for (; taken < c->count && got < room; taken++) {
+            area a = c->pending[taken];
+            if (a.x >= c->width || a.y >= c->height) continue; /* from before the display got smaller */
+            a.w = MIN(a.w, c->width - a.x);
+            a.h = MIN(a.h, c->height - a.y);
+            memcpy(rects + got++ * 4, &a, sizeof a);
+        }
+        memmove(c->pending, c->pending + taken, (c->count - taken) * sizeof(area));
+        c->count -= taken;
         if (c->count) [c signal];
         pthread_mutex_unlock(&c->lock);
         if (lost) return -1;
