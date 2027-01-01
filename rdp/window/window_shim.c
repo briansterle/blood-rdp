@@ -90,9 +90,9 @@ typedef struct rw_window {
     SDL_AtomicInt other; /* something else to wake for, once, or -1 */
     int orders;          /* where each line asks for the window to come to the front, or -1 */
 #else
-    HANDLE orders_thread;
-    SDL_AtomicInt orders_stop;
-    int obey_orders;
+    bool obeys;              /* whether each line on stdin asks for the window to come to the front */
+    HANDLE reader;           /* the thread that waits for them */
+    struct orders *orders;
 #endif
     char *clip;
     size_t clip_len;
@@ -199,17 +199,35 @@ void rw_watch(rw_window *w, int32_t fd) {
 static void want(rw_window *w, int wants) { (void)w; (void)wants; }
 void rw_watch(rw_window *w, int32_t fd) { (void)w; (void)fd; }
 
-static DWORD WINAPI watch_orders(LPVOID data) {
-    rw_window *w = (rw_window *)data;
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    if (!in || in == INVALID_HANDLE_VALUE) return 0;
-    while (!SDL_GetAtomicInt(&w->orders_stop)) {
-        char text[64];
-        DWORD n = 0;
-        if (!ReadFile(in, text, sizeof text, &n, NULL) || n == 0) break;
-        if (memchr(text, '\n', (size_t)n)) push(w->raise_event);
+/* Apart from the window, which may be gone before its reader is. */
+struct orders { uint32_t event; SDL_AtomicInt stop; };
+
+static DWORD WINAPI read_orders(LPVOID data) {
+    struct orders *o = data;
+    char text[64];
+    DWORD n = 0;
+    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), text, sizeof text, &n, NULL) && n > 0) {
+        if (SDL_GetAtomicInt(&o->stop)) break;
+        if (memchr(text, '\n', n)) push(o->event);
     }
     return 0;
+}
+
+static void begin_orders(rw_window *w) {
+    if (!w->obeys || !(w->orders = calloc(1, sizeof *w->orders))) return;
+    w->orders->event = w->raise_event;
+    w->reader = CreateThread(NULL, 0, read_orders, w->orders, 0, NULL);
+}
+
+static void end_orders(rw_window *w) {
+    if (w->reader) {
+        SDL_SetAtomicInt(&w->orders->stop, 1);
+        CancelSynchronousIo(w->reader);
+        /* If it still reads, it stays behind with what it needs until the program ends. */
+        if (WaitForSingleObject(w->reader, 20) != WAIT_OBJECT_0) w->orders = NULL;
+        CloseHandle(w->reader);
+    }
+    free(w->orders);
 }
 #endif
 
@@ -231,14 +249,7 @@ void rw_close(rw_window *w) {
     }
     for (int i = 0; i < 2; i++) if (w->wake[i] >= 0) close(w->wake[i]);
 #else
-    if (w->orders_thread) {
-        SDL_SetAtomicInt(&w->orders_stop, 1);
-        /* Retry cancel if the thread was between checking orders_stop and entering ReadFile. */
-        do {
-            CancelSynchronousIo(w->orders_thread);
-        } while (WaitForSingleObject(w->orders_thread, 1) == WAIT_TIMEOUT);
-        CloseHandle(w->orders_thread);
-    }
+    end_orders(w);
 #endif
     if (w->cursor) SDL_DestroyCursor(w->cursor);
     for (int i = 0; i < w->pane_count; i++) close_pane(&w->panes[i]);
@@ -499,7 +510,7 @@ static rw_window *alloc_window(const uint8_t *title, size_t n, int32_t fd, int32
     w->wake[0] = w->wake[1] = -1;
 #else
     (void)fd;
-    w->obey_orders = orders >= 0;
+    w->obeys = orders >= 0;
 #endif
     return w;
 }
@@ -519,12 +530,7 @@ static rw_window *finish_window(rw_window *w) {
     w->watcher = SDL_CreateThread(watch, "rdp-socket", w);
     if (!w->watcher) { rw_close(w); return NULL; }
 #else
-    if (w->obey_orders) {
-        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-        if (in && in != INVALID_HANDLE_VALUE) {
-            w->orders_thread = CreateThread(NULL, 0, watch_orders, w, 0, NULL);
-        }
-    }
+    begin_orders(w);
 #endif
     return w;
 }
