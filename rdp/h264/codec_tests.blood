@@ -1,0 +1,43 @@
+namespace rdp.h264
+
+/// A dark picture with a bright square that is somewhere else each time.
+priv fn scene(time: u64) -> rdp.codec.Image {
+    let image = rdp.codec.Image { width: 320, height: 192, pixels: Vec.filled(320 * 192, 0xFF20_3040) }
+    for y in 60..100u64 {
+        for x in 40 + 4 * time..80 + 4 * time { image.pixels[y * 320 + x] = 0xFFE0_C0A0 }
+    }
+    image
+}
+
+priv fn is_close(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8, 16] {
+        let (x, y) = ((a >> shift & 255).to_i32(), (b >> shift & 255).to_i32())
+        if x - y > 12 || y - x > 12 { return false }
+    }
+    true
+}
+
+test "each picture comes back at once, also after the quality has changed" {
+    provide { Sys } {
+        let planes = Planes.new(320, 192)
+        let whole = rdp.codec.Rect { x: 0, y: 0, width: 320, height: 192 }
+        // Not every system has a codec.
+        let encoder = Encoder.open(planes, 24, 2) catch { _ => return }
+        defer encoder.close()
+        let decoder = Decoder.open()?
+        defer decoder.close()
+        let back = rdp.codec.Image.new(320, 192)
+        for time in 0..12u64 {
+            if time == 6 { encoder.set_quantizer(30)? }
+            let sent = scene(time)
+            planes.draw(sent, whole)
+            let data: Vec<u8> = []
+            encoder.encode(planes, mut data)?
+            assert !data.is_empty() && (time == 0 || data.len() < 4000)
+            assert decoder.decode_show(7, data, mut back, [0, 0, 320, 192])?
+            for (x, y) in [(10u64, 10u64), (60 + 4 * time, 80), (300, 180), (30 + 4 * time, 80)] {
+                assert is_close(back.pixels[y * 320 + x], sent.pixels[y * 320 + x])
+            }
+        }
+    }
+}

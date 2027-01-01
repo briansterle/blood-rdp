@@ -1,5 +1,5 @@
-/* H.264 with OpenH264, which is looked up when first needed, so that programs work without it.
- * Trusted native code. */
+/* H.264 with OpenH264, which is looked up when first needed, so that programs work without it. Windows has
+ * an encoder and a decoder of its own for that case. Trusted native code. */
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wels/codec_api.h>
+#include "mf_shim.h"
 
 #if defined(_WIN32)
 typedef HMODULE rh_lib;
@@ -27,9 +28,11 @@ typedef struct rh_encoder {
     void (*destroy)(ISVCEncoder *);
     int width, height;
     SFrameBSInfo info;
+    rh_mf_encoder *system; /* instead of all that is above */
 } rh_encoder;
 
 void rh_close(rh_encoder *e) {
+    if (e->system) rh_mf_encoder_close(e->system);
     if (e->encoder) {
         (*e->encoder)->Uninitialize(e->encoder);
         e->destroy(e->encoder);
@@ -74,6 +77,7 @@ static int start(rh_encoder *e, int quantizer, int threads) {
 
 /* Changes the quality from the next picture on. That needs no new key frame. */
 int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
+    if (e->system) return rh_mf_set_quantizer(e->system, quantizer);
     SEncParamExt p;
     if ((*e->encoder)->GetOption(e->encoder, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, &p) != 0) return -1;
     p.sSpatialLayers[0].iDLayerQp = (int)quantizer;
@@ -97,20 +101,24 @@ static rh_lib open_library(void) {
 #endif
 }
 
-/* NULL if the library is missing or refuses. */
+/* NULL if there is no encoder, or if it refuses. */
 rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads) {
     rh_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->width = (int)width;
     e->height = (int)height;
     e->library = open_library();
-    if (!e->library || start(e, (int)quantizer, (int)threads) != 0) { rh_close(e); return NULL; }
-    return e;
+    if (e->library && start(e, (int)quantizer, (int)threads) == 0) return e;
+    e->system = rh_mf_encoder_open(width, height, quantizer, threads);
+    if (e->system) return e;
+    rh_close(e);
+    return NULL;
 }
 
 /* Encodes one picture: `planes` holds the luma plane, then the two chroma planes at half the size each
  * way. Returns the size of the result, which `rh_take` copies, or -1. */
 int64_t rh_encode(rh_encoder *e, const uint8_t *planes, size_t count) {
+    if (e->system) return rh_mf_encode(e->system, planes, count);
     size_t luma = (size_t)e->width * (size_t)e->height;
     if (count < luma + luma / 2) return -1;
     SSourcePicture picture = {0};
@@ -129,6 +137,7 @@ int64_t rh_encode(rh_encoder *e, const uint8_t *planes, size_t count) {
 
 /* Copies the last result. The layers lie one after another, each with its own start codes. */
 int32_t rh_take(rh_encoder *e, uint8_t *out, size_t count) {
+    if (e->system) return rh_mf_take(e->system, out, count);
     size_t at = 0;
     for (int i = 0; i < e->info.iLayerNum; i++) {
         const SLayerBSInfo *layer = &e->info.sLayerInfo[i];
@@ -144,20 +153,22 @@ int32_t rh_take(rh_encoder *e, uint8_t *out, size_t count) {
 /* Decoders, one for each stream that is open. */
 enum { STREAMS = 16 };
 typedef struct rh_decoders {
-    rh_lib library;
+    rh_lib library; /* or else the decoders are the system's */
     long (*create)(ISVCDecoder **);
     void (*destroy)(ISVCDecoder *);
-    struct { uint32_t id; ISVCDecoder *decoder; } stream[STREAMS];
+    struct { uint32_t id; ISVCDecoder *decoder; rh_mf_decoder *system; } stream[STREAMS];
 } rh_decoders;
 
 static void end_stream(rh_decoders *d, int i) {
+    if (d->stream[i].system) rh_mf_decoder_close(d->stream[i].system);
+    d->stream[i].system = NULL;
     if (!d->stream[i].decoder) return;
     (*d->stream[i].decoder)->Uninitialize(d->stream[i].decoder);
     d->destroy(d->stream[i].decoder);
     d->stream[i].decoder = NULL;
 }
 
-/* NULL if the library is missing. */
+/* NULL if there is no decoder. */
 rh_decoders *rh_decoders_open(void) {
     rh_decoders *d = calloc(1, sizeof *d);
     if (!d) return NULL;
@@ -168,13 +179,16 @@ rh_decoders *rh_decoders_open(void) {
     }
     if (d->create && d->destroy) return d;
     if (d->library) lib_close(d->library);
+    d->library = NULL;
+    rh_mf_decoder *trial = rh_mf_decoder_open();
+    if (trial) { rh_mf_decoder_close(trial); return d; }
     free(d);
     return NULL;
 }
 
 void rh_decoders_close(rh_decoders *d) {
     for (int i = 0; i < STREAMS; i++) end_stream(d, i);
-    lib_close(d->library);
+    if (d->library) lib_close(d->library);
     free(d);
 }
 
@@ -182,13 +196,20 @@ void rh_forget(rh_decoders *d, uint32_t id) {
     for (int i = 0; i < STREAMS; i++) if (d->stream[i].id == id) end_stream(d, i);
 }
 
-static ISVCDecoder *find_stream(rh_decoders *d, uint32_t id) {
+/* The place of stream `id`, which begins if it is new, or -1. */
+static int find_stream(rh_decoders *d, uint32_t id) {
     int spare = -1;
     for (int i = 0; i < STREAMS; i++) {
-        if (!d->stream[i].decoder) spare = i;
-        else if (d->stream[i].id == id) return d->stream[i].decoder;
+        if (!d->stream[i].decoder && !d->stream[i].system) spare = i;
+        else if (d->stream[i].id == id) return i;
     }
-    if (spare < 0 || d->create(&d->stream[spare].decoder) != 0) return NULL;
+    if (spare < 0) return -1;
+    if (!d->library) {
+        d->stream[spare].id = id;
+        d->stream[spare].system = rh_mf_decoder_open();
+        return d->stream[spare].system ? spare : -1;
+    }
+    if (d->create(&d->stream[spare].decoder) != 0) return -1;
     ISVCDecoder *fresh = d->stream[spare].decoder;
     SDecodingParam p = {0};
     p.eEcActiveIdc = ERROR_CON_DISABLE;
@@ -196,9 +217,26 @@ static ISVCDecoder *find_stream(rh_decoders *d, uint32_t id) {
     int quiet = WELS_LOG_QUIET;
     (*fresh)->SetOption(fresh, DECODER_OPTION_TRACE_LEVEL, &quiet);
     d->stream[spare].id = id;
-    if ((*fresh)->Initialize(fresh, &p) == 0) return fresh;
+    if ((*fresh)->Initialize(fresh, &p) == 0) return spare;
     end_stream(d, spare);
-    return NULL;
+    return -1;
+}
+
+/* Returns 1 and the next picture of stream `id`, which stays until the next call, 0 if the stream needs more
+ * data first, or -1 if it is broken. */
+static int32_t next_picture(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, rh_picture *picture) {
+    int at = size > INT32_MAX ? -1 : find_stream(d, id);
+    if (at < 0) return -1;
+    if (d->stream[at].system) return rh_mf_decode(d->stream[at].system, data, size, picture);
+    ISVCDecoder *decoder = d->stream[at].decoder;
+    unsigned char *from[3] = {0};
+    SBufferInfo info = {0};
+    if ((*decoder)->DecodeFrameNoDelay(decoder, data, (int)size, from, &info) != 0) return -1;
+    if (info.iBufferStatus != 1) return 0;
+    const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
+    if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;
+    *picture = (rh_picture){{from[0], from[1], from[2]}, (uint32_t)m->iStride[0], (uint32_t)m->iStride[1], (uint32_t)m->iWidth, (uint32_t)m->iHeight};
+    return 1;
 }
 
 static inline uint32_t clamp_u8(int32_t v) {
@@ -316,18 +354,12 @@ void rh_show_planes(const uint8_t *planes, size_t plane_bytes, uint32_t pw, uint
 int32_t rh_decode_show(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size,
                        uint32_t *pixels, size_t pixel_count, uint32_t img_w, uint32_t img_h,
                        const uint32_t *rects, size_t rect_words) {
-    if (size > INT32_MAX || pixel_count < (size_t)img_w * img_h) return -1;
-    ISVCDecoder *decoder = find_stream(d, id);
-    if (!decoder) return -1;
-    unsigned char *from[3] = {0};
-    SBufferInfo info = {0};
-    if ((*decoder)->DecodeFrameNoDelay(decoder, data, (int)size, from, &info) != 0) return -1;
-    if (info.iBufferStatus != 1) return 0;
-    const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
-    if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;
+    if (pixel_count < (size_t)img_w * img_h) return -1;
+    rh_picture p;
+    int32_t got = next_picture(d, id, data, size, &p);
+    if (got != 1) return got;
     for (size_t i = 0; i + 4 <= rect_words; i += 4) {
-        show_strided(from[0], (size_t)m->iStride[0], from[1], from[2], (size_t)m->iStride[1],
-                     (uint32_t)m->iWidth, (uint32_t)m->iHeight,
+        show_strided(p.plane[0], p.stride, p.plane[1], p.plane[2], p.half_stride, p.width, p.height,
                      pixels, pixel_count, img_w, img_h,
                      rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
     }
@@ -340,21 +372,16 @@ int32_t rh_decode_show(rh_decoders *d, uint32_t id, const uint8_t *data, size_t 
 int32_t rh_decode(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, uint8_t *planes, size_t count,
                   uint32_t width, uint32_t height) {
     size_t luma = (size_t)width * height;
-    if (count < luma + luma / 2 || size > INT32_MAX) return -1;
-    ISVCDecoder *decoder = find_stream(d, id);
-    if (!decoder) return -1;
-    unsigned char *from[3] = {0};
-    SBufferInfo info = {0};
-    if ((*decoder)->DecodeFrameNoDelay(decoder, data, (int)size, from, &info) != 0) return -1;
-    if (info.iBufferStatus != 1) return 0;
-    const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
-    if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;
+    if (count < luma + luma / 2) return -1;
+    rh_picture p;
+    int32_t got = next_picture(d, id, data, size, &p);
+    if (got != 1) return got;
     uint8_t *to = planes;
     for (int plane = 0; plane < 3; plane++) {
         size_t across = plane ? width / 2 : width, down = plane ? height / 2 : height;
-        size_t have_across = (size_t)(plane ? m->iWidth / 2 : m->iWidth), have_down = (size_t)(plane ? m->iHeight / 2 : m->iHeight);
+        size_t have_across = plane ? p.width / 2 : p.width, have_down = plane ? p.height / 2 : p.height;
         size_t line = have_across < across ? have_across : across;
-        for (size_t y = 0; y < down && y < have_down; y++) memcpy(to + y * across, from[plane] + y * (size_t)m->iStride[plane ? 1 : 0], line);
+        for (size_t y = 0; y < down && y < have_down; y++) memcpy(to + y * across, p.plane[plane] + y * (size_t)(plane ? p.half_stride : p.stride), line);
         to += across * down;
     }
     return 1;
