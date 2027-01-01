@@ -27,10 +27,12 @@ runs the tests. The programs need a processor with AVX2, which most have since
 2013. For others, build with BLOOD_CPU=generic.
 
 On a Mac with Apple Silicon, `brew install sdl3 openh264` and `make client` build the
-client. It compiles there but has not been tried yet.
+client. `share/package-macos.sh` wraps the manager and the client in `out/blood-rdp.app`.
+Neither has been tried on macOS yet.
 
 The client also compiles for Windows 10 and 11 on x86-64, but has not been linked or
 tried there yet. Linking needs Visual Studio's C++ tools, SDL3 and OpenH264.
+`share/blood-rdp.wxs` is a per-user WiX v4 installer for all three programs and `SDL3.dll`.
 
 To install from packages on Fedora, Debian or Ubuntu, build them with `make rpm`
 or `make deb` (which use BLOOD_CPU=generic) and install the packages you want:

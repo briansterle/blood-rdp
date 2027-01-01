@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Per-user WiX v4 installer for Blood-RDP (no administrator rights required).
+  Build on Windows with:
+    wix build share/blood-rdp.wxs -d Version=0.1.0 -d BinDir=out -o out/blood-rdp.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Blood-RDP"
+      Manufacturer="Blood-RDP"
+      Version="$(var.Version)"
+      UpgradeCode="8A4E9C21-5B3F-4D72-9F1E-6C8B0A2D4E71"
+      Scope="perUser"
+      InstallerVersion="500"
+      Compressed="yes">
+
+    <SummaryInformation Description="Remote Desktop client, server and manager" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Blood-RDP is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Blood-RDP" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="Binaries" Directory="INSTALLFOLDER">
+      <Component Id="ClientExe" Guid="*">
+        <File Id="blood_rdp.exe" Source="$(var.BinDir)\blood-rdp.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ServerExe" Guid="*">
+        <File Id="blood_rdp_server.exe" Source="$(var.BinDir)\blood-rdp-server.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ManagerExe" Guid="*">
+        <File Id="blood_rdp_manager.exe" Source="$(var.BinDir)\blood-rdp-manager.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="SdlDll" Guid="*">
+        <File Id="SDL3.dll" Source="$(var.BinDir)\SDL3.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="4D6F2A18-7C9E-4B13-A5F0-2E9D1C7B8A34">
+      <Shortcut
+          Id="BloodRdpShortcut"
+          Name="Blood-RDP"
+          Description="Connect to other computers"
+          Target="[INSTALLFOLDER]blood-rdp-manager.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKCU" Key="Software\Blood-RDP" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="RdpFileAssociation" Directory="INSTALLFOLDER" Guid="9C3B7E52-1A4D-4F86-B2C9-7D4E5F6A1B28">
+      <RegistryValue Root="HKCU" Key="Software\Classes\.rdp" Value="BloodRDP.File" Type="string" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File" Value="Remote desktop connection" Type="string" />
+      <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File\DefaultIcon" Value="[INSTALLFOLDER]blood-rdp-manager.exe,0" Type="string" />
+      <RegistryValue Root="HKCU" Key="Software\Classes\BloodRDP.File\shell\open\command" Value="&quot;[INSTALLFOLDER]blood-rdp-manager.exe&quot; &quot;%1&quot;" Type="string" />
+    </Component>
+
+    <Feature Id="Main" Title="Blood-RDP" Level="1">
+      <ComponentGroupRef Id="Binaries" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="RdpFileAssociation" />
+    </Feature>
+  </Package>
+</Wix>
