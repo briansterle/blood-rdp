@@ -37,9 +37,11 @@ struct Pipeline {
     priv size_of_frame: u64
     /// When the client was asked to open the channel.
     priv asked: u64
-    /// Areas to fill with `color`, not yet among the commands.
+    /// Areas to fill with `color`, not yet among the commands, and scratch command payloads.
     priv plain: Vec<rdp.codec.Rect>
     priv color: u32
+    priv point: Vec<u8>
+    priv rects: Vec<u8>
     pace: rdp.graphics.Pace
     h264: bool
 }
@@ -65,6 +67,8 @@ fn Pipeline.start(session: rdp.Session, client: rdp.ClientData, mut tx: Vec<u8>)
         asked: 0
         plain: []
         color: 0
+        point: []
+        rects: []
         pace: rdp.graphics.Pace.new(0)
         h264: false
     }
@@ -118,7 +122,9 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], now: u64, mut tx: Vec<u8>) -> 
 priv fn Pipeline.finish_parts(mut p: Pipeline, now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
     let whole = std.mem.take(mut p.parts)
     p.expected = 0
-    p.reports(whole, now, mut tx)?
+    let fresh = p.reports(whole, now, mut tx)?
+    p.parts = whole
+    fresh
 }
 
 priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u8>) -> bool fails { rdp.Error } {
@@ -202,10 +208,12 @@ fn Pipeline.draw(mut p: Pipeline, codec: rdp.graphics.Codec, area: rdp.codec.Rec
 /// Has the client copy what it already shows to where it is now.
 fn Pipeline.copy_over(mut p: Pipeline, moved: rdp.codec.Move) {
     p.enter()
-    let point: Vec<u8> = []
-    point.push_u16_le(moved.to.x.to_u16())
-    point.push_u16_le(moved.to.y.to_u16())
-    p.push(.Copy { from: SURFACE, to: SURFACE, area: rdp.codec.Rect { y: moved.y, ..moved.to }, points: point })
+    p.point.clear()
+    p.point.push_u16_le(moved.to.x.to_u16())
+    p.point.push_u16_le(moved.to.y.to_u16())
+    let point = std.mem.take(mut p.point)
+    p.push(.Copy { from: SURFACE, to: SURFACE, area: rdp.codec.Rect { x: moved.x, y: moved.y, ..moved.to }, points: point })
+    p.point = point
 }
 
 /// Paints `area` in one color, at the latest with `paint`.
@@ -224,10 +232,12 @@ fn Pipeline.fill(mut p: Pipeline, area: rdp.codec.Rect, color: u32) {
 fn Pipeline.paint(mut p: Pipeline) {
     if p.plain.len() == 0 { return }
     p.enter()
-    let rects: Vec<u8> = []
-    for area in p.plain { rdp.graphics.push_rect(mut rects, area) }
+    p.rects.clear()
+    for area in p.plain { rdp.graphics.push_rect(mut p.rects, area) }
     p.plain.clear()
+    let rects = std.mem.take(mut p.rects)
     p.push(.Fill { surface: SURFACE, color: p.color, rects })
+    p.rects = rects
 }
 
 /// Shows what was drawn since the last frame.

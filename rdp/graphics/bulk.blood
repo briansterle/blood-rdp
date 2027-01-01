@@ -153,7 +153,14 @@ priv fn Bulk.repeat(b: Bulk, distance: u64, count: u64, start: u64, mut out: Vec
     let made = out.len() - start
     if distance > made + b.filled || made + count > SEGMENT { fail rdp.Error.Malformed { part: .Channel } }
     let older = if distance > made { std.num.min(distance - made, count) } else { 0 }
-    for i in 0..older { out.push_byte(b.history[(b.at + HISTORY - (distance - made) + i) % HISTORY]) }
+    if older > 0 {
+        let pos = (b.at + HISTORY - (distance - made)) % HISTORY
+        for _ in 0..older {
+            out.push_byte(b.history[pos])
+            pos += 1
+            if pos == HISTORY { pos = 0 }
+        }
+    }
     for _ in older..count { out.push_byte(out[out.len() - distance]) }
 }
 

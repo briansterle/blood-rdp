@@ -2,15 +2,16 @@
 /// the one above, then run-length coded ([MS-RDPEGDI] 2.2.2.5.1, 3.1.9).
 namespace rdp.codec
 
-/// Scratch planes, kept between bitmaps so steady-state decoding does not allocate.
-pub struct Planar { priv planes: Vec<u8> }
+/// Scratch planes, kept between bitmaps so steady-state decoding and encoding do not allocate.
+pub struct Planar { priv planes: Vec<u8>, priv row: Vec<u8> }
 
-pub fn Planar.new() -> Planar { Planar { planes: [] } }
+pub fn Planar.new() -> Planar { Planar { planes: [], row: [] } }
 
 @derive(Copy, Eq, Show)
 pub enum RowOrder { TopDown, BottomUp }
 
 /// Decodes one run-length coded plane into `plane` and returns where the next one starts.
+@overflow(wrap)
 priv fn decode_plane(src: [u8], from: u64, width: u64, mut plane: [u8]) -> u64 fails { Error } {
     let at = from
     let row: u64 = 0
@@ -58,6 +59,7 @@ priv fn decode_plane(src: [u8], from: u64, width: u64, mut plane: [u8]) -> u64 f
 
 priv fn clamp_byte(v: i32) -> u32 { std.num.clamp(v, 0, 255).to_u32() }
 
+@overflow(wrap)
 pub fn Planar.decode(mut p: Planar, src: [u8], width: u64, height: u64, order: RowOrder, mut image: Image) fails { Error } {
     if src.len() == 0 { fail Error.Malformed }
     let header = src[0]
@@ -114,39 +116,53 @@ pub fn Planar.decode(mut p: Planar, src: [u8], width: u64, height: u64, order: R
     }
 }
 
-/// Codes one plane's rows. `plane` holds `width`-byte rows in wire order.
-priv fn encode_plane(plane: [u8], width: u64, mut out: Vec<u8>) {
+/// Codes one plane's rows using `scratch` to hold the zigzag-coded row once.
+/// `plane` holds `width`-byte rows in wire order.
+@overflow(wrap)
+priv fn encode_plane(plane: [u8], width: u64, mut scratch: [u8], mut out: Vec<u8>) requires width > 0 {
     let row: u64 = 0
     while row < plane.len() {
+        let cur = plane[row..row + width]
+        if row == 0 {
+            scratch.copy_from(cur)
+        } else {
+            let prev = plane[row - width..row]
+            for x in 0..width {
+                let difference = cur[x].wrapping_sub(prev[x])
+                scratch[x] = if difference >= 0x80 { ((255 - difference) << 1) | 1 } else { difference << 1 }
+            }
+        }
         let x: u64 = 0
         let previous: u8 = 0
         while x < width {
-            // Gather literals until a run of at least 3 repeats the last literal.
-            let from = x
-            let run: u64 = 0
-            let value = previous
-            while x < width && x - from < 15 {
-                value = coded_at(plane, row, x, width)
-                x += 1
-                run = run_at(plane, row, x, width, value)
-                if run >= 3 { break }
-                run = 0
-            }
-            // A run may also carry on from before this segment.
-            let lead = run_at(plane, row, from, width, previous)
+            // Check for a run continuing from the previous value first.
+            let lead: u64 = 0
+            while x + lead < width && scratch[x + lead] == previous { lead += 1 }
             if lead >= 3 {
                 let length = std.num.min(lead, 47)
                 push_run(mut out, length)
-                x = from + length
+                x += length
                 continue
+            }
+            // Gather literals until a run of at least 3 repeats the last literal.
+            let from = x
+            let run: u64 = 0
+            while x < width && x - from < 15 {
+                let value = scratch[x]
+                x += 1
+                let count: u64 = 0
+                while x + count < width && scratch[x + count] == value { count += 1 }
+                if count >= 3 {
+                    run = count
+                    break
+                }
             }
             let literal = x - from
             let inline_run = std.num.min(run, 15)
-            if inline_run < 3 { inline_run = 0 }
             out.push_byte(((literal << 4) | inline_run).to_u8())
-            for i in from..from + literal { out.push_byte(coded_at(plane, row, i, width)) }
-            previous = coded_at(plane, row, from + literal - 1, width)
-            x = from + literal + inline_run
+            out.push_bytes(scratch[from..from + literal])
+            previous = scratch[from + literal - 1]
+            x += inline_run
         }
         row += width
     }
@@ -156,39 +172,34 @@ priv fn push_run(mut out: Vec<u8>, length: u64) requires length >= 3 && length <
     out.push_byte((if length < 16 { length } else if length < 32 { ((length - 16) << 4) | 1 } else { ((length - 32) << 4) | 2 }).to_u8())
 }
 
-@inline
-priv fn coded_at(plane: [u8], row: u64, x: u64, width: u64) -> u8 {
-    let value = plane[row + x]
-    if row == 0 { return value }
-    let difference = value.wrapping_sub(plane[row + x - width])
-    if difference >= 0x80 { ((255 - difference) << 1) | 1 } else { difference << 1 }
-}
-
-@inline
-priv fn run_at(plane: [u8], row: u64, from: u64, width: u64, value: u8) -> u64 {
-    let x = from
-    while x < width && coded_at(plane, row, x, width) == value { x += 1 }
-    x - from
-}
-
 /// Appends `area` of `image` as a planar bitmap without alpha or color loss.
+@overflow(wrap)
 pub fn Planar.encode(mut p: Planar, image: Image, area: Rect, order: RowOrder, mut out: Vec<u8>) {
+    if area.is_empty() {
+        out.push_byte(0x30)
+        return
+    }
     let size = area.width * area.height
     if p.planes.len() < 3 * size { p.planes.resize_u8(3 * size, 0) }
+    if p.row.len() < area.width { p.row.resize_u8(area.width, 0) }
+    let img = image.pixels.view_of()
     for y in 0..area.height {
         let line = match order {
             .TopDown => y,
             .BottomUp => area.height - 1 - y,
         }
         let from = (area.y + line) * image.width + area.x
-        let pixels = image.pixels.view_of()[from..from + area.width]
-        for plane in 0..3u64 {
-            let shift = (16 - 8 * plane).to_u32()
-            let to = plane * size + y * area.width
-            let row = p.planes.slice_mut(to, to + area.width)
-            for x in 0..area.width { row[x] = ((pixels[x] >> shift) & 0xFF).to_u8() }
+        let row_base = y * area.width
+        // Extract all three planes in one pass over the source row.
+        for x in 0..area.width {
+            let pixel = img[from + x]
+            p.planes[row_base + x] = ((pixel >> 16) & 0xFF).to_u8()
+            p.planes[size + row_base + x] = ((pixel >> 8) & 0xFF).to_u8()
+            p.planes[2 * size + row_base + x] = (pixel & 0xFF).to_u8()
         }
     }
+    out.reserve(1 + 3 * size + (3 * size) / 15 + 16)
     out.push_byte(0x30)
-    for plane in 0..3u64 { encode_plane(p.planes.view_of()[plane * size..(plane + 1) * size], area.width, mut out) }
+    let scratch = p.row.slice_mut(0, area.width)
+    for plane in 0..3u64 { encode_plane(p.planes.view_of()[plane * size..(plane + 1) * size], area.width, mut scratch, mut out) }
 }

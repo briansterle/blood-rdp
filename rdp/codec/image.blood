@@ -61,15 +61,55 @@ pub fn Image.blit(mut image: Image, to: Rect, source: Image) -> Rect {
     area
 }
 
-/// A copy of `area`, as far as it lies inside `image`.
-pub fn Image.cut(image: Image, area: Rect) -> Image {
+/// Copies `area` into `out`, reusing its allocation where it can.
+pub fn Image.cut_into(image: Image, area: Rect, mut out: Image) {
     let r = image.clip(area)
-    let copy = Image.new(r.width, r.height)
+    out.reset(r.width, r.height)
     for y in 0..r.height {
-        let line = copy.pixels.slice_mut(y * r.width, (y + 1) * r.width)
+        let line = out.pixels.slice_mut(y * r.width, (y + 1) * r.width)
         let from = (r.y + y) * image.width + r.x
         line.copy_from(image.pixels.view_of()[from..from + r.width])
     }
+}
+
+/// Copies `area` of `source` to `(dx, dy)` in `image`, clipped to both. Returns what changed.
+pub fn Image.blit_from(mut image: Image, dx: u64, dy: u64, source: Image, area: Rect) -> Rect {
+    let src = source.clip(area)
+    let dst = image.clip(Rect { x: dx, y: dy, width: src.width, height: src.height })
+    for row in 0..dst.height {
+        let at = (dst.y + row) * image.width + dst.x
+        let from = (src.y + row) * source.width + src.x
+        let line = image.pixels.slice_mut(at, at + dst.width)
+        line.copy_from(source.pixels.view_of()[from..from + dst.width])
+    }
+    dst
+}
+
+/// Copies `area` of the image itself to `(dx, dy)` using `line` as a row buffer. Returns what changed.
+pub fn Image.copy_within(mut image: Image, area: Rect, dx: u64, dy: u64, mut line: Vec<u32>) -> Rect {
+    let src = image.clip(area)
+    let dst = image.clip(Rect { x: dx, y: dy, width: src.width, height: src.height })
+    if dst.is_empty() || (src.x == dst.x && src.y == dst.y) { return Rect { x: dst.x, y: dst.y, width: 0, height: 0 } }
+    if line.len() < dst.width {
+        line.reserve(dst.width - line.len())
+        while line.len() < dst.width { line.push(0) }
+    }
+    for i in 0..dst.height {
+        // Rows that are still to be read must not be written first.
+        let row = if src.y >= dst.y { i } else { dst.height - 1 - i }
+        let held = line.slice_mut(0, dst.width)
+        held.copy_from(image.row(src.x, src.y + row, dst.width))
+        let at = (dst.y + row) * image.width + dst.x
+        let target = image.pixels.slice_mut(at, at + dst.width)
+        target.copy_from(line[0..dst.width])
+    }
+    dst
+}
+
+/// A copy of `area`, as far as it lies inside `image`.
+pub fn Image.cut(image: Image, area: Rect) -> Image {
+    let copy = Image.new(0, 0)
+    image.cut_into(area, mut copy)
     copy
 }
 
@@ -92,19 +132,16 @@ pub fn Image.match_area(mut image: Image, area: Rect, source: Image) {
     }
 }
 
-/// Copies what moved within `image` to where it is now.
-pub fn Image.shift(mut image: Image, moved: Move) requires moved.to.x + moved.to.width <= image.width && moved.to.y + moved.to.height <= image.height && moved.y + moved.to.height <= image.height {
+/// Copies what moved within `image` to where it is now, reusing `line`.
+pub fn Image.shift_with(mut image: Image, moved: Move, mut line: Vec<u32>) requires moved.to.x + moved.to.width <= image.width && moved.to.y + moved.to.height <= image.height && moved.x + moved.to.width <= image.width && moved.y + moved.to.height <= image.height {
     let to = moved.to
-    let line: Vec<u32> = Vec.filled(to.width, 0)
-    for i in 0..to.height {
-        // Rows that are still to be read must not be written first.
-        let row = if moved.y > to.y { i } else { to.height - 1 - i }
-        let held = line.slice_mut(0, to.width)
-        held.copy_from(image.row(to.x, moved.y + row, to.width))
-        let at = (to.y + row) * image.width + to.x
-        let target = image.pixels.slice_mut(at, at + to.width)
-        target.copy_from(line)
-    }
+    let _ = image.copy_within(Rect { x: moved.x, y: moved.y, width: to.width, height: to.height }, to.x, to.y, mut line)
+}
+
+/// Copies what moved within `image` to where it is now.
+pub fn Image.shift(mut image: Image, moved: Move) requires moved.to.x + moved.to.width <= image.width && moved.to.y + moved.to.height <= image.height && moved.x + moved.to.width <= image.width && moved.y + moved.to.height <= image.height {
+    let line: Vec<u32> = []
+    image.shift_with(moved, mut line)
 }
 
 /// `width` pixels of row `y`, from `x` on.

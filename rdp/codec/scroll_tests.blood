@@ -100,3 +100,36 @@ test "an area of one color is recognized" {
     assert image.plain(whole(image)) == .None
     assert image.plain(Rect { x: 0, y: 0, width: 20, height: 19 }) == .Some(OPAQUE)
 }
+
+test "a dragged window moving diagonally or sideways is copied" {
+    for (shift_x, shift_y) in [(17i64, 9i64), (-23i64, -11i64), (31i64, 0i64), (-19i64, 0i64), (0i64, 25i64)] {
+        let old = Image.new(640, 480)
+        let win = page(240, 180, 7)
+        let ox: i64 = 150
+        let oy: i64 = 120
+        let _ = old.blit(Rect { x: ox.to_u64(), y: oy.to_u64(), width: 240, height: 180 }, win)
+        let new = Image.new(640, 480)
+        let _ = new.blit(Rect { x: (ox + shift_x).to_u64(), y: (oy + shift_y).to_u64(), width: 240, height: 180 }, win)
+        let t = showing(old)
+        let sent = follow(mut old, mut t, new) { _ => false }
+        assert old.pixels == new.pixels
+        // Most of the 240x180 window interior must be copied rather than resent.
+        assert sent < 240 * 180 * 3 / 4
+    }
+}
+
+test "diagonal copies never borrow from rough source tiles" {
+    let old = page(640, 480, 3)
+    let win = page(220, 160, 9)
+    let _ = old.blit(Rect { x: 100, y: 100, width: 220, height: 160 }, win)
+    let new = page(640, 480, 3)
+    let _ = new.blit(Rect { x: 127, y: 113, width: 220, height: 160 }, win)
+    let t = showing(old)
+    t.mark(whole(new))
+    let moves = t.scroll(new, whole(new)) { source => source.x / 64 == 2 && source.y / 64 == 2 }
+    assert moves.len() > 0
+    for m in moves {
+        let hits_rough = m.x < 192 && m.x + m.to.width > 128 && m.y < 192 && m.y + m.to.height > 128
+        assert !hits_rough
+    }
+}

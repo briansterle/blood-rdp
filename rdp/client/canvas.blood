@@ -25,7 +25,9 @@ linear struct Canvas {
     priv clear: rdp.codec.Clear
     priv remotefx: rdp.codec.RemoteFx
     priv tile: rdp.codec.Image
-    priv planes: rdp.h264.Planes
+    priv copy_buf: rdp.codec.Image
+    priv copy_line: Vec<u32>
+    priv video_rects: Vec<u32>
     priv video: Option<rdp.h264.Decoder>
 }
 
@@ -43,7 +45,9 @@ fn Canvas.open() -> Canvas needs { rdp.h264.Sys } {
         clear: rdp.codec.Clear.new()
         remotefx: rdp.codec.RemoteFx.new()
         tile: rdp.codec.Image.new(0, 0)
-        planes: rdp.h264.Planes.new(0, 0)
+        copy_buf: rdp.codec.Image.new(0, 0)
+        copy_line: []
+        video_rects: []
         video
     }
 }
@@ -107,8 +111,21 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
             }
         }
         .Copy { from, to, area, points } => {
-            let source = c.surfaces[c.find(from)?].image.cut(area)
-            c.stamp(c.find(to)?, source, rdp.graphics.read_points(points)?)
+            if from == to && points.len() == 4 {
+                let r = rdp.Reader.new(points)
+                let dx = r.u16_le()?.to_u64()
+                let dy = r.u16_le()?.to_u64()
+                let i = c.find(from)?
+                let line = std.mem.take(mut c.copy_line)
+                let painted = c.surfaces[i].image.copy_within(area, dx, dy, mut line)
+                c.copy_line = line
+                c.changed(i, painted)
+            } else {
+                let buf = std.mem.replace(mut c.copy_buf, rdp.codec.Image.new(0, 0))
+                c.surfaces[c.find(from)?].image.cut_into(area, mut buf)
+                c.stamp(c.find(to)?, buf, rdp.graphics.read_points(points)?)
+                c.copy_buf = buf
+            }
         }
         .Keep { surface, slot, area } => {
             if slot > MAX_SLOTS { fail rdp.codec.Error.Malformed }
@@ -168,8 +185,10 @@ priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.
         .Clear => {
             // What the data leaves out stays as it is.
             if c.surfaces[i].image.clip(area) != area { fail rdp.codec.Error.Malformed }
-            c.tile = c.surfaces[i].image.cut(area)
-            c.clear.decode(data, mut c.tile)?
+            let tile = std.mem.replace(mut c.tile, rdp.codec.Image.new(0, 0))
+            c.surfaces[i].image.cut_into(area, mut tile)
+            c.clear.decode(data, mut tile)?
+            c.tile = tile
         }
         .RemoteFx => {
             let painted = c.remotefx.draw(data, mut c.surfaces[i].image, area.x, area.y)?
@@ -184,15 +203,20 @@ priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.
 
 priv fn Canvas.draw_video(mut c: Canvas, i: u64, data: [u8]) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     let (areas, stream) = rdp.graphics.read_h264_areas(data)?
-    let (width, height) = (c.surfaces[i].image.width, c.surfaces[i].image.height)
-    if (c.planes.width, c.planes.height) != ((width + 15) / 16 * 16, (height + 15) / 16 * 16) { c.planes = rdp.h264.Planes.new(width, height) }
     let id = c.surfaces[i].id.to_u32()
     let .Some(decoder) = c.video else { fail rdp.codec.Error.Unsupported }
-    let complete = decoder.decode(id, stream, mut c.planes) catch { _ => fail rdp.codec.Error.Malformed }
+    c.video_rects.clear()
+    for area in areas {
+        let r = c.surfaces[i].image.clip(area)
+        c.video_rects.push(r.x.to_u32())
+        c.video_rects.push(r.y.to_u32())
+        c.video_rects.push(r.width.to_u32())
+        c.video_rects.push(r.height.to_u32())
+    }
+    let complete = decoder.decode_show(id, stream, mut c.surfaces[i].image, c.video_rects) catch { _ => fail rdp.codec.Error.Malformed }
     if !complete { return }
     for area in areas {
         let r = c.surfaces[i].image.clip(area)
-        c.planes.show(mut c.surfaces[i].image, r)
         c.changed(i, r)
     }
 }

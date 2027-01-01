@@ -27,13 +27,14 @@ pub struct Tracker {
     priv at: u64
     priv open: u64
     priv matcher: Matcher
+    priv line: Vec<u32>
 }
 
 /// Tracks a picture of this size, of which the peer has nothing yet.
 pub fn Tracker.new(width: u64, height: u64) -> Tracker {
     let columns = (width + TILE - 1) / TILE
     let count = columns * ((height + TILE - 1) / TILE)
-    Tracker { shown: Image.new(width, height), states: Vec.filled(count, .Missing), columns, at: 0, open: count, matcher: Matcher.new() }
+    Tracker { shown: Image.new(width, height), states: Vec.filled(count, .Missing), columns, at: 0, open: count, matcher: Matcher.new(), line: [] }
 }
 
 /// Forgets what the peer has, so everything is sent again.
@@ -103,7 +104,7 @@ pub fn Tracker.scroll(mut t: Tracker, image: Image, area: Rect, is_rough: Rect -
     let moves = matcher.moves(t.shown, image, t.shown.clip(area)) { source => t.states[t.index(source)] != .Missing && !is_rough(source) }
     t.matcher = matcher
     for move_ in moves {
-        t.shown.shift(move_)
+        t.shown.shift_with(move_, mut t.line)
         t.mark(move_.to)
     }
     moves
@@ -135,6 +136,7 @@ pub fn Tracker.next(mut t: Tracker, image: Image, mut limit: u64) -> Option<Rect
 }
 
 /// The smallest part of `tile` that holds every difference. Both images have the same size.
+@overflow(wrap)
 priv fn difference(a: Image, b: Image, tile: Rect) -> Rect {
     let (left, right) = (tile.width, 0u64)
     let (top, bottom) = (tile.height, 0u64)
@@ -144,7 +146,14 @@ priv fn difference(a: Image, b: Image, tile: Rect) -> Rect {
         top = std.num.min(top, y)
         bottom = y + 1
         for x in 0..left { if old[x] != new[x] { left = x; break } }
-        for x in right..tile.width { if old[x] != new[x] { right = x + 1 } }
+        let x = tile.width
+        while x > right {
+            x -= 1
+            if old[x] != new[x] {
+                right = x + 1
+                break
+            }
+        }
     }
     if bottom == 0 { return Rect { width: 0, height: 0, ..tile } }
     Rect { x: tile.x + left, y: tile.y + top, width: right - left, height: bottom - top }

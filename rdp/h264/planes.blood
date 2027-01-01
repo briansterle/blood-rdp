@@ -19,63 +19,13 @@ pub fn Planes.new(width: u64, height: u64) -> Planes {
     Planes { width: w, height: h, bytes }
 }
 
-priv fn red(p: u32) -> i32 { (p >> 16 & 255).to_i32() }
-priv fn green(p: u32) -> i32 { (p >> 8 & 255).to_i32() }
-priv fn blue(p: u32) -> i32 { (p & 255).to_i32() }
-
 /// Draws `area` of `image` at the same place. It must start at even coordinates. Uses the conversion that clients
 /// undo: BT.709 over the full range ([MS-RDPEGFX] 3.3.8.3.1).
-pub fn Planes.draw(mut p: Planes, image: rdp.codec.Image, area: rdp.codec.Rect) requires area.x % 2 == 0 && area.y % 2 == 0 && area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
-    let pixels = image.pixels.view_of()
-    for y in area.y..area.y + area.height {
-        let from = pixels[y * image.width + area.x..y * image.width + area.x + area.width]
-        let to = p.bytes.slice_mut(y * p.width + area.x, y * p.width + area.x + area.width)
-        for x in 0..from.len() {
-            let c = from[x]
-            to[x] = ((54 * red(c) + 183 * green(c) + 18 * blue(c)) >> 8).to_u8()
-        }
-    }
-    let luma = p.width * p.height
-    let half = p.width / 2
-    let columns = (area.width + 1) / 2
-    for row in 0..(area.height + 1) / 2 {
-        let y = area.y + row * 2
-        let below = std.num.min(y + 1, image.height - 1)
-        let first = pixels[y * image.width + area.x..y * image.width + area.x + area.width]
-        let second = pixels[below * image.width + area.x..below * image.width + area.x + area.width]
-        let at = luma + (y / 2) * half + area.x / 2
-        for column in 0..columns {
-            let x = column * 2
-            let right = std.num.min(x + 1, area.width - 1)
-            let (a, b, c, d) = (first[x], first[right], second[x], second[right])
-            let r = (red(a) + red(b) + red(c) + red(d)) / 4
-            let g = (green(a) + green(b) + green(c) + green(d)) / 4
-            let l = (blue(a) + blue(b) + blue(c) + blue(d)) / 4
-            p.bytes[at + column] = (((-29 * r - 99 * g + 128 * l) >> 8) + 128).to_u8()
-            p.bytes[at + luma / 4 + column] = (((128 * r - 116 * g - 12 * l) >> 8) + 128).to_u8()
-        }
-    }
+pub fn Planes.draw(mut p: Planes, image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } requires area.x % 2 == 0 && area.y % 2 == 0 && area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
+    Sys.draw_planes(mut p.bytes.slice_mut(0, p.bytes.len()), p.width.to_u32(), p.height.to_u32(), image.pixels, image.width.to_u32(), image.height.to_u32(), area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())
 }
 
-priv fn channel(v: i32) -> u32 { std.num.clamp(v >> 8, 0, 255).to_u32() }
-
 /// Draws `area` on `image`, at the same place: the reverse of `draw`.
-pub fn Planes.show(p: Planes, mut image: rdp.codec.Image, area: rdp.codec.Rect) requires area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
-    let bytes = p.bytes.view_of()
-    let half = p.width / 2
-    let blueness = p.width * p.height
-    let redness = blueness + blueness / 4
-    for y in area.y..area.y + area.height {
-        let luma = bytes[y * p.width..(y + 1) * p.width]
-        let u = bytes[blueness + y / 2 * half..blueness + (y / 2 + 1) * half]
-        let v = bytes[redness + y / 2 * half..redness + (y / 2 + 1) * half]
-        let to = image.pixels.slice_mut(y * image.width + area.x, y * image.width + area.x + area.width)
-        for i in 0..area.width {
-            let x = area.x + i
-            let l = luma[x].to_i32() * 256
-            let b = u[x / 2].to_i32() - 128
-            let r = v[x / 2].to_i32() - 128
-            to[i] = rdp.codec.OPAQUE | (channel(l + 403 * r) << 16) | (channel(l - 48 * b - 120 * r) << 8) | channel(l + 475 * b)
-        }
-    }
+pub fn Planes.show(p: Planes, mut image: rdp.codec.Image, area: rdp.codec.Rect) needs { Sys } requires area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
+    Sys.show_planes(p.bytes, p.width.to_u32(), p.height.to_u32(), mut image.pixels.slice_mut(0, image.pixels.len()), image.width.to_u32(), image.height.to_u32(), area.x.to_u32(), area.y.to_u32(), area.width.to_u32(), area.height.to_u32())
 }

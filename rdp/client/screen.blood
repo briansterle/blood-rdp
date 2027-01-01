@@ -35,7 +35,7 @@ fn Screen.place(mut s: Screen, source: rdp.codec.Image, area: rdp.codec.Rect, x:
         s.damage = s.damage.union(s.image.clip(area))
         return
     }
-    let changed = s.image.blit(rdp.codec.Rect { x: x + area.x, y: y + area.y, width: area.width, height: area.height }, source.cut(area))
+    let changed = s.image.blit_from(x + area.x, y + area.y, source, area)
     s.damage = s.damage.union(changed)
 }
 

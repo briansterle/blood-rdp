@@ -24,3 +24,13 @@ pub fn Decoder.decode(d: Decoder, stream: u32, data: [u8], mut planes: Planes) -
         _ => fail .Failed,
     }
 }
+
+/// Decodes directly into `image` for the packed `(x, y, w, h)` entries in `rects`, skipping
+/// an intermediate full-frame plane copy. Returns whether a picture was drawn.
+pub fn Decoder.decode_show(d: Decoder, stream: u32, data: [u8], mut image: rdp.codec.Image, rects: [u32]) -> bool needs { Sys } fails { Error } {
+    match Sys.decode_show(d.handle, stream, data, mut image.pixels.slice_mut(0, image.pixels.len()), image.width.to_u32(), image.height.to_u32(), rects) {
+        1 => true,
+        0 => false,
+        _ => fail .Failed,
+    }
+}
