@@ -60,3 +60,34 @@ pub fn Image.blit(mut image: Image, to: Rect, source: Image) -> Rect {
     }
     area
 }
+
+/// A copy of `area`, as far as it lies inside `image`.
+pub fn Image.cut(image: Image, area: Rect) -> Image {
+    let r = image.clip(area)
+    let copy = Image.new(r.width, r.height)
+    for y in 0..r.height {
+        let line = copy.pixels.slice_mut(y * r.width, (y + 1) * r.width)
+        let from = (r.y + y) * image.width + r.x
+        line.copy_from(image.pixels.view_of()[from..from + r.width])
+    }
+    copy
+}
+
+/// Paints `area` in one color. Returns what changed.
+pub fn Image.fill(mut image: Image, area: Rect, color: u32) -> Rect {
+    let r = image.clip(area)
+    for y in r.y..r.y + r.height {
+        let line = image.pixels.slice_mut(y * image.width + r.x, y * image.width + r.x + r.width)
+        for i in 0..line.len() { line[i] = color }
+    }
+    r
+}
+
+/// Copies `area` of `source` to the same place, clipped to both images.
+pub fn Image.match_area(mut image: Image, area: Rect, source: Image) {
+    let r = image.clip(source.clip(area))
+    for y in r.y..r.y + r.height {
+        let line = image.pixels.slice_mut(y * image.width + r.x, y * image.width + r.x + r.width)
+        line.copy_from(source.pixels.view_of()[y * source.width + r.x..y * source.width + r.x + r.width])
+    }
+}

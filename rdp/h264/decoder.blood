@@ -1,0 +1,26 @@
+namespace rdp.h264
+
+/// Decodes any number of streams, each known by a number.
+pub linear struct Decoder { priv handle: Handle }
+
+pub fn Decoder.open() -> Decoder needs { Sys } fails { Error } {
+    let .Some(handle) = Sys.open_decoders() else { fail .Unavailable }
+    Decoder { handle }
+}
+
+pub fn Decoder.close(move d: Decoder) needs { Sys } {
+    let Decoder { handle } = move d
+    Sys.close_decoders(handle)
+}
+
+/// Ends a stream. Its number can be used for a new one.
+pub fn Decoder.forget(d: Decoder, stream: u32) needs { Sys } { Sys.forget(d.handle, stream) }
+
+/// Decodes the next part of `stream` into `planes`. Returns whether that made a picture.
+pub fn Decoder.decode(d: Decoder, stream: u32, data: [u8], mut planes: Planes) -> bool needs { Sys } fails { Error } {
+    match Sys.decode(d.handle, stream, data, mut planes.bytes.slice_mut(0, planes.bytes.len()), planes.width.to_u32(), planes.height.to_u32()) {
+        1 => true,
+        0 => false,
+        _ => fail .Failed,
+    }
+}

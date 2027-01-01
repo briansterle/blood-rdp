@@ -1,0 +1,171 @@
+/// Bulk decompression for the graphics channel ([MS-RDPEGFX] 2.2.5, 3.1.9.1).
+namespace rdp.graphics
+
+const HISTORY: u64 = 2_500_000
+/// Most bytes one segment yields.
+const SEGMENT: u64 = 65_535
+/// Most bytes one message yields: two whole pictures of an 8K display.
+const MAX_YIELD: u64 = 1 << 28
+
+const COMPRESSED: u8 = 0x20
+
+/// What a code word of up to nine bits stands for.
+@derive(Copy, Eq)
+priv struct Token {
+    /// Bits in the code word; zero if there is no such word.
+    bits: u32 = 0
+    /// Bits that follow and are added to `base`.
+    extra: u32 = 0
+    base: u32 = 0
+    /// A distance to copy from, not a byte.
+    is_match: bool = false
+}
+
+/// The code words as (length, value, extra bits, base), first distances, then bytes.
+const DISTANCES: [(u32, u32, u32, u32); 15] = [
+    (5, 17, 5, 0), (5, 18, 7, 32), (5, 19, 9, 160), (5, 20, 10, 672), (5, 21, 12, 1696), (6, 44, 14, 5792),
+    (6, 45, 15, 22176), (7, 92, 18, 54944), (7, 93, 20, 317_088), (8, 188, 20, 1_365_664), (8, 189, 21, 2_414_240),
+    (9, 380, 22, 4_511_392), (9, 381, 23, 8_705_696), (9, 382, 24, 17_094_304), (9, 383, 24, 33_871_520),
+]
+const BYTES: [(u32, u32, u32, u32); 26] = [
+    (1, 0, 8, 0), (5, 24, 0, 0x00), (5, 25, 0, 0x01), (6, 52, 0, 0x02), (6, 53, 0, 0x03), (6, 54, 0, 0xFF),
+    (7, 110, 0, 0x04), (7, 111, 0, 0x05), (7, 112, 0, 0x06), (7, 113, 0, 0x07), (7, 114, 0, 0x08), (7, 115, 0, 0x09),
+    (7, 116, 0, 0x0A), (7, 117, 0, 0x0B), (7, 118, 0, 0x3A), (7, 119, 0, 0x3B), (7, 120, 0, 0x3C), (7, 121, 0, 0x3D),
+    (7, 122, 0, 0x3E), (7, 123, 0, 0x3F), (7, 124, 0, 0x40), (7, 125, 0, 0x80), (8, 252, 0, 0x0C), (8, 253, 0, 0x38),
+    (8, 254, 0, 0x39), (8, 255, 0, 0x66),
+]
+
+/// Takes messages out of their segments. Each may refer back to what came before it.
+pub struct Bulk {
+    /// The last bytes received, as a ring that `at` goes around.
+    priv history: Vec<u8>
+    priv at: u64
+    priv filled: u64
+    priv tokens: Vec<Token>
+}
+
+pub fn Bulk.new() -> Bulk {
+    let tokens: Vec<Token> = Vec.filled(512, Token {})
+    for (bits, code, extra, base) in DISTANCES { enter(mut tokens, code, Token { bits, extra, base, is_match: true }) }
+    for (bits, code, extra, base) in BYTES { enter(mut tokens, code, Token { bits, extra, base }) }
+    Bulk { history: [], at: 0, filled: 0, tokens }
+}
+
+/// Enters `token` for every nine bits that start with its code word.
+priv fn enter(mut tokens: Vec<Token>, code: u32, token: Token) {
+    let spare = 9 - token.bits
+    for rest in 0..1u32 << spare { tokens[((code << spare) | rest).to_u64()] = token }
+}
+
+/// Bits, highest first. Those past the end read as zero, until `take` gets there and fails.
+@derive(Copy)
+priv struct Bits { bytes: [u8], count: u64, done: u64 }
+
+/// The next `count` bits, at most 32.
+priv fn Bits.peek(b: Bits, count: u32) -> u32 {
+    if count == 0 { return 0 }
+    let held: u64 = 0
+    let at = b.done / 8
+    for i in at..at + 5 { held = (held << 8) | (if i < b.bytes.len() { b.bytes[i].to_u64() } else { 0 }) }
+    ((held >> (40 - b.done % 8 - count.to_u64()).to_u32()) & ((1u64 << count) - 1)).to_u32()
+}
+
+priv fn Bits.take(mut b: Bits, count: u32) -> u32 fails { rdp.Error } {
+    let v = b.peek(count)
+    b.done += count.to_u64()
+    if b.done > b.count { fail rdp.Error.Malformed { part: .Channel } }
+    v
+}
+
+/// Appends the messages inside `wrapped` to `out`.
+pub fn Bulk.unwrap(mut b: Bulk, wrapped: [u8], mut out: Vec<u8>) fails { rdp.Error } {
+    let r = rdp.Reader.new(wrapped)
+    match r.u8()? {
+        0xE0 => b.segment(r.rest(), mut out)?,
+        0xE1 => {
+            let count = r.u16_le()?
+            let total = r.u32_le()?.to_u64()
+            let start = out.len()
+            if total > MAX_YIELD { fail rdp.Error.Malformed { part: .Channel } }
+            for _ in 0..count {
+                let size = r.u32_le()?.to_u64()
+                b.segment(r.take(size)?, mut out)?
+                if out.len() - start > total { fail rdp.Error.Malformed { part: .Channel } }
+            }
+            if out.len() - start != total { fail rdp.Error.Malformed { part: .Channel } }
+        }
+        _ => fail rdp.Error.Malformed { part: .Channel },
+    }
+}
+
+priv fn Bulk.segment(mut b: Bulk, segment: [u8], mut out: Vec<u8>) fails { rdp.Error } {
+    if segment.len() == 0 { fail rdp.Error.Malformed { part: .Channel } }
+    let data = segment[1..]
+    let start = out.len()
+    if segment[0] & COMPRESSED == 0 { out.push_bytes(data) } else { b.expand(data, mut out)? }
+    b.remember(out.view_of()[start..])
+}
+
+priv fn Bulk.expand(b: Bulk, data: [u8], mut out: Vec<u8>) fails { rdp.Error } {
+    if data.len() == 0 { fail rdp.Error.Malformed { part: .Channel } }
+    // The last byte says how many bits of the one before it are unused.
+    let used = data.len() - 1
+    let unused = data[used].to_u64()
+    if unused > used * 8 { fail rdp.Error.Malformed { part: .Channel } }
+    let bits = Bits { bytes: data[0..used], count: used * 8 - unused, done: 0 }
+    let start = out.len()
+    while bits.done < bits.count {
+        let token = b.tokens[bits.peek(9).to_u64()]
+        if token.bits == 0 { fail rdp.Error.Malformed { part: .Channel } }
+        let _ = bits.take(token.bits)?
+        let value = token.base + bits.take(token.extra)?
+        if !token.is_match {
+            out.push_byte(value.to_u8())
+        } else if value == 0 {
+            let count = bits.take(15)?.to_u64()
+            // Plain bytes start at the next whole byte.
+            let from = (bits.done + 7) / 8
+            bits.done = (from + count) * 8
+            if bits.done > bits.count { fail rdp.Error.Malformed { part: .Channel } }
+            out.push_bytes(data[from..from + count])
+        } else {
+            let count = match_len(mut bits)?
+            b.repeat(value.to_u64(), count, start, mut out)?
+        }
+        if out.len() - start > SEGMENT { fail rdp.Error.Malformed { part: .Channel } }
+    }
+}
+
+priv fn match_len(mut bits: Bits) -> u64 fails { rdp.Error } {
+    if bits.take(1)? == 0 { return 3 }
+    let count: u64 = 4
+    let extra: u32 = 2
+    while bits.take(1)? == 1 {
+        count *= 2
+        extra += 1
+        if count > SEGMENT { fail rdp.Error.Malformed { part: .Channel } }
+    }
+    count + bits.take(extra)?.to_u64()
+}
+
+/// Appends `count` bytes from `distance` back, first out of earlier segments, then out of this one.
+priv fn Bulk.repeat(b: Bulk, distance: u64, count: u64, start: u64, mut out: Vec<u8>) fails { rdp.Error } {
+    let made = out.len() - start
+    if distance > made + b.filled || made + count > SEGMENT { fail rdp.Error.Malformed { part: .Channel } }
+    let older = if distance > made { std.num.min(distance - made, count) } else { 0 }
+    for i in 0..older { out.push_byte(b.history[(b.at + HISTORY - (distance - made) + i) % HISTORY]) }
+    for _ in older..count { out.push_byte(out[out.len() - distance]) }
+}
+
+priv fn Bulk.remember(mut b: Bulk, bytes: [u8]) {
+    if b.history.len() == 0 { b.history = Vec.filled(HISTORY, 0) }
+    let from: u64 = if bytes.len() > HISTORY { bytes.len() - HISTORY } else { 0 }
+    while from < bytes.len() {
+        let size = std.num.min(bytes.len() - from, HISTORY - b.at)
+        let line = b.history.slice_mut(b.at, b.at + size)
+        line.copy_from(bytes[from..from + size])
+        from += size
+        b.at = (b.at + size) % HISTORY
+    }
+    b.filled = std.num.min(b.filled + bytes.len(), HISTORY)
+}

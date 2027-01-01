@@ -1,0 +1,111 @@
+/// The client's end of the dynamic channels, of which it uses one: the graphics pipeline.
+namespace rdp.client
+
+/// Most bytes of one message from the server.
+const MAX_MESSAGE: u64 = 1 << 28
+
+linear struct Pipeline {
+    priv from: rdp.Sender
+    priv via: Option<rdp.ChannelId>
+    priv chunks: rdp.Joiner
+    /// The graphics channel, once the server has opened it.
+    priv channel: Option<u32>
+    /// A message that arrives in parts, and its full size.
+    priv parts: Vec<u8>
+    priv expected: u64
+    priv bulk: rdp.graphics.Bulk
+    priv commands: Vec<u8>
+    priv canvas: Canvas
+}
+
+fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
+    let via: Option<rdp.ChannelId> = .None
+    for channel in session.channels { if channel.name == rdp.DYNAMIC_CHANNEL { via = .Some(channel.id) } }
+    Pipeline {
+        from: session.sender
+        via
+        chunks: rdp.Joiner.new(1 << 20)
+        channel: .None
+        parts: []
+        expected: 0
+        bulk: rdp.graphics.Bulk.new()
+        commands: []
+        canvas: Canvas.open()
+    }
+}
+
+fn Pipeline.close(move p: Pipeline) needs { rdp.h264.Sys } {
+    let Pipeline { canvas, .. } = move p
+    canvas.close()
+}
+
+fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.via == .Some(channel) }
+
+/// Takes what the server sent on the static channel, and draws what it says on `screen`.
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Vec<u8>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    let .Some(message) = p.chunks.take(chunk)? else { return }
+    match rdp.DynamicRequest.decode(message)? {
+        .Capabilities { version } => {
+            // Version 3 would allow compression on top of the one the graphics channel has.
+            let answer: Vec<u8> = []
+            rdp.push_dynamic_version(mut answer, std.num.min(version, 2))
+            p.answer(answer, mut tx)
+        }
+        .Open { channel, name } => {
+            let wanted = name == std.bytes.of_str(rdp.graphics.CHANNEL)
+            let answer: Vec<u8> = []
+            rdp.push_dynamic_answer(mut answer, channel, wanted)
+            p.answer(answer, mut tx)
+            if wanted {
+                p.channel = .Some(channel)
+                p.bulk = rdp.graphics.Bulk.new()
+                p.report(.Versions(rdp.graphics.offered_versions(p.canvas.has_h264())), mut tx)
+            }
+        }
+        .Close { channel } => if p.channel == .Some(channel) { p.channel = .None },
+        .First { channel, total, data } if p.channel == .Some(channel) => {
+            if total > MAX_MESSAGE || data.len() > total { fail rdp.Error.Malformed { part: .Channel } }
+            p.parts.clear()
+            p.parts.push_bytes(data)
+            p.expected = total
+            p.finish_parts(mut screen, mut tx)?
+        }
+        .Data { channel, data } if p.channel == .Some(channel) => {
+            if p.expected == 0 { return p.draw(data, mut screen, mut tx)? }
+            if p.parts.len() + data.len() > p.expected { fail rdp.Error.Malformed { part: .Channel } }
+            p.parts.push_bytes(data)
+            p.finish_parts(mut screen, mut tx)?
+        }
+        .First { .. } | .Data { .. } => {} // a channel that was turned down
+    }
+}
+
+priv fn Pipeline.answer(p: Pipeline, message: [u8], mut tx: Vec<u8>) { if p.via is .Some(via) { rdp.push_message(mut tx, p.from, via, message) } }
+
+priv fn Pipeline.report(p: Pipeline, report: rdp.graphics.Report, mut tx: Vec<u8>) {
+    let message: Vec<u8> = []
+    report.encode(mut message)
+    if p.via is .Some(via) && p.channel is .Some(channel) { rdp.push_dynamic(mut tx, p.from, via, channel, message) }
+}
+
+/// Draws the message that came in parts, if it is whole.
+priv fn Pipeline.finish_parts(mut p: Pipeline, mut screen: Screen, mut tx: Vec<u8>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    if p.parts.len() < p.expected { return }
+    let whole = std.mem.take(mut p.parts)
+    p.expected = 0
+    p.draw(whole, mut screen, mut tx)?
+    p.parts = whole // to use its memory again
+}
+
+priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx: Vec<u8>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    let commands = std.mem.take(mut p.commands)
+    commands.clear()
+    p.bulk.unwrap(wrapped, mut commands)?
+    let at: u64 = 0
+    while at < commands.len() {
+        let command = rdp.graphics.Command.decode(commands, mut at)?
+        p.canvas.obey(command, mut screen)?
+        if command is .End { frame } { p.report(.Shown { frame, silent: false }, mut tx) }
+    }
+    p.commands = commands
+}

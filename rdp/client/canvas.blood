@@ -1,0 +1,182 @@
+/// The surfaces of the graphics pipeline, and how commands draw on them.
+namespace rdp.client
+
+/// Most pixels kept for later, as the protocol promises servers: 100 MB.
+const MAX_KEPT: u64 = 25 * 1024 * 1024
+const MAX_SLOTS: u16 = 25_600
+const MAX_SURFACES: u64 = 256
+
+priv struct Surface {
+    id: u16
+    image: rdp.codec.Image
+    /// Where it shows on the output, if it does.
+    place: Option<(u64, u64)>
+    /// What changed since the last frame ended.
+    damage: rdp.codec.Rect
+}
+
+linear struct Canvas {
+    priv surfaces: Vec<Surface>
+    priv kept: Vec<Option<rdp.codec.Image>>
+    priv kept_pixels: u64
+    priv planar: rdp.codec.Planar
+    priv tile: rdp.codec.Image
+    priv planes: rdp.h264.Planes
+    priv video: Option<rdp.h264.Decoder>
+}
+
+/// An empty canvas. Without a usable H.264 library it does everything else.
+fn Canvas.open() -> Canvas needs { rdp.h264.Sys } {
+    let video: Option<rdp.h264.Decoder> = match try rdp.h264.Decoder.open() {
+        .Ok(decoder) => .Some(decoder),
+        .Err(_) => .None,
+    }
+    Canvas {
+        surfaces: []
+        kept: []
+        kept_pixels: 0
+        planar: rdp.codec.Planar.new()
+        tile: rdp.codec.Image.new(0, 0)
+        planes: rdp.h264.Planes.new(0, 0)
+        video
+    }
+}
+
+fn Canvas.close(move c: Canvas) needs { rdp.h264.Sys } {
+    let Canvas { video, .. } = move c
+    if move video is .Some(decoder) { decoder.close() }
+}
+
+fn Canvas.has_h264(c: Canvas) -> bool { c.video is .Some(_) }
+
+/// The index of surface `id`. Drawing on one that does not exist is an error.
+priv fn Canvas.find(c: Canvas, id: u16) -> u64 fails { rdp.codec.Error } {
+    for i in 0..c.surfaces.len() { if c.surfaces[i].id == id { return i } }
+    fail .Malformed
+}
+
+priv fn Canvas.changed(mut c: Canvas, i: u64, area: rdp.codec.Rect) { c.surfaces[i].damage = c.surfaces[i].damage.union(area) }
+
+priv fn Canvas.drop_surface(mut c: Canvas, id: u16) needs { rdp.h264.Sys } {
+    for i in 0..c.surfaces.len() {
+        if c.surfaces[i].id == id {
+            let _ = c.surfaces.try_remove(i)
+            break
+        }
+    }
+    if c.video is .Some(decoder) { decoder.forget(id.to_u32()) }
+}
+
+/// Carries out `command`. What it draws reaches `screen` when the frame ends.
+fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    match command {
+        .Reset { width, height } => {
+            if width == 0 || height == 0 || width > 32_766 || height > 32_766 { fail rdp.codec.Error.Malformed }
+            for id in [s.id for s in c.surfaces] { c.drop_surface(id) }
+            if (screen.image.width, screen.image.height) != (width.to_u64(), height.to_u64()) {
+                screen.resize(rdp.Desktop { width: width.to_u16(), height: height.to_u16() })
+            }
+        }
+        .CreateSurface { surface, width, height } => {
+            if c.surfaces.len() >= MAX_SURFACES { fail rdp.codec.Error.Malformed }
+            c.drop_surface(surface)
+            c.surfaces.push(Surface { id: surface, image: rdp.codec.Image.new(width.to_u64(), height.to_u64()), place: .None, damage: NOTHING })
+        }
+        .DeleteSurface { surface } => c.drop_surface(surface),
+        .ShowSurface { surface, x, y } => {
+            let i = c.find(surface)?
+            c.surfaces[i].place = .Some((x.to_u64(), y.to_u64()))
+            c.changed(i, rdp.codec.Rect { x: 0, y: 0, width: c.surfaces[i].image.width, height: c.surfaces[i].image.height })
+        }
+        .End { .. } => c.show(mut screen),
+        .Draw { surface, codec, area, data } => {
+            let i = c.find(surface)?
+            c.draw(i, codec, area, data)?
+        }
+        .Fill { surface, color, rects } => {
+            let i = c.find(surface)?
+            for r in rdp.graphics.read_rects(rects)? {
+                let painted = c.surfaces[i].image.fill(r, rdp.codec.OPAQUE | color)
+                c.changed(i, painted)
+            }
+        }
+        .Copy { from, to, area, points } => {
+            let source = c.surfaces[c.find(from)?].image.cut(area)
+            c.stamp(c.find(to)?, source, rdp.graphics.read_points(points)?)
+        }
+        .Keep { surface, slot, area } => {
+            if slot > MAX_SLOTS { fail rdp.codec.Error.Malformed }
+            let copy = c.surfaces[c.find(surface)?].image.cut(area)
+            c.drop_kept(slot)
+            c.kept_pixels += copy.pixels.len()
+            if c.kept_pixels > MAX_KEPT { fail rdp.codec.Error.Malformed }
+            while c.kept.len() <= slot.to_u64() { c.kept.push(.None) }
+            c.kept[slot.to_u64()] = .Some(copy)
+        }
+        .Recall { slot, surface, points } => {
+            if slot.to_u64() >= c.kept.len() { fail rdp.codec.Error.Malformed }
+            let .Some(source) = std.mem.take(mut c.kept[slot.to_u64()]) else { fail rdp.codec.Error.Malformed }
+            c.stamp(c.find(surface)?, source, rdp.graphics.read_points(points)?)
+            c.kept[slot.to_u64()] = .Some(source)
+        }
+        .Drop { slot } => c.drop_kept(slot),
+        .Refine { .. } => fail rdp.codec.Error.Unsupported,
+        .Confirm(_) | .Start { .. } | .EndRefine { .. } | .DeclineCache | .Other => {}
+    }
+}
+
+priv fn Canvas.drop_kept(mut c: Canvas, slot: u16) {
+    if slot.to_u64() >= c.kept.len() { return }
+    if std.mem.take(mut c.kept[slot.to_u64()]) is .Some(old) { c.kept_pixels -= old.pixels.len() }
+}
+
+priv fn Canvas.stamp(mut c: Canvas, i: u64, source: rdp.codec.Image, points: Vec<(u64, u64)>) {
+    for (x, y) in points {
+        let painted = c.surfaces[i].image.blit(rdp.codec.Rect { x, y, width: source.width, height: source.height }, source)
+        c.changed(i, painted)
+    }
+}
+
+priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.codec.Rect, data: [u8]) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    if area.is_empty() { return }
+    match codec {
+        .H264 => {
+            c.draw_video(i, data)?
+            return
+        }
+        .Planar => c.planar.decode(data, area.width, area.height, .TopDown, mut c.tile)?,
+        .Raw => {
+            if data.len() != area.width * area.height * 4 { fail rdp.codec.Error.Malformed }
+            c.tile.reset(area.width, area.height)
+            for p in 0..c.tile.pixels.len() { c.tile.pixels[p] = rdp.codec.OPAQUE | std.bytes.load_u32_le(data, p * 4) }
+        }
+        .Alpha => return, // the output is opaque
+        .Clear | .RemoteFx => fail rdp.codec.Error.Unsupported,
+    }
+    let painted = c.surfaces[i].image.blit(area, c.tile)
+    c.changed(i, painted)
+}
+
+priv fn Canvas.draw_video(mut c: Canvas, i: u64, data: [u8]) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    let (areas, stream) = rdp.graphics.read_h264_areas(data)?
+    let (width, height) = (c.surfaces[i].image.width, c.surfaces[i].image.height)
+    if (c.planes.width, c.planes.height) != ((width + 15) / 16 * 16, (height + 15) / 16 * 16) { c.planes = rdp.h264.Planes.new(width, height) }
+    let id = c.surfaces[i].id.to_u32()
+    let .Some(decoder) = c.video else { fail rdp.codec.Error.Unsupported }
+    let complete = decoder.decode(id, stream, mut c.planes) catch { _ => fail rdp.codec.Error.Malformed }
+    if !complete { return }
+    for area in areas {
+        let r = c.surfaces[i].image.clip(area)
+        c.planes.show(mut c.surfaces[i].image, r)
+        c.changed(i, r)
+    }
+}
+
+/// Copies what the frame changed to the screen.
+priv fn Canvas.show(mut c: Canvas, mut screen: Screen) {
+    for i in 0..c.surfaces.len() {
+        let damage = std.mem.replace(mut c.surfaces[i].damage, NOTHING)
+        if damage.is_empty() { continue }
+        if c.surfaces[i].place is .Some((x, y)) { screen.place(c.surfaces[i].image, damage, x, y) }
+    }
+}

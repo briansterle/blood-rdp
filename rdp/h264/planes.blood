@@ -56,3 +56,26 @@ pub fn Planes.draw(mut p: Planes, image: rdp.codec.Image, area: rdp.codec.Rect) 
         }
     }
 }
+
+priv fn channel(v: i32) -> u32 { std.num.clamp(v >> 8, 0, 255).to_u32() }
+
+/// Draws `area` on `image`, at the same place: the reverse of `draw`.
+pub fn Planes.show(p: Planes, mut image: rdp.codec.Image, area: rdp.codec.Rect) requires area.x + area.width <= image.width && area.y + area.height <= image.height && image.width <= p.width && image.height <= p.height {
+    let bytes = p.bytes.view_of()
+    let half = p.width / 2
+    let blueness = p.width * p.height
+    let redness = blueness + blueness / 4
+    for y in area.y..area.y + area.height {
+        let luma = bytes[y * p.width..(y + 1) * p.width]
+        let u = bytes[blueness + y / 2 * half..blueness + (y / 2 + 1) * half]
+        let v = bytes[redness + y / 2 * half..redness + (y / 2 + 1) * half]
+        let to = image.pixels.slice_mut(y * image.width + area.x, y * image.width + area.x + area.width)
+        for i in 0..area.width {
+            let x = area.x + i
+            let l = luma[x].to_i32() * 256
+            let b = u[x / 2].to_i32() - 128
+            let r = v[x / 2].to_i32() - 128
+            to[i] = rdp.codec.OPAQUE | (channel(l + 403 * r) << 16) | (channel(l - 48 * b - 120 * r) << 8) | channel(l + 475 * b)
+        }
+    }
+}

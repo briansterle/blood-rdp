@@ -9,6 +9,10 @@ pub extern service Sys {
     priv fn close(e: Handle) = "rh_close"
     priv fn encode(e: Handle, planes: [u8]) -> i64 = "rh_encode"
     priv fn take(e: Handle, mut out: [u8]) -> i32 = "rh_take"
+    priv fn open_decoders() -> Option<Handle> = "rh_decoders_open"
+    priv fn close_decoders(d: Handle) = "rh_decoders_close"
+    priv fn forget(d: Handle, stream: u32) = "rh_forget"
+    priv fn decode(d: Handle, stream: u32, data: [u8], mut planes: [u8], width: u32, height: u32) -> i32 = "rh_decode"
 }
 
 @derive(Copy, Eq, Show)

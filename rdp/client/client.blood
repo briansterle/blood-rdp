@@ -4,6 +4,7 @@ namespace rdp.client
 pub linear struct Client {
     priv link: rdp.link.Link
     priv assembler: rdp.Assembler
+    priv pipeline: Pipeline
     pub session: rdp.Session
     pub screen: Screen
     /// The server's stated reason for closing, if it gave one.
@@ -37,7 +38,7 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake) -
 }
 
 /// Connects to `host`. `trust` sees the certificate's SHA-256 before anything secret is sent.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
     let fd = rdp.link.dial(host, port)?
@@ -62,7 +63,7 @@ pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, tru
     if security == .Nla { link.log_in(login, host)? }
     let session = activate(mut link, move secured)?
     let screen = Screen.new(session.desktop)
-    Client { link, assembler: rdp.Assembler.new(0x100_0000), session, screen, reason: 0 }
+    Client { link, assembler: rdp.Assembler.new(0x100_0000), pipeline: Pipeline.open(session), session, screen, reason: 0 }
 }
 
 priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8]) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net } fails { rdp.link.Error, rdp.Error } {
@@ -78,8 +79,9 @@ priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8
     }
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net, rdp.tls.Sys } {
-    let Client { link, .. } = move c
+pub fn Client.close(move c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } {
+    let Client { link, pipeline, .. } = move c
+    pipeline.close()
     rdp.Mcs.Disconnect.encode(mut link.tx)
     link.flush() ?? ()
     link.close()
@@ -95,13 +97,13 @@ pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.
 pub fn Client.fd(c: Client) -> std.os.BorrowedFd { c.link.fd() }
 
 /// Waits for the server, then handles everything that has arrived. Fails `Closed` at the end.
-pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     c.link.fill()?
     c.process()?
 }
 
 /// Handles every whole PDU received, then sends the replies.
-priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let rx = std.mem.take(mut c.link.rx)
     let at: u64 = 0
     while true {
@@ -134,7 +136,7 @@ priv fn Client.fast(mut c: Client, pdu: [u8], head: u64) fails { rdp.Error, rdp.
     }
 }
 
-priv fn Client.slow(mut c: Client, pdu: [u8]) fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
     match rdp.Mcs.decode(body)? {
         .Disconnect => fail rdp.link.Error.Closed,
@@ -147,7 +149,11 @@ priv fn Client.slow(mut c: Client, pdu: [u8]) fails { rdp.link.Error, rdp.Error,
                 _ => {} // session control that needs no answer
             }
         }
-        _ => {} // virtual channels not yet handled
+        .Data { channel, payload } if c.pipeline.carries(channel) => {
+            c.pipeline.receive(payload, mut c.screen, mut c.link.tx)?
+            c.session.desktop = rdp.Desktop { width: c.screen.image.width.to_u16(), height: c.screen.image.height.to_u16() }
+        }
+        _ => {} // other channels are not used yet
     }
 }
 
@@ -165,7 +171,7 @@ priv fn Client.restart(mut c: Client, share: u32, peer: rdp.Capabilities) {
 }
 
 /// Like `pump`, but gives up after `limit`. Returns whether anything arrived.
-pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     if !c.link.take_buffered()? {
         if !c.link.wait(limit)? { return false }
         c.link.fill()?
@@ -175,13 +181,13 @@ pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { 
 }
 
 /// Handles what has arrived on a socket known to be readable, without waiting for more.
-pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let _ = c.link.receive()?
     c.drain()?
 }
 
 /// Handles what is already in memory, such as pictures that came with the end of the handshake.
-pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     // A batch may end with the server's goodbye: handle what came before it first.
     let ended = false
     while !ended && (c.link.take_buffered() catch {

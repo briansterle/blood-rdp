@@ -21,3 +21,17 @@ test "only the given area is drawn, up to odd edges" {
     let bright = [i for i in 0..32 * 32 if p.bytes[i] != 0]
     assert bright == [18 * 32 + 16]
 }
+
+test "colors come back close to what they were" {
+    for color in [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF, 0xFF12_80C0, 0xFFFF_FFFF, 0xFF00_0000] {
+        let whole = rdp.codec.Rect { x: 0, y: 0, width: 16, height: 16 }
+        let p = Planes.new(16, 16)
+        p.draw(plain(16, 16, color), whole)
+        let back = rdp.codec.Image.new(16, 16)
+        p.show(mut back, whole)
+        for shift in [0u32, 8, 16] {
+            let (a, b) = ((back.pixels[100] >> shift & 255).to_i32(), (color >> shift & 255).to_i32())
+            assert a - b <= 4 && b - a <= 4
+        }
+    }
+}

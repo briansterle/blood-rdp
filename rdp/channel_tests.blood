@@ -68,3 +68,15 @@ test "a client's answers about channels are understood" {
     assert DynamicReply.decode(b"\x10\x07\x01\0\0\xC0")? is .Opened { channel: 7, status } && status < 0
     assert DynamicReply.decode(b"\x40\x07")? == .Closed { channel: 7 }
 }
+
+test "a server's requests about channels are understood" {
+    let wire: Vec<u8> = []
+    push_dynamic_open(mut wire, 9, "echo")
+    assert DynamicRequest.decode(wire)? == .Open { channel: 9, name: b"echo" }
+    wire.clear()
+    push_dynamic_capabilities(mut wire)
+    assert DynamicRequest.decode(wire)? == .Capabilities { version: 1 }
+    wire.clear()
+    push_dynamic_answer(mut wire, 9, false)
+    assert DynamicReply.decode(wire)? is .Opened { channel: 9, status } && status < 0
+}

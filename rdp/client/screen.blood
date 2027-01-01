@@ -22,6 +22,23 @@ pub fn Screen.new(desktop: rdp.Desktop) -> Screen {
     }
 }
 
+/// Starts over with a black screen of another size.
+fn Screen.resize(mut s: Screen, desktop: rdp.Desktop) {
+    s.image = rdp.codec.Image.new(desktop.width.to_u64(), desktop.height.to_u64())
+    s.damage = NOTHING
+}
+
+/// Shows `area` of `source`, whose top left corner lies at `x`, `y`.
+fn Screen.place(mut s: Screen, source: rdp.codec.Image, area: rdp.codec.Rect, x: u64, y: u64) {
+    if (x, y) == (0, 0) {
+        s.image.match_area(area, source)
+        s.damage = s.damage.union(s.image.clip(area))
+        return
+    }
+    let changed = s.image.blit(rdp.codec.Rect { x: x + area.x, y: y + area.y, width: area.width, height: area.height }, source.cut(area))
+    s.damage = s.damage.union(changed)
+}
+
 /// The smallest rectangle around every change since the last call.
 pub fn Screen.take_damage(mut s: Screen) -> rdp.codec.Rect { std.mem.replace(mut s.damage, NOTHING) }
 

@@ -126,7 +126,7 @@ priv fn Pipeline.reports(mut p: Pipeline, message: [u8], now: u64, mut tx: Vec<u
                 p.push(.Confirm(version))
                 p.push(.Reset { width: p.size.width.to_u32(), height: p.size.height.to_u32() })
                 p.push(.CreateSurface { surface: SURFACE, width: p.size.width, height: p.size.height })
-                p.push(.ShowSurface { surface: SURFACE })
+                p.push(.ShowSurface { surface: SURFACE, x: 0, y: 0 })
                 p.wrap(mut tx)
                 fresh = true
             }

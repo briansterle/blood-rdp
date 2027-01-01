@@ -33,13 +33,19 @@ priv fn to_png(source: rdp.codec.Image) -> Vec<u8> fails { image.Error } {
 }
 
 /// Connects, unless the server's certificate changed since it was first seen.
-priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
+priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let size = parse_size(args.size)?
     let password = std.sys.Env.var("BLOOD_RDP_PASSWORD") ?? ""
     let options = rdp.ClientOptions {
         // Without a password there is nothing to log in with, so let the server ask on its own screen.
         offer: rdp.Offer { nla: !password.is_empty() }
-        data: rdp.ClientData { width: size.width, height: size.height, name: "blood-rdp" }
+        data: rdp.ClientData {
+            width: size.width
+            height: size.height
+            name: "blood-rdp"
+            early: rdp.EARLY_DEFAULT | rdp.SUPPORTS_GRAPHICS_PIPELINE
+            channels: [rdp.ChannelRequest { name: rdp.DYNAMIC_CHANNEL }]
+        }
         info: rdp.ClientInfo { domain: args.domain.clone(), user: args.user.clone(), auto_logon: !password.is_empty(), password }
     }
     let server = "${args.host}:${args.port}"
@@ -63,7 +69,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
     client
 }
 
-priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
+priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
     let client = connect(args)?
     defer client.close()
     let drawing = std.time.Timer.start()
@@ -73,7 +79,7 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
 }
 
 /// Runs the session in a window until the user closes it or the server ends it.
-priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let client = connect(args)?
     defer client.close()
     let size = client.session.desktop
@@ -116,7 +122,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { rdp.tls.Sys, rdp.window.Sys } {
+    provide { rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("blood-rdp", "")? } catch { u => return cli.report(u) }
         try {
             match args.screenshot {

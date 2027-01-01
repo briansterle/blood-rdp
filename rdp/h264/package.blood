@@ -1,4 +1,4 @@
-/// `rdp.h264`: encodes moving pictures with OpenH264, if the system has it.
+/// `rdp.h264`: moving pictures with OpenH264, if the system has it.
 ///
 /// `h264_shim.c` and the library run as trusted native code.
 Package {

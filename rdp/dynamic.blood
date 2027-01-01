@@ -17,6 +17,17 @@ pub enum DynamicReply {
     Closed { channel: u32 },
 }
 
+/// What a server says about dynamic channels. Borrows the message it was decoded from.
+@derive(Copy, Eq)
+pub enum DynamicRequest {
+    Capabilities { version: u16 },
+    /// Asks to open a channel, by the bytes of its name.
+    Open { channel: u32, name: [u8] },
+    First { channel: u32, total: u64, data: [u8] },
+    Data { channel: u32, data: [u8] },
+    Close { channel: u32 },
+}
+
 /// Reads a number whose size is coded in two bits.
 priv fn Reader.sized(mut r: Reader, size: u8) -> u32 fails { Error } {
     match size & 3 {
@@ -57,6 +68,35 @@ pub fn DynamicReply.decode(message: [u8]) -> DynamicReply fails { Error } {
         }
         _ => fail Error.Unsupported { part: .Channel },
     }
+}
+
+pub fn DynamicRequest.decode(message: [u8]) -> DynamicRequest fails { Error } {
+    if message.len() > 0 && message[0] >> 4 == 1 {
+        let r = Reader.new(message)
+        let channel = r.sized(r.u8()?)?
+        let from = r.pos()
+        return .Open { channel, name: message[from..std.bytes.find_byte(message, from, message.len(), 0)] }
+    }
+    match DynamicReply.decode(message)? {
+        .Capabilities { version } => .Capabilities { version },
+        .First { channel, total, data } => .First { channel, total, data },
+        .Data { channel, data } => .Data { channel, data },
+        .Closed { channel } => .Close { channel },
+        .Opened { .. } => fail Error.Malformed { part: .Channel },
+    }
+}
+
+/// Appends a client's answer to the server's opening message.
+pub fn push_dynamic_version(mut out: Vec<u8>, version: u16) {
+    out.push_bytes(b"\x50\x00")
+    out.push_u16_le(version)
+}
+
+/// Appends a client's answer to a request to open `channel`.
+pub fn push_dynamic_answer(mut out: Vec<u8>, channel: u32, accepted: bool) {
+    out.push_byte(0x10 | size_code(channel))
+    push_sized(mut out, channel)
+    out.push_u32_le(if accepted { 0 } else { 0xC000_0001 })
 }
 
 /// Appends the server's opening message. Version 1 is enough: later ones add priorities and UDP.

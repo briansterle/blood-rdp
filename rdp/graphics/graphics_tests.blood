@@ -95,3 +95,50 @@ test "a tile is sent without loss once it has come to rest" {
     m.sharp(CORNER, 9000, 214)
     assert m.next_settled() == .None
 }
+
+test "commands survive the wire" {
+    let area = rdp.codec.Rect { x: 1, y: 2, width: 3, height: 4 }
+    let list: Vec<u8> = []
+    push_rect(mut list, area)
+    let all: [Command; 16] = [
+        .Confirm(Version { number: 0x0008_0105, flags: 0x10 }), .Reset { width: 800, height: 600 },
+        .CreateSurface { surface: 1, width: 800, height: 600 }, .DeleteSurface { surface: 1 },
+        .ShowSurface { surface: 1, x: 5, y: 6 }, .Start { frame: 7 }, .End { frame: 7 },
+        .Draw { surface: 1, codec: .Clear, area, data: b"abc" }, .Refine { surface: 1, data: b"abc" },
+        .EndRefine { surface: 1 }, .Fill { surface: 1, color: 0xFF12_3456, rects: list },
+        .Copy { from: 1, to: 2, area, points: list }, .Keep { surface: 1, slot: 9, area },
+        .Recall { slot: 9, surface: 1, points: list }, .Drop { slot: 9 }, .Other,
+    ]
+    let wire: Vec<u8> = []
+    for c in all { c.encode(mut wire) }
+    let at: u64 = 0
+    for c in all { assert Command.decode(wire, mut at)? == c }
+    assert at == wire.len()
+    assert read_rects(list)? == [area]
+}
+
+test "segments are unwrapped, with matches that reach into earlier ones" {
+    let bulk = Bulk.new()
+    let long: Vec<u8> = [(i % 251).to_u8() for i in 0..150_000]
+    let wrapped: Vec<u8> = []
+    push_segments(mut wrapped, long)
+    let out: Vec<u8> = []
+    bulk.unwrap(wrapped, mut out)?
+    assert out == long
+    // A distance of 251 (10011 and 9 bits for 91) and a length of 3 (0): the last bytes go on.
+    out.clear()
+    bulk.unwrap([0xE0, 0x24, 0b1001_1001, 0b0110_1100, 1], mut out)?
+    assert out == [(i % 251).to_u8() for i in 150_000..150_003]
+}
+
+test "the unwrapper never traps on hostile bytes" (seed: u64, mut tape: std.Tape) {
+    let bulk = Bulk.new()
+    let out: Vec<u8> = []
+    for _ in 0..50 {
+        let bytes: Vec<u8> = [0xE0, 0x24]
+        for _ in 0..tape.pick(40) { bytes.push(tape.pick(256).to_u8()) }
+        let _ = try bulk.unwrap(bytes, mut out)
+        bytes[0] = 0xE1
+        let _ = try bulk.unwrap(bytes, mut out)
+    }
+}

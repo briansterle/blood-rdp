@@ -1,4 +1,4 @@
-/* H.264 encoding with OpenH264, which is looked up when first needed, so that programs work without it.
+/* H.264 with OpenH264, which is looked up when first needed, so that programs work without it.
  * Trusted native code. */
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -58,14 +58,20 @@ static int start(rh_encoder *e, int quantizer, int threads) {
     return (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_DATAFORMAT, &format) == 0 ? 0 : -1;
 }
 
+static void *open_library(void) {
+    static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so", "libopenh264.dylib"};
+    void *library = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof *names && !library; i++) library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    return library;
+}
+
 /* NULL if the library is missing or refuses. */
 rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads) {
-    static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so", "libopenh264.dylib"};
     rh_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->width = (int)width;
     e->height = (int)height;
-    for (size_t i = 0; i < sizeof names / sizeof *names && !e->library; i++) e->library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    e->library = open_library();
     if (!e->library || start(e, (int)quantizer, (int)threads) != 0) { rh_close(e); return NULL; }
     return e;
 }
@@ -101,4 +107,90 @@ int32_t rh_take(rh_encoder *e, uint8_t *out, size_t count) {
         at += size;
     }
     return at == count ? 0 : -1;
+}
+
+/* Decoders, one for each stream that is open. */
+enum { STREAMS = 16 };
+typedef struct rh_decoders {
+    void *library;
+    long (*create)(ISVCDecoder **);
+    void (*destroy)(ISVCDecoder *);
+    struct { uint32_t id; ISVCDecoder *decoder; } stream[STREAMS];
+} rh_decoders;
+
+static void end_stream(rh_decoders *d, int i) {
+    if (!d->stream[i].decoder) return;
+    (*d->stream[i].decoder)->Uninitialize(d->stream[i].decoder);
+    d->destroy(d->stream[i].decoder);
+    d->stream[i].decoder = NULL;
+}
+
+/* NULL if the library is missing. */
+rh_decoders *rh_decoders_open(void) {
+    rh_decoders *d = calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->library = open_library();
+    if (d->library) {
+        *(void **)&d->create = dlsym(d->library, "WelsCreateDecoder");
+        *(void **)&d->destroy = dlsym(d->library, "WelsDestroyDecoder");
+    }
+    if (d->create && d->destroy) return d;
+    if (d->library) dlclose(d->library);
+    free(d);
+    return NULL;
+}
+
+void rh_decoders_close(rh_decoders *d) {
+    for (int i = 0; i < STREAMS; i++) end_stream(d, i);
+    dlclose(d->library);
+    free(d);
+}
+
+void rh_forget(rh_decoders *d, uint32_t id) {
+    for (int i = 0; i < STREAMS; i++) if (d->stream[i].id == id) end_stream(d, i);
+}
+
+static ISVCDecoder *find_stream(rh_decoders *d, uint32_t id) {
+    int spare = -1;
+    for (int i = 0; i < STREAMS; i++) {
+        if (!d->stream[i].decoder) spare = i;
+        else if (d->stream[i].id == id) return d->stream[i].decoder;
+    }
+    if (spare < 0 || d->create(&d->stream[spare].decoder) != 0) return NULL;
+    ISVCDecoder *fresh = d->stream[spare].decoder;
+    SDecodingParam p = {0};
+    p.eEcActiveIdc = ERROR_CON_DISABLE;
+    p.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+    int quiet = WELS_LOG_QUIET;
+    (*fresh)->SetOption(fresh, DECODER_OPTION_TRACE_LEVEL, &quiet);
+    d->stream[spare].id = id;
+    if ((*fresh)->Initialize(fresh, &p) == 0) return fresh;
+    end_stream(d, spare);
+    return NULL;
+}
+
+/* Decodes the next picture of stream `id` into planes of `width` by `height` pixels, laid out as for
+ * `rh_encode`. Parts the picture does not cover stay as they are. Returns 1 if there was a picture, 0
+ * if the stream needs more data first, -1 if it is broken. */
+int32_t rh_decode(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, uint8_t *planes, size_t count,
+                  uint32_t width, uint32_t height) {
+    size_t luma = (size_t)width * height;
+    if (count < luma + luma / 2 || size > INT32_MAX) return -1;
+    ISVCDecoder *decoder = find_stream(d, id);
+    if (!decoder) return -1;
+    unsigned char *from[3] = {0};
+    SBufferInfo info = {0};
+    if ((*decoder)->DecodeFrameNoDelay(decoder, data, (int)size, from, &info) != 0) return -1;
+    if (info.iBufferStatus != 1) return 0;
+    const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
+    if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;
+    uint8_t *to = planes;
+    for (int plane = 0; plane < 3; plane++) {
+        size_t across = plane ? width / 2 : width, down = plane ? height / 2 : height;
+        size_t have_across = (size_t)(plane ? m->iWidth / 2 : m->iWidth), have_down = (size_t)(plane ? m->iHeight / 2 : m->iHeight);
+        size_t line = have_across < across ? have_across : across;
+        for (size_t y = 0; y < down && y < have_down; y++) memcpy(to + y * across, from[plane] + y * (size_t)m->iStride[plane ? 1 : 0], line);
+        to += across * down;
+    }
+    return 1;
 }

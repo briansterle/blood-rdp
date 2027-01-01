@@ -29,54 +29,114 @@ pub fn choose_version(offered: [Version]) -> Option<Version> {
 
 /// How the pixels of a `Draw` are coded.
 @derive(Copy, Eq, Show)
-pub enum Codec { Planar, H264 }
+pub enum Codec { Raw, RemoteFx, Clear, Planar, H264, Alpha }
 
 priv fn Codec.code(c: Codec) -> u16 {
     match c {
+        .Raw => 0x0000,
+        .RemoteFx => 0x0003,
+        .Clear => 0x0008,
         .Planar => 0x000A,
         .H264 => 0x000B,
+        .Alpha => 0x000C,
     }
 }
 
-/// From server to client. Areas are in surface pixels.
+priv fn Codec.from_code(code: u16) -> Codec fails { rdp.Error } {
+    for c in [Codec.Raw, .RemoteFx, .Clear, .Planar, .H264, .Alpha] { if c.code() == code { return c } }
+    fail rdp.Error.Unsupported { part: .Update }
+}
+
+/// From server to client. Borrows the message it was decoded from. Areas and points are in surface
+/// pixels; lists of them stay coded until `read_rects` and `read_points`.
 @derive(Copy, Eq)
 pub enum Command {
     Confirm(Version),
     /// Sets the size of the whole output, and forgets every surface.
     Reset { width: u32, height: u32 },
     CreateSurface { surface: u16, width: u16, height: u16 },
-    /// Shows a surface at the output's top left corner.
-    ShowSurface { surface: u16 },
+    DeleteSurface { surface: u16 },
+    /// Shows a surface with its top left corner at this place of the output.
+    ShowSurface { surface: u16, x: u32, y: u32 },
     /// What follows appears all at once, at `End`.
     Start { frame: u32 },
     End { frame: u32 },
     Draw { surface: u16, codec: Codec, area: rdp.codec.Rect, data: [u8] },
+    /// Draws with progressive RemoteFX, which sharpens tiles step by step.
+    Refine { surface: u16, data: [u8] },
+    /// Forgets the steps of `Refine`.
+    EndRefine { surface: u16 },
+    Fill { surface: u16, color: u32, rects: [u8] },
+    /// Copies `area` of one surface to each point of another, or of the same one.
+    Copy { from: u16, to: u16, area: rdp.codec.Rect, points: [u8] },
+    /// Keeps a copy of `area` for `Recall`.
+    Keep { surface: u16, slot: u16, area: rdp.codec.Rect },
+    Recall { slot: u16, surface: u16, points: [u8] },
+    Drop { slot: u16 },
     /// Answers a client's offer of pictures from an earlier session: none is wanted.
     DeclineCache,
+    /// Nothing a client has to act on.
+    Other,
 }
 
 priv fn Command.code(c: Command) -> u16 {
     match c {
         .Draw { .. } => 0x01,
+        .Refine { .. } => 0x02,
+        .EndRefine { .. } => 0x03,
+        .Fill { .. } => 0x04,
+        .Copy { .. } => 0x05,
+        .Keep { .. } => 0x06,
+        .Recall { .. } => 0x07,
+        .Drop { .. } => 0x08,
         .CreateSurface { .. } => 0x09,
+        .DeleteSurface { .. } => 0x0A,
         .Start { .. } => 0x0B,
         .End { .. } => 0x0C,
         .Reset { .. } => 0x0E,
         .ShowSurface { .. } => 0x0F,
         .DeclineCache => 0x11,
         .Confirm(_) => 0x13,
+        .Other => 0x1A,
     }
 }
 
 const XRGB: u8 = 0x20
 /// Every `Reset` has this size, however many monitors it lists.
 const RESET_SIZE: u64 = 340
+const PROGRESSIVE: u16 = 0x0009
 
 pub fn push_rect(mut out: Vec<u8>, r: rdp.codec.Rect) {
     out.push_u16_le(r.x.to_u16())
     out.push_u16_le(r.y.to_u16())
     out.push_u16_le((r.x + r.width).to_u16())
     out.push_u16_le((r.y + r.height).to_u16())
+}
+
+priv fn read_rect(mut r: rdp.Reader) -> rdp.codec.Rect fails { rdp.Error } {
+    let x = r.u16_le()?.to_u64()
+    let y = r.u16_le()?.to_u64()
+    let right = r.u16_le()?.to_u64()
+    let bottom = r.u16_le()?.to_u64()
+    if right < x || bottom < y { fail rdp.Error.Malformed { part: .Update } }
+    rdp.codec.Rect { x, y, width: right - x, height: bottom - y }
+}
+
+pub fn read_rects(bytes: [u8]) -> Vec<rdp.codec.Rect> fails { rdp.Error } {
+    let r = rdp.Reader.new(bytes)
+    let rects: Vec<rdp.codec.Rect> = []
+    while r.remaining() > 0 { rects.push(read_rect(mut r)?) }
+    rects
+}
+
+pub fn read_points(bytes: [u8]) -> Vec<(u64, u64)> fails { rdp.Error } {
+    let r = rdp.Reader.new(bytes)
+    let points: Vec<(u64, u64)> = []
+    while r.remaining() > 0 {
+        let x = r.u16_le()?.to_u64()
+        points.push((x, r.u16_le()?.to_u64()))
+    }
+    points
 }
 
 pub fn Command.encode(c: Command, mut out: Vec<u8>) {
@@ -107,11 +167,12 @@ pub fn Command.encode(c: Command, mut out: Vec<u8>) {
             out.push_u16_le(height)
             out.push_byte(XRGB)
         }
-        .ShowSurface { surface } => {
+        .DeleteSurface { surface } => out.push_u16_le(surface),
+        .ShowSurface { surface, x, y } => {
             out.push_u16_le(surface)
             out.push_u16_le(0)
-            out.push_u32_le(0)
-            out.push_u32_le(0)
+            out.push_u32_le(x)
+            out.push_u32_le(y)
         }
         .Start { frame } => {
             out.push_u32_le(0) // no time stamp
@@ -126,9 +187,131 @@ pub fn Command.encode(c: Command, mut out: Vec<u8>) {
             out.push_u32_le(data.len().to_u32())
             out.push_bytes(data)
         }
+        .Refine { surface, data } => {
+            out.push_u16_le(surface)
+            out.push_u16_le(PROGRESSIVE)
+            out.push_u32_le(0)
+            out.push_byte(XRGB)
+            out.push_u32_le(data.len().to_u32())
+            out.push_bytes(data)
+        }
+        .EndRefine { surface } => {
+            out.push_u16_le(surface)
+            out.push_u32_le(0)
+        }
+        .Fill { surface, color, rects } => {
+            out.push_u16_le(surface)
+            out.push_u32_le(color)
+            out.push_u16_le((rects.len() / 8).to_u16())
+            out.push_bytes(rects)
+        }
+        .Copy { from, to, area, points } => {
+            out.push_u16_le(from)
+            out.push_u16_le(to)
+            push_rect(mut out, area)
+            out.push_u16_le((points.len() / 4).to_u16())
+            out.push_bytes(points)
+        }
+        .Keep { surface, slot, area } => {
+            out.push_u16_le(surface)
+            out.push_u64_le(0)
+            out.push_u16_le(slot)
+            push_rect(mut out, area)
+        }
+        .Recall { slot, surface, points } => {
+            out.push_u16_le(slot)
+            out.push_u16_le(surface)
+            out.push_u16_le((points.len() / 4).to_u16())
+            out.push_bytes(points)
+        }
+        .Drop { slot } => out.push_u16_le(slot),
         .DeclineCache => out.push_u16_le(0),
+        .Other => {}
     }
     out.put_u32_le(at + 4, (out.len() - at).to_u32())
+}
+
+/// Takes the next command off `messages`, from `at` on.
+pub fn Command.decode(messages: [u8], mut at: u64) -> Command fails { rdp.Error } {
+    let head = rdp.Reader.new(messages[at..])
+    let code = head.u16_le()?
+    head.skip(2)?
+    let len = head.u32_le()?.to_u64()
+    if len < 8 || len > messages.len() - at { fail rdp.Error.Malformed { part: .Update } }
+    let body = messages[at + 8..at + len]
+    at += len
+    let r = rdp.Reader.new(body)
+    match code {
+        0x01 => {
+            let surface = r.u16_le()?
+            let codec = Codec.from_code(r.u16_le()?)?
+            r.skip(1)?
+            let area = read_rect(mut r)?
+            .Draw { surface, codec, area, data: sized(body, mut r)? }
+        }
+        0x02 => {
+            let surface = r.u16_le()?
+            if r.u16_le()? != PROGRESSIVE { fail rdp.Error.Unsupported { part: .Update } }
+            r.skip(5)?
+            .Refine { surface, data: sized(body, mut r)? }
+        }
+        0x03 => .EndRefine { surface: r.u16_le()? },
+        0x04 => {
+            let surface = r.u16_le()?
+            let color = r.u32_le()?
+            .Fill { surface, color, rects: listed(body, mut r, 8)? }
+        }
+        0x05 => {
+            let from = r.u16_le()?
+            let to = r.u16_le()?
+            let area = read_rect(mut r)?
+            .Copy { from, to, area, points: listed(body, mut r, 4)? }
+        }
+        0x06 => {
+            let surface = r.u16_le()?
+            r.skip(8)?
+            .Keep { surface, slot: r.u16_le()?, area: read_rect(mut r)? }
+        }
+        0x07 => {
+            let slot = r.u16_le()?
+            let surface = r.u16_le()?
+            .Recall { slot, surface, points: listed(body, mut r, 4)? }
+        }
+        0x08 => .Drop { slot: r.u16_le()? },
+        0x09 => .CreateSurface { surface: r.u16_le()?, width: r.u16_le()?, height: r.u16_le()? },
+        0x0A => .DeleteSurface { surface: r.u16_le()? },
+        0x0B => {
+            r.skip(4)?
+            .Start { frame: r.u32_le()? }
+        }
+        0x0C => .End { frame: r.u32_le()? },
+        0x0E => .Reset { width: r.u32_le()?, height: r.u32_le()? },
+        0x0F => {
+            let surface = r.u16_le()?
+            r.skip(2)?
+            .ShowSurface { surface, x: r.u32_le()?, y: r.u32_le()? }
+        }
+        0x13 => {
+            let number = r.u32_le()?
+            let size = r.u32_le()?
+            .Confirm(Version { number, flags: if size >= 4 { r.u32_le()? } else { 0 } })
+        }
+        _ => .Other,
+    }
+}
+
+/// The bytes after their length.
+priv fn sized(body: [u8], mut r: rdp.Reader) -> [u8] fails { rdp.Error } {
+    let len = r.u32_le()?.to_u64()
+    if len > r.remaining() { fail rdp.Error.Truncated { at: r.pos() } }
+    body[r.pos()..r.pos() + len]
+}
+
+/// A list of items of `size` bytes, after their number.
+priv fn listed(body: [u8], mut r: rdp.Reader, size: u64) -> [u8] fails { rdp.Error } {
+    let len = r.u16_le()?.to_u64() * size
+    if len > r.remaining() { fail rdp.Error.Truncated { at: r.pos() } }
+    body[r.pos()..r.pos() + len]
 }
 
 /// Appends what precedes the H.264 stream in a `Draw`: which parts of the decoded picture to show.
@@ -141,6 +324,14 @@ pub fn push_h264_areas(mut out: Vec<u8>, areas: [rdp.codec.Rect], quantizer: u8)
     }
 }
 
+/// Splits what a `Draw` in H.264 holds into the areas to show and the stream.
+pub fn read_h264_areas(data: [u8]) -> (Vec<rdp.codec.Rect>, [u8]) fails { rdp.Error } {
+    let r = rdp.Reader.new(data)
+    let count = r.u32_le()?.to_u64()
+    if count > r.remaining() / 10 { fail rdp.Error.Malformed { part: .Update } }
+    (read_rects(data[4..4 + count * 8])?, data[4 + count * 10..])
+}
+
 /// From client to server.
 @derive(Eq, Show)
 pub enum Report {
@@ -151,6 +342,43 @@ pub enum Report {
     CacheOffer,
     /// Nothing a server has to act on.
     Other,
+}
+
+/// The versions this client speaks. Later ones require H.264 with full color.
+pub fn offered_versions(h264: bool) -> Vec<Version> {
+    [Version { number: 0x0008_0004, flags: 0 }, Version { number: 0x0008_0105, flags: if h264 { WITH_AVC420 } else { 0 } }]
+}
+
+/// Appends `report`. `Other` stands for nothing and appends nothing.
+pub fn Report.encode(report: Report, mut out: Vec<u8>) {
+    let at = out.len()
+    let code: u16 = match report {
+        .Shown { .. } => 0x0D,
+        .CacheOffer => 0x10,
+        .Versions(_) => 0x12,
+        .Other => return,
+    }
+    out.push_u16_le(code)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    match report {
+        .Versions(versions) => {
+            out.push_u16_le(versions.len().to_u16())
+            for v in versions {
+                out.push_u32_le(v.number)
+                out.push_u32_le(4)
+                out.push_u32_le(v.flags)
+            }
+        }
+        .Shown { frame, silent } => {
+            out.push_u32_le(if silent { 0xFFFF_FFFF } else { 0 })
+            out.push_u32_le(frame)
+            out.push_u32_le(frame)
+        }
+        .CacheOffer => out.push_u16_le(0),
+        .Other => {}
+    }
+    out.put_u32_le(at + 4, (out.len() - at).to_u32())
 }
 
 /// Takes the next message off `r`.
