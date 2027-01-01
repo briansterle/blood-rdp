@@ -108,6 +108,20 @@ test "graphics reports of a client without the pipeline are passed over" {
     assert !p.is_ready()
 }
 
+test "a client may begin the graphics anew" {
+    let tx: Vec<u8> = []
+    let p = towards(true, false, mut tx)
+    assert say(mut p, VERSION, mut tx)
+    assert say(mut p, [0x10, 1, 0, 0, 0, 0], mut tx)
+    let offer: Vec<u8> = [0x30, 1]
+    rdp.graphics.Report.Versions(rdp.graphics.offered_versions(true)).encode(mut offer)
+    for _ in 0..2 {
+        tx.clear()
+        assert say(mut p, offer, mut tx)
+        assert p.is_ready() && tx.len() > 0 // with a confirmation and a new surface each time
+    }
+}
+
 test "no dynamic message traps" (seed: u64, mut tape: std.Tape) {
     let tx: Vec<u8> = []
     let p = towards(tape.pick(2) == 0, true, mut tx)
