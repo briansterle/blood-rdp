@@ -18,7 +18,10 @@ typedef struct rx_selection {
     xcb_atom_t utf8_string;
     xcb_atom_t targets;
     xcb_atom_t incr;
+    /* Where the current transfer arrives. The next one uses another, in case two overlap. */
+    xcb_atom_t props[4];
     xcb_atom_t prop;
+    unsigned turn;
 
     /* Text served to X11 clients when we own CLIPBOARD. */
     int owning;
@@ -86,14 +89,17 @@ rx_selection *rx_open(const uint8_t *name, size_t n, uint64_t limit) {
     xcb_intern_atom_cookie_t c_utf8 = intern(s->x, "UTF8_STRING");
     xcb_intern_atom_cookie_t c_targets = intern(s->x, "TARGETS");
     xcb_intern_atom_cookie_t c_incr = intern(s->x, "INCR");
-    xcb_intern_atom_cookie_t c_prop = intern(s->x, "BLOOD_RDP_CLIPBOARD");
+    xcb_intern_atom_cookie_t c_props[4];
+    static const char *const names[4] = {"BLOOD_RDP_0", "BLOOD_RDP_1", "BLOOD_RDP_2", "BLOOD_RDP_3"};
+    for (int i = 0; i < 4; i++) c_props[i] = intern(s->x, names[i]);
 
     free(xcb_xfixes_query_version_reply(s->x, ver, NULL));
     s->clipboard = get_atom(s->x, c_clip);
     s->utf8_string = get_atom(s->x, c_utf8);
     s->targets = get_atom(s->x, c_targets);
     s->incr = get_atom(s->x, c_incr);
-    s->prop = get_atom(s->x, c_prop);
+    for (int i = 0; i < 4; i++) s->props[i] = get_atom(s->x, c_props[i]);
+    s->prop = s->props[0];
     if (!s->clipboard || !s->utf8_string || !s->targets || !s->incr || !s->prop) goto fail;
 
     s->win = xcb_generate_id(s->x);
@@ -152,7 +158,11 @@ static void read_property(rx_selection *s, int from_incr) {
     xcb_get_property_reply_t *r = xcb_get_property_reply(
         s->x, xcb_get_property(s->x, 1, s->win, s->prop, XCB_GET_PROPERTY_TYPE_ANY, 0, long_len),
         NULL);
-    if (!r) return;
+    /* An empty property ends a transfer. One that is not there just has nothing new yet. */
+    if (!r || r->type == XCB_ATOM_NONE) {
+        free(r);
+        return;
+    }
 
     int raw_len = xcb_get_property_value_length(r);
     size_t len = raw_len > 0 ? (size_t)raw_len : 0;
@@ -213,8 +223,13 @@ static void handle_request(rx_selection *s, const xcb_selection_request_event_t 
 
 /* Returns -1 if no new text arrived, or the byte length of the ready UTF-8 text (including 0). */
 int64_t rx_poll(rx_selection *s) {
-    xcb_generic_event_t *event;
-    while ((event = xcb_poll_for_event(s->x))) {
+    for (;;) {
+        xcb_generic_event_t *event = xcb_poll_for_event(s->x);
+        if (!event) {
+            /* Sending may read events too, which would not wake the caller any more. */
+            xcb_flush(s->x);
+            if (!(event = xcb_poll_for_queued_event(s->x))) break;
+        }
         uint8_t type = event->response_type & 0x7F;
         if (type == s->fixes_event) {
             const xcb_xfixes_selection_notify_event_t *ev =
@@ -223,12 +238,13 @@ int64_t rx_poll(rx_selection *s) {
                 s->in_incr = 0;
                 s->in_len = 0;
                 s->in_overflow = 0;
+                s->prop = s->props[++s->turn % 4];
                 xcb_convert_selection(s->x, s->win, s->clipboard, s->utf8_string, s->prop,
                                       XCB_CURRENT_TIME);
             }
         } else if (type == XCB_SELECTION_NOTIFY) {
             const xcb_selection_notify_event_t *ev = (const xcb_selection_notify_event_t *)event;
-            if (ev->requestor == s->win && ev->selection == s->clipboard && ev->property != XCB_ATOM_NONE) {
+            if (ev->requestor == s->win && ev->selection == s->clipboard && ev->property == s->prop) {
                 read_property(s, 0);
             }
         } else if (type == XCB_PROPERTY_NOTIFY) {
@@ -245,7 +261,6 @@ int64_t rx_poll(rx_selection *s) {
         }
         free(event);
     }
-    xcb_flush(s->x);
     return s->has_ready ? (int64_t)s->ready_len : -1;
 }
 

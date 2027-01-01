@@ -21,9 +21,6 @@ pub linear struct Client {
 /// As many pointer shapes as the capabilities promise to keep, and one more, as some servers count from one.
 const POINTER_SLOTS: u16 = 26
 
-/// Default time limit for connecting and completing the handshake.
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
-
 /// Connects over `link`, which must already be secured, and answers until the session is active.
 priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, deadline: rdp.link.Deadline) -> rdp.Session needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let state = handshake.secured(mut link.tx)
@@ -50,17 +47,12 @@ priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ClientHandshake, d
     fail rdp.link.Error.Closed
 }
 
-/// Connects to `host`. `trust` sees the certificate's SHA-256 before anything secret is sent.
-pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    Client.connect_within(host, port, move options, DEFAULT_CONNECT_TIMEOUT_MS, trust)?
-}
-
-/// Like `Client.connect`, failing with `TimedOut` if the handshake takes longer than `timeout_ms`.
-pub fn Client.connect_within(host: str, port: u16, move options: rdp.ClientOptions, timeout_ms: u64, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let deadline = rdp.link.Deadline.after(timeout_ms)
+/// Connects to `host` before the `deadline`. `trust` sees the certificate's SHA-256 before anything
+/// secret is sent.
+pub fn Client.connect(host: str, port: u16, move options: rdp.ClientOptions, deadline: rdp.link.Deadline, trust: [u8; 32] -> bool) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let info = options.info
     let login = rdp.nla.Login { user: info.user.clone(), domain: info.domain.clone(), password: info.password.clone() }
-    let fd = rdp.link.dial(host, port)?
+    let fd = rdp.link.dial(host, port, deadline)?
     let hello: Vec<u8> = []
     let handshake = rdp.ClientHandshake.start(options, mut hello)
     let (secured, security) = negotiate(fd, move handshake, hello, deadline) catch {
@@ -75,11 +67,11 @@ pub fn Client.connect_within(host: str, port: u16, move options: rdp.ClientOptio
             fail rdp.link.Error.Tls(e)
         }
     }
-    let link = rdp.link.Link.secure_within(move fd, move tls, deadline)?
+    let link = rdp.link.Link.secure(move fd, move tls, deadline)?
     errdefer link.close()
     let fingerprint = link.fingerprint()?
     if !trust(fingerprint) { fail rdp.link.Error.Untrusted { fingerprint: std.enc.hex_str(fingerprint) } }
-    if security == .Nla { link.log_in_within(login, host, deadline)? }
+    if security == .Nla { link.log_in(login, host, deadline)? }
     let session = activate(mut link, move secured, deadline)?
     let screen = Screen.new(session.desktop)
     let clip_channel: Option<rdp.ChannelId> = .None
@@ -103,7 +95,7 @@ pub fn Client.connect_within(host: str, port: u16, move options: rdp.ClientOptio
 priv fn negotiate(fd: std.os.Fd, move handshake: rdp.ClientHandshake, hello: [u8], deadline: rdp.link.Deadline) -> (rdp.ClientHandshake, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { rdp.link.Error, rdp.Error } {
     std.sys.Net.send(fd, hello) catch { e => fail rdp.link.Error.Network(e) }
     let rx = std.bytes.Bytes.new()
-    let len = rdp.link.read_plain_pdu_within(fd, mut rx, deadline)?
+    let len = rdp.link.read_plain_pdu(fd, mut rx, deadline)?
     // Nothing may follow the confirm in plaintext: it would be read as if it came after TLS.
     if len != rx.len() { fail rdp.Error.Malformed { part: .Negotiation } }
     let unused: Vec<u8> = []
@@ -206,11 +198,9 @@ pub fn Client.set_clipboard(mut c: Client, text: str) needs { std.sys.Net, rdp.t
     if out.len() > 0 { c.link.flush()? }
 }
 
-/// Asks the server to resize the desktop to `desktop` if DisplayControl is open.
-pub fn Client.request_resize(mut c: Client, desktop: rdp.Desktop) -> bool needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
-    if !c.pipeline.resize(desktop, mut c.link.tx) { return false }
-    c.link.flush()?
-    true
+/// Asks the server for another desktop, if it lets clients do so. `session.desktop` changes once it agrees.
+pub fn Client.request(mut c: Client, layout: rdp.MonitorLayout) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error } {
+    if c.pipeline.resize(layout, mut c.link.tx) { c.link.flush()? }
 }
 
 priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {

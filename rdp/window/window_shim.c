@@ -9,7 +9,7 @@ enum { EV_NONE, EV_QUIT, EV_SOCKET, EV_KEY, EV_MOVE, EV_BUTTON, EV_WHEEL, EV_FOC
 
 typedef struct rw_event {
     uint32_t kind;
-    int32_t code; /* HID usage, SDL button or focus gained */
+    int32_t code; /* HID usage, SDL button, focus gained or pixels per point in percent */
     int32_t down;
     int32_t x, y; /* desktop pixels, or wheel steps in 1/120 notch */
     uint32_t locks;
@@ -228,10 +228,11 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
         out->kind = EV_RESIZED;
         out->x = pw;
         out->y = ph;
+        out->code = (int32_t)(SDL_GetWindowPixelDensity(w->window) * 100.0f + 0.5f);
         break;
     }
     case SDL_EVENT_WINDOW_EXPOSED: w->stale = true; out->kind = EV_EXPOSED; break;
-    case SDL_EVENT_CLIPBOARD_UPDATE: out->kind = EV_CLIPBOARD; break;
+    case SDL_EVENT_CLIPBOARD_UPDATE: out->kind = e.clipboard.owner ? EV_NONE : EV_CLIPBOARD; break;
     default: out->kind = EV_NONE; break;
     }
     return 1;

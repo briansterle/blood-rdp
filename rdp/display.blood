@@ -52,8 +52,8 @@ pub fn normalize_desktop(desktop: Desktop) -> Desktop {
     Desktop { width: even_w.to_u16(), height: h.to_u16() }
 }
 
-/// Builds a single primary monitor entry for `desktop`.
-pub fn MonitorLayout.primary(desktop: Desktop) -> MonitorLayout {
+/// One primary monitor of this size, whose content is drawn at `scale` percent.
+pub fn MonitorLayout.primary(desktop: Desktop, scale: u32) -> MonitorLayout {
     let size = normalize_desktop(desktop)
     let width = size.width.to_u32()
     let height = size.height.to_u32()
@@ -69,7 +69,7 @@ pub fn MonitorLayout.primary(desktop: Desktop) -> MonitorLayout {
         physical_width: phys_w
         physical_height: phys_h
         orientation: 0
-        desktop_scale: 100
+        desktop_scale: std.num.clamp(scale, 100, 500)
         device_scale: 100
     }
 }

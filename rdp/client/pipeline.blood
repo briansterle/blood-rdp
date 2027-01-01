@@ -25,7 +25,7 @@ linear struct Pipeline {
     priv disp_parts: Vec<u8>
     priv disp_expected: u64
     /// Latest resize asked before the server sent display control caps.
-    priv pending_resize: Option<rdp.Desktop>
+    priv pending_resize: Option<rdp.MonitorLayout>
 }
 
 fn Pipeline.open(session: rdp.Session) -> Pipeline needs { rdp.h264.Sys } {
@@ -124,16 +124,16 @@ fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Ve
 }
 
 /// Asks the server to resize the desktop over DisplayControl, or remembers it until caps arrive.
-fn Pipeline.resize(mut p: Pipeline, desktop: rdp.Desktop, mut tx: Vec<u8>) -> bool {
+fn Pipeline.resize(mut p: Pipeline, layout: rdp.MonitorLayout, mut tx: Vec<u8>) -> bool {
     let .Some(via) = p.via else { return false }
     let .Some(channel) = p.disp_channel else { return false }
     let .Some(caps) = p.disp_caps else {
-        p.pending_resize = .Some(desktop)
+        p.pending_resize = .Some(layout)
         return false
     }
     if caps.max_monitors == 0 { return false }
     let message: Vec<u8> = []
-    rdp.encode_monitor_layout([rdp.MonitorLayout.primary(desktop)], mut message)
+    rdp.encode_monitor_layout([layout], mut message)
     rdp.push_dynamic(mut tx, p.from, via, channel, message)
     true
 }
@@ -149,7 +149,7 @@ priv fn Pipeline.finish_display_parts(mut p: Pipeline, mut tx: Vec<u8>) {
 priv fn Pipeline.receive_display(mut p: Pipeline, message: [u8], mut tx: Vec<u8>) {
     let .Ok(caps) = (try rdp.DisplayCaps.decode(message)) else { return }
     p.disp_caps = .Some(caps)
-    if std.mem.take(mut p.pending_resize) is .Some(desktop) { let _ = p.resize(desktop, mut tx) }
+    if std.mem.take(mut p.pending_resize) is .Some(layout) { let _ = p.resize(layout, mut tx) }
 }
 
 priv fn Pipeline.answer(p: Pipeline, message: [u8], mut tx: Vec<u8>) { if p.via is .Some(via) { rdp.push_message(mut tx, p.from, via, message) } }

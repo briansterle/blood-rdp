@@ -49,6 +49,21 @@ test "client and server exchange text both ways with long format names" {
     assert to_server.len() == 0
 }
 
+test "the same text can be copied again after the peer copied something else" {
+    let client = Clipboard.new(.Client)
+    let to_server: Vec<Vec<u8>> = []
+    assert client.receive(b"\x01\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
+    client.set_local("again", mut to_server)
+    to_server.clear()
+    client.set_local("again", mut to_server)
+    assert to_server.len() == 0
+    // A format list without text: the peer copied a picture, say.
+    assert client.receive(b"\x02\x00\x00\x00\x00\x00\x00\x00", mut to_server)? == .None
+    to_server.clear()
+    client.set_local("again", mut to_server)
+    assert to_server.len() == 1
+}
+
 test "emoji and empty text survive the clipboard wire" {
     let client = Clipboard.new(.Client)
     let server = Clipboard.new(.Server)

@@ -2,7 +2,7 @@
 namespace rdp.link
 
 /// Logs in to `host`. Only the real owner of the certificate learns the password.
-pub fn Link.log_in(mut link: Link, login: rdp.nla.Login, host: str) needs { std.sys.Net, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
+pub fn Link.log_in(mut link: Link, login: rdp.nla.Login, host: str, deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
     let seeds = rdp.nla.ClientSeeds { nonce: [0; 8], session: [0; 16], binding: [0; 32] }
     rdp.tls.random(mut seeds.nonce)
     rdp.tls.random(mut seeds.session)
@@ -10,28 +10,7 @@ pub fn Link.log_in(mut link: Link, login: rdp.nla.Login, host: str) needs { std.
     let state = rdp.nla.ClientLogin.start(login.clone(), host, link.server_key()?, seeds, mut link.tx)
     while true {
         link.flush()?
-        let request = link.read_request() catch {
-            Error.Closed => fail rdp.nla.Error.Denied(.Unexplained),
-            e => fail e,
-        }
-        match state.step(request, mut link.tx)? {
-            .Continue(next) => state = next,
-            .Done => break,
-        }
-    }
-    link.flush()?
-}
-
-/// Like `Link.log_in`, failing with `TimedOut` once `deadline` expires.
-pub fn Link.log_in_within(mut link: Link, login: rdp.nla.Login, host: str, deadline: Deadline) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
-    let seeds = rdp.nla.ClientSeeds { nonce: [0; 8], session: [0; 16], binding: [0; 32] }
-    rdp.tls.random(mut seeds.nonce)
-    rdp.tls.random(mut seeds.session)
-    rdp.tls.random(mut seeds.binding)
-    let state = rdp.nla.ClientLogin.start(login.clone(), host, link.server_key()?, seeds, mut link.tx)
-    while true {
-        link.flush()?
-        let request = link.read_request_within(deadline) catch {
+        let request = link.read_request(deadline) catch {
             Error.Closed => fail rdp.nla.Error.Denied(.Unexplained),
             e => fail e,
         }
@@ -44,12 +23,12 @@ pub fn Link.log_in_within(mut link: Link, login: rdp.nla.Login, host: str, deadl
 }
 
 /// Makes the client log in, and returns who it is. `lookup` gives a password hash by user and domain.
-pub fn Link.check_login(mut link: Link, computer: str, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> rdp.nla.Login needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
+pub fn Link.check_login(mut link: Link, computer: str, deadline: Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> rdp.nla.Login needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.Error, rdp.nla.Error } {
     let nonce: [u8; 8] = [0; 8]
     rdp.tls.random(mut nonce)
     let state = rdp.nla.ServerLogin.new(computer, link.server_key()?, nonce, windows_time())
     while true {
-        let request = link.read_request()?
+        let request = link.read_request(deadline)?
         let step = state.step(request, lookup, mut link.tx) catch {
             e => {
                 link.flush() ?? () // tells the client why, if it still listens
@@ -68,19 +47,7 @@ pub fn Link.check_login(mut link: Link, computer: str, lookup: (str, str) -> Opt
 /// 100 ns steps since 1601.
 priv fn windows_time() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 100).to_u64() + 116_444_736_000_000_000 }
 
-priv fn Link.read_request(mut link: Link) -> Vec<u8> needs { std.sys.Net, rdp.tls.Sys } fails { Error, rdp.nla.Error } {
-    while true {
-        if rdp.nla.request_len(link.rx)? is .Some(len) {
-            let request = link.rx.view_range(0, len).to_vec()
-            link.rx.consume(len)
-            return request
-        }
-        link.fill()?
-    }
-    []
-}
-
-priv fn Link.read_request_within(mut link: Link, deadline: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.nla.Error } {
+priv fn Link.read_request(mut link: Link, deadline: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { Error, rdp.nla.Error } {
     while true {
         if rdp.nla.request_len(link.rx)? is .Some(len) {
             let request = link.rx.view_range(0, len).to_vec()

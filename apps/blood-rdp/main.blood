@@ -9,8 +9,8 @@ priv struct Cli {
     @cli.Command(last_wins: true, default: "1280x720", value_name: "WxH", help: "desktop size") size: str
     @cli.Command(last_wins: true, value_name: "FILE", help: "save the screen as PNG and exit") screenshot: Option<str>
     @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "how long to draw before --screenshot") settle_ms: u64
-    @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "connect and handshake time limit") timeout: u64
-    @cli.Command(help: "replace a changed server certificate in known_hosts") replace_pin: bool
+    @cli.Command(last_wins: true, default: "15", value_name: "SEC", help: "how long connecting may take") timeout: u64
+    @cli.Command(help: "accept a changed server certificate and remember it") replace_pin: bool
 }
 
 /// A problem to report to the user.
@@ -58,8 +58,7 @@ priv fn connect(args: Cli) -> rdp.client.Client needs { std.sys.Net, std.sys.Dns
     let pins = read_pins(folder) catch { _ => fail Stop { message: "cannot read $folder/known_hosts" } }
     let known = pinned(pins, server)
     let started = std.time.Timer.start()
-    let timeout_ms = if args.timeout == 0 { rdp.client.DEFAULT_CONNECT_TIMEOUT_MS } else { args.timeout * 1000 }
-    let client = rdp.client.Client.connect_within(args.host, args.port, options, timeout_ms) { fingerprint =>
+    let client = rdp.client.Client.connect(args.host, args.port, options, rdp.link.Deadline.after(args.timeout.saturating_mul(1000))) { fingerprint =>
         match known {
             .Some(pin) => args.replace_pin || pin == std.enc.hex_str(fingerprint),
             .None => true,
@@ -92,12 +91,17 @@ priv fn screenshot(args: Cli, path: str) needs { std.sys.Net, std.sys.Dns, std.s
     std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
 }
 
+/// How long a server may take to change its size before it is asked again.
+const RESIZE_MS: u64 = 1000
+
 /// Runs the session in a window until the user closes it or the server ends it.
 priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error, rdp.window.Error } {
     let client = connect(args)?
     defer client.close()
     let size = client.session.desktop
-    let requested_size = size
+    // The size of the window, and the one the server was last asked for.
+    let (wanted, asked) = (rdp.MonitorLayout.primary(size, 100), rdp.MonitorLayout.primary(size, 100))
+    let waiting = std.time.Timer.start()
     let window = rdp.window.Window.open("${args.host} - Blood-RDP", size, client.fd())?
     defer window.close()
     let events: Vec<rdp.window.Event> = []
@@ -107,8 +111,13 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
     while true {
         if client.session.desktop != size {
             size = client.session.desktop
-            requested_size = size
             window.resize(size)?
+        }
+        // Dragging an edge makes many sizes. The server hears the newest one when it is done with the last.
+        if wanted != asked && ((asked.width, asked.height) == (size.width.to_u32(), size.height.to_u32()) || waiting.elapsed_ms() > RESIZE_MS) {
+            asked = wanted
+            waiting = std.time.Timer.start()
+            client.request(asked)?
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
         if client.take_clipboard() is .Some(text) { window.set_clipboard(text) }
@@ -118,28 +127,16 @@ priv fn interactive(args: Cli) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, s
         events.clear()
         input.clear()
         window.wait(mut events)
-        let want_resize: Option<rdp.Desktop> = .None
         for event in events {
             match event {
                 .Quit => return,
                 .Input(one) => input.push(one),
-                .Resized(next) => want_resize = .Some(next),
+                .Resized { size: pixels, scale } => wanted = rdp.MonitorLayout.primary(pixels, scale),
                 .Readable | .Exposed | .Clipboard => {} // handled below and on the next turn
             }
         }
         // Input leaves before pictures are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
-        if want_resize is .Some(next) {
-            let w = next.width.to_u32()
-            let h = next.height.to_u32()
-            if w >= rdp.MIN_DISPLAY_SIDE && h >= rdp.MIN_DISPLAY_SIDE {
-                let target = rdp.normalize_desktop(next)
-                if target != requested_size {
-                    requested_size = target
-                    let _ = client.request_resize(target)?
-                }
-            }
-        }
         if events.contains(.Clipboard) {
             if window.clipboard() is .Some(text) { client.set_clipboard(text)? }
         }
@@ -170,7 +167,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             rdp.link.Error.Closed => complain("the server ended the session"),
             rdp.link.Error.Unreachable { host } => complain("cannot reach $host"),
             rdp.link.Error.TimedOut => complain("timed out while connecting to the server"),
-            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, remove its line from known_hosts. New one: $fingerprint"),
+            rdp.link.Error.Untrusted { fingerprint } => complain("the server's certificate is not the one seen before. If that is expected, connect once with --replace-pin. New one: $fingerprint"),
             rdp.link.Error.Network(e) => complain("network error: $e"),
             rdp.link.Error.Tls(e) => complain("TLS failed: $e"),
             rdp.Error.Refused(.NlaRequired) => complain("the server wants a user name and password: give -u and set BLOOD_RDP_PASSWORD"),

@@ -83,17 +83,17 @@ pub linear struct Peer {
 
 /// Takes a fresh TCP connection through security and the handshake. If `options` ask for a login,
 /// `lookup` gives a password hash by user and domain.
-pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.os.Libc, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
-    let (handshake, tls, security) = greet(fd, identity, options) catch {
+pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline, lookup: (str, str) -> Option<rdp.nla.NtHash>) -> Peer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
+    let (handshake, tls, security) = greet(fd, identity, options, deadline) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             fail e
         }
     }
-    let link = rdp.link.Link.secure(move fd, move tls)?
+    let link = rdp.link.Link.secure(move fd, move tls, deadline)?
     errdefer link.close()
-    let login: Option<rdp.nla.Login> = if security == .Nla { .Some(link.check_login(COMPUTER, lookup)?) } else { .None }
-    let (session, client, claimed) = activate(mut link, move handshake)?
+    let login: Option<rdp.nla.Login> = if security == .Nla { .Some(link.check_login(COMPUTER, deadline, lookup)?) } else { .None }
+    let (session, client, claimed) = activate(mut link, move handshake, deadline)?
     // What the client logged in as counts, not what it says afterwards.
     let info = match login {
         .Some(who) => rdp.ClientInfo { user: who.user, domain: who.domain, password: who.password, ..claimed },
@@ -151,9 +151,9 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
 const COMPUTER: str = "BLOOD-RDP"
 
 /// Settles on a security protocol in plaintext.
-priv fn greet(fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions) -> (rdp.ServerHandshake, rdp.tls.Tls, rdp.Security) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn greet(fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOptions, deadline: rdp.link.Deadline) -> (rdp.ServerHandshake, rdp.tls.Tls, rdp.Security) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let rx = std.bytes.Bytes.new()
-    let len = rdp.link.read_plain_pdu(fd, mut rx)?
+    let len = rdp.link.read_plain_pdu(fd, mut rx, deadline)?
     // A client speaks TLS only after the confirm, so nothing may follow the request yet.
     if len != rx.len() { fail rdp.Error.Malformed { part: .Negotiation } }
     let tx: Vec<u8> = []
@@ -169,13 +169,13 @@ priv fn greet(fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.ServerOpti
     }
 }
 
-priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ServerHandshake) -> (rdp.Session, rdp.ClientData, rdp.ClientInfo) needs { std.sys.Net, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
+priv fn activate(mut link: rdp.link.Link, move handshake: rdp.ServerHandshake, deadline: rdp.link.Deadline) -> (rdp.Session, rdp.ClientData, rdp.ClientInfo) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, rdp.tls.Sys } fails { rdp.link.Error, rdp.Error } {
     let state = handshake.secured()
     while true {
         match rdp.Frame.peek(link.rx)? {
             .Incomplete => {
                 link.flush()?
-                link.fill()?
+                link.fill_within(deadline)?
             }
             .Fast { len, .. } => link.rx.consume(len), // input before there is a desktop
             .Slow { len } => {

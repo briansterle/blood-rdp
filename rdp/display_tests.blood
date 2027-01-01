@@ -27,7 +27,7 @@ test "primary monitor layout normalizes size and survives the wire" {
     let clamped = normalize_desktop(Desktop { width: 9999, height: 9999 })
     assert clamped == Desktop { width: 8192, height: 8192 }
 
-    let layout = MonitorLayout.primary(Desktop { width: 1281, height: 720 })
+    let layout = MonitorLayout.primary(Desktop { width: 1281, height: 720 }, 100)
     assert layout.flags == DISPLAY_MONITOR_PRIMARY
     assert layout.width == 1280
     assert layout.height == 720
@@ -43,7 +43,7 @@ test "primary monitor layout normalizes size and survives the wire" {
 }
 
 test "monitor layout decoder rejects odd width, bad size, and invalid orientation" {
-    let base = MonitorLayout.primary(Desktop { width: 1024, height: 768 })
+    let base = MonitorLayout.primary(Desktop { width: 1024, height: 768 }, 100)
     let wire: Vec<u8> = []
     encode_monitor_layout([base], mut wire)
 

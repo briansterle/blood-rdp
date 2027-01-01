@@ -26,7 +26,7 @@ priv fn account(args: Cli) -> Option<Account> needs { std.sys.Env, std.sys.Stdio
 }
 
 /// Serves the next of the `arrivals` until it leaves.
-priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error, std.tasks.Timeout } {
+priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tls.Identity, account: Option<Account>, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.screen.Error } {
     if args.demo {
         let peer = accept(arrivals, identity, account, .None)?
         defer peer.close()
@@ -49,25 +49,15 @@ priv fn serve(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.tl
     share(mut peer, mut screen, selection, mut totals)?
 }
 
-priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, identity: rdp.tls.Identity, account: Option<Account>, desktop: Option<rdp.Desktop>) -> rdp.server.Peer needs { std.tasks.Tasks, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error, std.tasks.Timeout } {
+priv fn accept(arrivals: std.sync.Channel<std.os.Fd>, identity: rdp.tls.Identity, account: Option<Account>, desktop: Option<rdp.Desktop>) -> rdp.server.Peer needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.nla.Error } {
     let options = rdp.ServerOptions { require_nla: account is .Some(_), desktop }
-    // The time may run out just as the login ends. Then the client waits here, to be closed.
-    let admitted: std.sync.Channel<rdp.server.Peer> = std.sync.Channel.new(1)
-    defer std.sync.Channel.close_drain(move admitted) { move late => late.close() }
-    with_timeout(std.time.seconds(LOGIN_SECONDS)) {
-        let fd = arrivals.recv() catch { _ => fail rdp.link.Error.Closed }
-        let peer = rdp.server.Peer.accept(move fd, identity, options) { user, _ =>
-            match account {
-                .Some(known) if known.user.eq_ignore_ascii_case(user) => .Some(known.hash),
-                _ => .None,
-            }
-        }?
-        match admitted.send(move peer) {
-            .Ok(_) => {}
-            .Err(.Full { item } | .Closed { item }) => item.close(),
+    let fd = arrivals.recv() catch { _ => fail rdp.link.Error.Closed }
+    let peer = rdp.server.Peer.accept(move fd, identity, options, rdp.link.Deadline.after(LOGIN_MS)) { user, _ =>
+        match account {
+            .Some(known) if known.user.eq_ignore_ascii_case(user) => .Some(known.hash),
+            _ => .None,
         }
-    }
-    let peer = admitted.recv() catch { _ => fail rdp.link.Error.Closed }
+    }?
     let size = peer.session.desktop
     std.sys.Stdio.eprintln("client ${peer.info.user} at ${size.width}x${size.height}")
     peer
@@ -80,7 +70,7 @@ priv fn gave_up(reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("c
 const MAX_CLIENTS: u64 = 32
 
 /// How long a client may take to log in. People type their password before they connect.
-const LOGIN_SECONDS: i64 = 15
+const LOGIN_MS: u64 = 15_000
 
 /// Serves every client that comes, each in a task of its own.
 priv fn run(args: Cli) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, rdp.tls.Sys, rdp.h264.Sys, rdp.screen.Sys, rdp.selection.Sys } fails { Stop } {
@@ -128,13 +118,13 @@ priv fn attend(arrivals: std.sync.Channel<std.os.Fd>, args: Cli, identity: rdp.t
     let totals = Totals {}
     serve(arrivals, args, identity, account, mut totals) catch {
         rdp.link.Error.Closed => {} // the client left
-        std.tasks.Timeout => gave_up("the login took too long"),
         rdp.screen.Error.Unavailable => gave_up("there is no X11 display to share"),
         rdp.screen.Error.Lost => gave_up("the display is gone"),
-        rdp.screen.Error.Resized => gave_up("the screen changed size, so the client has to connect again"),
+        rdp.screen.Error.Resized => gave_up("the screen changed size at a bad moment"),
         rdp.link.Error.Network(e) => gave_up("network: $e"),
         rdp.link.Error.Tls(e) => gave_up("TLS: $e"),
-        rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } | rdp.link.Error.TimedOut => gave_up("unreachable"),
+        rdp.link.Error.TimedOut => gave_up("no login in time"),
+        rdp.link.Error.Unreachable { .. } | rdp.link.Error.Untrusted { .. } => gave_up("unreachable"),
         rdp.nla.Error.Denied(denial) => gave_up("login refused: $denial"),
         rdp.nla.Error.Intercepted => gave_up("the client saw another certificate"),
         rdp.nla.Error.Tampered => gave_up("broken login"),

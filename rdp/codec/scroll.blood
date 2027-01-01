@@ -96,9 +96,7 @@ priv fn Matcher.place(m: Matcher, key: u64) -> u64 {
     at
 }
 
-/// Finds what moved up or down within `area`, which starts at a tile. Make the copies in the order
-/// given and look at the result again: where several distances mix, one may read what another wrote.
-/// `is_sound` tells whether the peer has exactly what `old` shows in an area.
+/// How many tiles of `area` the peer has exactly.
 priv fn count_sound_tiles(area: Rect, is_sound: Rect -> bool) -> u64 {
     let count: u64 = 0
     let y0 = area.y / TILE
@@ -113,6 +111,9 @@ priv fn count_sound_tiles(area: Rect, is_sound: Rect -> bool) -> u64 {
     count
 }
 
+/// Finds what moved within `area`, which starts at a tile. Make the copies in the order given and
+/// look at the result again: where several distances mix, one may read what another wrote.
+/// `is_sound` tells whether the peer has exactly what `old` shows in an area.
 fn Matcher.moves(mut m: Matcher, old: Image, new: Image, area: Rect, is_sound: Rect -> bool) -> Vec<Move> {
     let moves: Vec<Move> = []
     let columns = (area.width + TILE - 1) / TILE
