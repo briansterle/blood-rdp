@@ -462,6 +462,9 @@ fail:
     return NULL;
 }
 
+/* Reads what is there already, as after a change. */
+void rx_look(rx_selection *s) { PostMessageW(s->hwnd, WM_CLIPBOARDUPDATE, 0, 0); }
+
 void rx_close(rx_selection *s) {
     if (!s) return;
     InterlockedExchange(&s->stop, 1);

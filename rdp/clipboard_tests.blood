@@ -71,6 +71,20 @@ test "a client always answers the greeting with a list" {
     assert sent.len() == 4 && sent[1] == sent[3] && sent[1].len() > 8
 }
 
+test "a server hears once that the client came with nothing" {
+    let empty = b"\x02\x00\x00\x00\x00\x00\x00\x00"
+    let server = Clipboard.new(.Server)
+    let sent: Vec<Vec<u8>> = []
+    assert server.receive(empty, false, mut sent)? == .Some(.Empty)
+    assert server.receive(empty, false, mut sent)? == .None
+    // What was copied here in the meantime has been announced already.
+    let busy = Clipboard.new(.Server)
+    busy.set_local(.Text("new"), mut sent)
+    assert busy.receive(empty, false, mut sent)? == .None
+    let client = Clipboard.new(.Client)
+    assert client.receive(empty, false, mut sent)? == .None
+}
+
 test "the same text can be copied again after the peer copied something else" {
     let client = Clipboard.new(.Client)
     let to_server: Vec<Vec<u8>> = []

@@ -35,6 +35,7 @@ priv fn exchange(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, mut mount
     while peer.take_clipboard() is .Some(news) {
         match news {
             .Arrived(clip) => screen.set_clip(clip)?,
+            .Empty => screen.look_at_clip(),
             .Offered => screen.promise_clip()?,
             .Missing => screen.refuse_clip()?,
             .Listed { list, files } => match mount.add(list, files) {

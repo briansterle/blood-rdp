@@ -115,6 +115,14 @@ int32_t rx_fd(void *s) { return of(s)->pipe[0]; }
 int32_t rx_wait(void *s, int32_t timeout_ms) { (void)s; (void)timeout_ms; return -1; }
 void rx_wake(void *s) { (void)s; }
 
+/* Counts what is there already as news. */
+void rx_look(void *s) {
+    RXClipboard *c = of(s);
+    pthread_mutex_lock(&c->lock);
+    c->known = -1;
+    pthread_mutex_unlock(&c->lock);
+}
+
 /* Returns the size of what somebody copied since the last call, which `rx_copy` hands out, or -1. */
 int64_t rx_poll(void *s) {
     @autoreleasepool {

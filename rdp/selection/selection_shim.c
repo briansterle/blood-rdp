@@ -332,6 +332,12 @@ static void handle_request(rx_selection *s, const xcb_selection_request_event_t 
     }
 }
 
+/* Asks for what is there already. Without an owner nothing comes. */
+void rx_look(rx_selection *s) {
+    if (!s->owning) ask(s, s->targets);
+    xcb_flush(s->x);
+}
+
 /* Returns -1 if nothing new arrived, or the byte length of what is ready (including 0). */
 int64_t rx_poll(rx_selection *s) {
     for (;;) {

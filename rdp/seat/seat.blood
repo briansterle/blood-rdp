@@ -146,6 +146,9 @@ pub fn Seat.take_clip(mut s: Seat) -> Option<rdp.Clip> needs { Sys } fails { Err
     if s.is_x11() { .None } else { s.desktops[0].take_clip() catch { e => fail from_wayland(e) } }
 }
 
+/// Has `take_clip` return what was copied before. The desktop on Wayland tells that by itself, if at all.
+pub fn Seat.look_at_clip(s: Seat) needs { Sys } { if s.selection is .Some(one) { one.look() } }
+
 /// Offers `clip` to all programs, also to those who wait for a promised picture.
 pub fn Seat.set_clip(mut s: Seat, clip: rdp.Clip) needs { Sys } fails { Error } {
     if s.selection is .Some(one) { one.set(clip) } else if !s.is_x11() { s.desktops[0].set_clip(clip) catch { e => fail from_wayland(e) } }

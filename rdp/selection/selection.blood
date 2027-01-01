@@ -12,6 +12,7 @@ pub shareable extern service Sys {
     priv fn wait(s: Handle, timeout_ms: i32) -> i32 = "rx_wait"
     priv fn wake(s: Handle) = "rx_wake"
     priv fn poll(s: Handle) -> i64 = "rx_poll"
+    priv fn look(s: Handle) = "rx_look"
     priv fn copy(s: Handle, mut out: [u8]) -> u64 = "rx_copy"
     priv fn kind(s: Handle) -> u32 = "rx_kind"
     priv fn set(s: Handle, kind: u32, data: [u8], more: [u8]) = "rx_set"
@@ -75,6 +76,9 @@ pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
         _ => .Text(std.text.from_utf8_lossy(buf)),
     })
 }
+
+/// Has `take` return what is there now, as if it had just been copied.
+pub fn Selection.look(s: Selection) needs { Sys } { Sys.look(s.handle) }
 
 /// Claims ownership of CLIPBOARD and serves `clip`, also to those who waited for a promised picture.
 pub fn Selection.set(s: Selection, clip: rdp.Clip) needs { Sys } {

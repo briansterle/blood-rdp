@@ -778,6 +778,7 @@ priv fn handle_clipboard(mut client: rdp.client.Client, window: rdp.window.Windo
     while client.take_clipboard() is .Some(news) {
         match news {
             .Arrived(clip) => window.set_clipboard(clip),
+            .Empty => {} // only servers hear this
             .Offered => offered = true,
             .Missing => offered = false,
             .Listed { list, files } => match mount.add(list, files) {

@@ -68,6 +68,8 @@ pub enum Clip {
 @derive(Eq)
 pub enum ClipboardNews {
     Arrived(Clip),
+    /// The client came with nothing copied, so what the server had before is good for both. Only servers hear this, once.
+    Empty,
     /// The peer has a picture, which `fetch` gets.
     Offered,
     /// What `fetch` was to get is not to be had.
@@ -97,6 +99,8 @@ pub enum ClipboardRole { Client, Server }
 pub struct Clipboard {
     priv role: ClipboardRole
     priv ready: bool
+    /// Whether the peer has sent a list yet.
+    priv heard: bool
     priv peer: Skills
     /// The newest content of either side, for the peer to fetch.
     priv held: Option<Clip>
@@ -120,6 +124,7 @@ pub fn Clipboard.new(role: ClipboardRole) -> Clipboard {
     Clipboard {
         role
         ready: false
+        heard: false
         peer: Skills {}
         held: .None
         known: false
@@ -208,6 +213,7 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
             if c.role == .Server && !c.ready { c.ready = true }
             let best = best_format(body, c.peer)?
             out.push(encode_header(CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, []))
+            let is_first = !std.mem.replace(mut c.heard, true)
             let hoped = c.offered.is_picture()
             c.overtaken = c.asked != .Nothing
             c.asked = .Nothing
@@ -220,6 +226,7 @@ pub fn Clipboard.receive(mut c: Clipboard, message: [u8], busy: bool, mut out: V
             if best == .Text || best is .Files { .. } { c.ask(mut out) }
             if best.is_picture() { return .Some(.Offered) }
             if hoped && best == .Nothing { return .Some(.Missing) }
+            if c.role == .Server && is_first && body.is_empty() && c.held is .None { return .Some(.Empty) }
         }
         CB_FORMAT_DATA_REQUEST => {
             let req = Reader.new(body)
