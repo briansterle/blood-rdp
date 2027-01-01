@@ -8,15 +8,27 @@ const MAX_NAME: u64 = 255
 
 /// The names on the way from the shared folder to a file; none for the folder itself. `.` and `..`
 /// are refused, and so is everything else that is not one plain name.
-fn split_path(path: str) -> Vec<str> fails { rdp.DriveFailure } {
+fn split_path(path: str) -> Vec<str> fails { rdp.DriveFailure } { split_path_on(path, std.os.target() is .Windows)? }
+
+fn split_path_on(path: str, windows: bool) -> Vec<str> fails { rdp.DriveFailure } {
     let names: Vec<str> = []
     for part in path.replace("\\", "/").split("/") {
         if part.is_empty() { continue }
         if part == "." || part == ".." || part.len() > MAX_NAME || part.contains("\0") { fail .BadName }
+        if windows && !is_plain_on_windows(part) { fail .BadName }
         if names.len() == MAX_DEPTH { fail .BadName }
         names.push(part.clone())
     }
     names
+}
+
+/// Whether Windows takes a name as it is written. It drops dots and spaces at the end, a colon leads to a hidden
+/// part of the file, and some names are devices in every folder, whatever comes after a dot.
+fn is_plain_on_windows(name: str) -> bool {
+    if name.ends_with(".") || name.ends_with(" ") || scalars(name).any({ c => c < 32 || c is ':' | '*' | '?' | '"' | '<' | '>' | '|' }) { return false }
+    let stem = name.split(".")[0].trim().upper()
+    let is_numbered = (stem.starts_with("COM") || stem.starts_with("LPT")) && scalars(stem).len() == 4
+    !(is_numbered || stem is "CON" | "PRN" | "AUX" | "NUL" | "CONIN$$" | "CONOUT$$")
 }
 
 /// The wildcards at the end of a pattern such as `\folder\*`, or `*` if there is nothing.

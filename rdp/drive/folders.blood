@@ -4,6 +4,8 @@ namespace rdp.drive
 pub shareable extern service Sys {
     priv fn room(folder: i32, mut total: u64, mut free: u64) -> i32 = "rd_room"
     priv fn room_path(path: [u8], mut total: u64, mut free: u64) -> i32 = "rd_room_path"
+    priv fn rename(folder: [u8], from: [u8], to: [u8], replace: bool) -> i32 = "rd_rename"
+    priv fn set_times(folder: [u8], name: [u8], accessed: u64, written: u64) -> i32 = "rd_set_times"
 }
 
 /// Most files open at a time, in all folders. Programs may have 1024 on most systems.

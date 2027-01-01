@@ -32,19 +32,31 @@ priv fn Folders.names_in(mut f: Folders, path: str, pattern: str) -> Vec<str> ne
 }
 
 /// A folder to share, next to a secret that must stay out of reach.
-priv fn playground(root: std.r#test.TempDir) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn playground(root: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(root.join("share/dir")?)?
     std.sys.Fs.make_dir_all(root.join("outside")?)?
     std.sys.Fs.write(root.join("share/a.txt")?, b"blood".to_vec())?
     std.sys.Fs.write(root.join("share/dir/b.txt")?, b"deep".to_vec())?
     std.sys.Fs.write(root.join("outside/secret")?, b"secret".to_vec())?
-    std.sys.Fs.symlink("../outside", root.join("share/out")?)?
-    std.sys.Fs.symlink("../outside/secret", root.join("share/link")?)?
-    std.sys.Fs.symlink("a.txt", root.join("share/inner")?)?
+    link("../outside", root.join("share/out")?)?
+    link("../outside/secret", root.join("share/link")?)?
+    link("a.txt", root.join("share/inner")?)?
+}
+
+/// Makes a link. Windows wants to know what it leads to, and lets only administrators and developers make one.
+priv fn link(target: str, place: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let kind = if target.ends_with("outside") || target.ends_with("share") { "/D" } else { "" }
+        let (at, to) = (place.replace("/", "\\"), target.replace("/", "\\"))
+        let made = std.sys.Process.run_status(std.sys.shell_command_for(.Windows, "mklink $kind \"$at\" \"$to\""))?
+        assert made.status is std.sys.Exit.Code { code: 0 }
+    } else {
+        std.sys.Fs.symlink(target, place)?
+    }
 }
 
 test "files are made, written, read, renamed and deleted" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -80,7 +92,7 @@ test "files are made, written, read, renamed and deleted" {
 }
 
 test "each way to open a file treats new and old ones as it should" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -110,7 +122,7 @@ test "each way to open a file treats new and old ones as it should" {
 }
 
 test "lists show files and folders that fit, and no links" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -143,7 +155,7 @@ test "lists show files and folders that fit, and no links" {
 }
 
 test "nothing outside the folder can be reached" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -178,7 +190,8 @@ test "nothing outside the folder can be reached" {
 }
 
 test "a folder that turns into a link meanwhile leads nowhere" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    if std.os.target() is .Windows { return } // does not let go of a folder with open files
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -188,7 +201,7 @@ test "a folder that turns into a link meanwhile leads nowhere" {
         let file = f.ask(writing("dir\\b.txt", .Open))?
         let folder = f.ask(reading("dir"))?
         std.sys.Fs.rename(root.join("share/dir")?, root.join("share/was")?)?
-        std.sys.Fs.symlink("../outside", root.join("share/dir")?)?
+        link("../outside", root.join("share/dir")?)?
         std.sys.Fs.write(root.join("outside/b.txt")?, b"not yours".to_vec())?
 
         // What was open is still the old file, wherever it is now.
@@ -211,6 +224,7 @@ test "a folder that turns into a link meanwhile leads nowhere" {
 }
 
 test "devices cannot be opened and are not listed" {
+    if std.os.target() is .Windows { return } // has no folder of them
     provide { std.os.Libc, Sys } {
         let f = Folders.new()
         defer f.close()
@@ -221,7 +235,7 @@ test "devices cannot be opened and are not listed" {
 }
 
 test "a folder shared for reading only stays as it is" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -253,7 +267,7 @@ test "a folder shared for reading only stays as it is" {
 }
 
 test "times and the mark against writing can be set" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -272,7 +286,7 @@ test "times and the mark against writing can be set" {
 }
 
 test "only empty folders are deleted" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -290,7 +304,7 @@ test "only empty folders are deleted" {
 }
 
 test "a server can have only so many files open, and a new start closes them" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
@@ -310,7 +324,7 @@ test "a server can have only so many files open, and a new start closes them" {
 }
 
 test "no request traps, whatever it says" (seed: u64, mut tape: std.Tape) {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Sys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, Sys } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?

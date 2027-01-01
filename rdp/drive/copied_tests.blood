@@ -8,13 +8,13 @@ priv fn names_of(files: [rdp.LocalFile]) -> Vec<str> {
 }
 
 test "a copied folder is listed with all that is in it" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         playground(root)?
-        std.sys.Fs.symlink(root.join("outside/secret")?, root.join("share/dir/other")?)?
-        std.sys.Fs.symlink(root.join("share")?, root.join("share/dir/round")?)?
-        std.sys.Fs.symlink(root.join("nowhere")?, root.join("share/dir/broken")?)?
+        link(root.join("outside/secret")?, root.join("share/dir/other")?)?
+        link(root.join("share")?, root.join("share/dir/round")?)?
+        link(root.join("nowhere")?, root.join("share/dir/broken")?)?
         let path = root.join("share")?
         let files = list_copied(["$path/", root.join("outside/secret")?])?
         // A link stands for its file, as with other ways to copy. The one to a folder leads in circles here.
@@ -34,7 +34,7 @@ test "a copied folder is listed with all that is in it" {
 }
 
 test "a name that the protocol cannot carry is not left out in silence" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let root = std.r#test.TempDir.new()?
         defer root.close_quiet()
         std.sys.Fs.write(root.join("a\\b")?, b"x".to_vec())?

@@ -212,8 +212,12 @@ fn make_change(share: Share, mut h: Handle, change: rdp.FileChange) needs { std.
                 let now = mode & OWNER_WRITES == 0
                 if wanted != now { std.os.fchmod(h.raw(), if wanted { mode & ~ANYONE_WRITES } else { mode | OWNER_WRITES })? }
             }
-            if (accessed is .Some(_) || written is .Some(_)) && !(std.os.target() is .Windows) {
-                std.os.futimens(h.raw(), std.os.FileTimes { access: timespec(accessed), modified: timespec(written) })?
+            if accessed is .Some(_) || written is .Some(_) {
+                if std.os.target() is .Windows {
+                    done_on_windows(Sys.set_times(std.bytes.of_str(share.path), std.bytes.of_str(std.text.join(h.names, "\\")), accessed ?? 0, written ?? 0))?
+                } else {
+                    std.os.futimens(h.raw(), std.os.FileTimes { access: timespec(accessed), modified: timespec(written) })?
+                }
             }
         }
         .Size { bytes } => resize(mut h, bytes)?,
@@ -234,9 +238,25 @@ fn make_change(share: Share, mut h: Handle, change: rdp.FileChange) needs { std.
             defer to.close_quiet()
             let other = target[target.len() - 1]
             if (look(to, other)? is .Some(_)) && !replace { fail .Exists }
-            from.rename_at_bytes(name, to, other)?
+            if std.os.target() is .Windows {
+                done_on_windows(Sys.rename(std.bytes.of_str(share.path), std.bytes.of_str(std.text.join(h.names, "\\")), std.bytes.of_str(std.text.join(target, "\\")), replace))?
+            } else {
+                from.rename_at_bytes(name, to, other)?
+            }
             h.names = target
         }
+    }
+}
+
+/// Blood's library cannot rename or set times by descriptor on Windows, so the shim does it by name. The folders on
+/// the way have just been opened without following links.
+priv fn done_on_windows(code: i32) fails { rdp.DriveFailure } {
+    match code {
+        0 => {}
+        1 => fail .Denied,
+        2 => fail .Exists,
+        3 => fail .NoSuchFile,
+        _ => fail .Other,
     }
 }
 

@@ -15,6 +15,15 @@ test "no path leads up or is out of proportion" {
     assert split_path("a\\".repeat(128))?.len() == 128
 }
 
+test "names that mean something else to Windows are refused there" {
+    for bad in ["C:", "a.txt:hidden", "a.txt::$$DATA", "dir.", "dir ", "con", "NUL.txt", "aux .x", "com1", "LPT9.log", "COM\u{B9}", "a\tb", "what?", "a|b", "..."] {
+        assert !is_plain_on_windows(bad)
+        assert (try split_path_on("dir\\$bad\\x", true)) == .Err(.BadName)
+        assert split_path_on("dir\\$bad", false)?.len() == 2
+    }
+    for good in [".profile", "a.b.c", "console", "com10", "com", "nul1", "übung (1).txt", "a'b&c%d"] { assert is_plain_on_windows(good) }
+}
+
 test "patterns fit names as on Windows" {
     for (pattern, name) in [
         ("*", "a"), ("*.*", "readme"), ("*.txt", "a.TXT"), ("a?c", "abc"), ("*a*b*", "xxaxxbxx"), ("READme", "readme"),
