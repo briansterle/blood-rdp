@@ -192,9 +192,17 @@ pub fn Tracker.changes(mut t: Tracker, image: Image, mut limit: u64, mut parts: 
     }
     for k in 0..open.len() {
         t.states[open[k]] = .Shown
-        if found[k].is_empty() { continue }
-        copy_tile(mut t.shown, image, found[k])
-        parts.push(found[k])
+        if !found[k].is_empty() { parts.push(found[k]) }
+    }
+    let width = image.width
+    std.tasks.par_for_chunks_mut(mut t.shown.pixels, width * TILE) { row, mut rows =>
+        for part in found {
+            if part.is_empty() || part.y / TILE != row { continue }
+            for y in part.y..part.y + part.height {
+                let at = (y - row * TILE) * width + part.x
+                let _ = std.slice.copy_from(mut rows[at..at + part.width], image.row(part.x, y, part.width))
+            }
+        }
     }
     t.open -= open.len()
     limit -= open.len()
