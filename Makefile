@@ -24,7 +24,7 @@ server:
 
 manager:
 	$(BLOOD) build blood_rdp_manager.main -o out/blood-rdp-manager
-	@$(draws) || { rm -f out/blood-rdp-manager; echo "the manager cannot draw: a library from README.md is missing"; exit 1; }
+	@$(draws) || { rm -f out/blood-rdp-manager; echo "the manager cannot draw: a library from BUILDING.md is missing"; exit 1; }
 
 test:
 	$(BLOOD) check
