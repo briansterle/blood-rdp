@@ -253,6 +253,15 @@ static int32_t next_frame(rh_decoders *d, uint32_t id, const uint8_t *data, size
     unsigned char *from[3] = {0};
     SBufferInfo info = {0};
     if ((*decoder)->DecodeFrameNoDelay(decoder, data, (int)size, from, &info) != 0) return -1;
+    /* OpenH264 keeps frames back that could have to be shown in another order. In RDP that is never so. */
+    int held = 0;
+    while ((*decoder)->GetOption(decoder, DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, &held) == 0 && held > 0) {
+        unsigned char *later[3] = {0};
+        SBufferInfo more = {0};
+        if ((*decoder)->FlushFrame(decoder, later, &more) != 0 || more.iBufferStatus != 1) break;
+        memcpy(from, later, sizeof from);
+        info = more;
+    }
     if (info.iBufferStatus != 1) return 0;
     const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
     if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;

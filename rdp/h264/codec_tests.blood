@@ -81,3 +81,22 @@ priv fn check_parameters(small: bool) needs { Sys } fails { Error } {
 test "a new scene does not change the parameter sets" {
     for small in [false, true] { provide { Sys } { check_parameters(small)? } }
 }
+
+/// Whether `data` has a frame that comes back at once, in a gray of this `level`.
+priv fn shows(decoder: Decoder, data: [u8], level: u32) -> bool needs { Sys } fails { Error } {
+    let back = rdp.codec.Image.new(64, 64)
+    decoder.decode_show(7, data, mut back, [0, 0, 64, 64])? && is_close(back.pixels[32 * 64 + 32], rdp.codec.OPAQUE | level * 0x01_0101)
+}
+
+// Three plain frames of 64 by 64 from Microsoft's encoder, each brighter than the last. The stream is in the Main
+// profile, which allows frames to come in another order than they are shown in.
+test "a stream that could reorder its frames does not hold them back" {
+    provide { Sys } {
+        // Not every system has a codec.
+        let decoder = Decoder.open() catch { _ => return }
+        defer decoder.close()
+        assert shows(decoder, b"\x00\x00\x00\x01\x67\x4d\x40\x20\x95\xa1\x09\xa1\x00\x00\x03\x00\x01\x00\x00\x03\x00\x78\x0d\xa0\x88\x46\xa0\x00\x00\x00\x01\x68\xce\x38\x80\x00\x00\x00\x01\x65\x88\x80\x42\xff\xff\xe1\xe8\xa0\x00\x20\x4b\xef\x77\xdf\x5b\xae\xba\xeb\xae\xba\xeb\xae\xba\xf0", 40)?
+        assert shows(decoder, b"\x00\x00\x00\x01\x61\x9a\x03\x85\xf1\x91\x40\x00\xc4\x50\x00\x31\x14\x00\x0c\x45\x00\x03\x11\x40\x00\xc4\x50\x00\x31\x14\x00\x0c\x45\x00\x03\x11\x40\x00\xc4\x50\x00\x31\x14\x00\x0c\x45\x00\x03\x11\x40\x00\xc4\x50\x00\x31\x14\x00\x0c\x45\x00\x03\x18\x8d\x62\x3c\x47\x9f\x59\xfc\xfe\x7f\x3f\x9f\xcf\xe7\xf3\xf9\xfc\xfe\x7f", 75)?
+        assert shows(decoder, b"\x00\x00\x00\x01\x61\x9a\x05\x85\x9a\x21\x11\xc2\x1f\x87\xa2\x80\x0f\xc4\x6f\x11\xe2\x3c\xfb\xcf\xe7\xf3\xf9\xfc\xfe\x7f\x3f\x9f\xcf\xe7\xf3\xf8", 110)?
+    }
+}

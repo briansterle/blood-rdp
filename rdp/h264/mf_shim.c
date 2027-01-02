@@ -36,7 +36,7 @@ ID(frame_quantizer, 0x2cb5696b, 0x23fb, 0x4ce1, 0xa0, 0xf9, 0xef, 0x5b, 0x90, 0x
 ID(key_frame_distance, 0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1);
 ID(b_frames, 0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
 
-enum { QUALITY_MODE = 3, MAIN_PROFILE = 77, PROGRESSIVE = 2, FRAMES_PER_SECOND = 60, TICKS = 10000000 };
+enum { QUALITY_MODE = 3, BASE_PROFILE = 66, PROGRESSIVE = 2, FRAMES_PER_SECOND = 60, TICKS = 10000000 };
 enum { LONGEST_WAIT = 500 }; /* for a frame, in milliseconds */
 
 static HRESULT (WINAPI *make_sample)(IMFSample **);
@@ -272,8 +272,9 @@ static bool set_types(rh_mf_encoder *e, uint32_t width, uint32_t height) {
     for (int i = 0; ok && i < 2; i++)
         ok = SUCCEEDED(IMFMediaType_SetUINT64(both[i], &frame_size, size)) && SUCCEEDED(IMFMediaType_SetUINT64(both[i], &frame_rate, rate)) &&
              SUCCEEDED(IMFMediaType_SetUINT32(both[i], &interlace_mode, PROGRESSIVE));
-    /* It wants a rate, but the quantizer decides. */
-    ok = ok && SUCCEEDED(IMFMediaType_SetUINT32(coded, &bitrate, 20000000)) && SUCCEEDED(IMFMediaType_SetUINT32(coded, &profile, MAIN_PROFILE)) &&
+    /* It wants a rate, but the quantizer decides. In other profiles some decoders hold frames back, to
+     * put them in order. */
+    ok = ok && SUCCEEDED(IMFMediaType_SetUINT32(coded, &bitrate, 20000000)) && SUCCEEDED(IMFMediaType_SetUINT32(coded, &profile, BASE_PROFILE)) &&
          SUCCEEDED(IMFTransform_SetOutputType(e->transform, 0, coded, 0)) && SUCCEEDED(IMFTransform_SetInputType(e->transform, 0, plain, 0));
     if (coded) IMFMediaType_Release(coded);
     if (plain) IMFMediaType_Release(plain);
