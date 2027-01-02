@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="plate" x2="0" y2="1"><stop stop-color="#fdfdfe"/><stop offset="1" stop-color="#d3d5dc"/></linearGradient>
+    <linearGradient id="screen" x2="0" y2="1"><stop stop-color="#33384a"/><stop offset="1" stop-color="#12141d"/></linearGradient>
+    <linearGradient id="stand" x2="0" y2="1"><stop stop-color="#8b8f9b"/><stop offset="1" stop-color="#b9bcc6"/></linearGradient>
+    <linearGradient id="blood" x2="0" y2="1"><stop stop-color="#ff4a4f"/><stop offset="1" stop-color="#b3061f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#plate)"/>
+  <path d="M446 676h132l16 96H430z" fill="url(#stand)"/>
+  <rect x="362" y="762" width="300" height="34" rx="17" fill="#9a9eaa"/>
+  <rect x="196" y="246" width="632" height="440" rx="46" fill="#08090d"/>
+  <rect x="220" y="270" width="584" height="392" rx="26" fill="url(#screen)"/>
+  <path d="M512 296c62 86 116 148 116 218a116 116 0 0 1-232 0c0-70 54-132 116-218z" fill="url(#blood)"/>
+  <path d="M436 512c0 44 28 74 66 82" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="20" stroke-linecap="round"/>
+</svg>
