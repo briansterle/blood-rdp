@@ -2,6 +2,9 @@
 
 A Remote Desktop (RDP) client and server for Linux, macOS and Windows, written in [Blood](https://blood-lang.org).
 
+**10x faster than xrdp.** Click while a page scrolls or a video plays, and the screen answers in 1.3 ms. FreeRDP with xrdp takes 15 to 18 ms.
+[See the numbers](#speed).
+
 Use the client to reach Windows PCs, xrdp or GNOME's remote desktop. Use the server to share a desktop with any RDP client, such as
 Microsoft's Windows App or FreeRDP. Each works without the other.
 
