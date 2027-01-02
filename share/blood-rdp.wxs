@@ -15,7 +15,8 @@
       Compressed="yes">
 
     <SummaryInformation Description="Remote Desktop client, server and manager" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Blood-RDP is already installed." />
+    <!-- Builds between two releases have the same version, and the newest one installed should replace the others. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Blood-RDP is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="LocalAppDataFolder">
