@@ -61,6 +61,9 @@ static int start(rh_encoder *e, int quantizer, int threads, bool compact) {
     p.iComplexityMode = LOW_COMPLEXITY;
     p.uiIntraPeriod = 0; /* the link loses nothing, so one key frame is enough */
     p.bEnableSceneChangeDetect = false;
+    /* The mode for screens makes a key frame of a new scene all the same. The decoder of macOS fails if that one
+     * comes with new ids. */
+    p.eSpsPpsIdStrategy = CONSTANT_ID;
     p.bEnableBackgroundDetection = false;
     p.bEnableAdaptiveQuant = false;
     p.iSpatialLayerNum = 1;

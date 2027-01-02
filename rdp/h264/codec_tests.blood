@@ -43,3 +43,41 @@ priv fn check_codec(small: bool) needs { Sys } fails { Error } {
 test "each picture comes back at once, also after the quality has changed" {
     for small in [false, true] { provide { Sys } { check_codec(small)? } }
 }
+
+/// The parameter sets in `data`, each with its start code.
+priv fn parameters(data: [u8]) -> Vec<Vec<u8>> {
+    let starts: Vec<u64> = []
+    for i in 0..data.len() - 3 { if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 { starts.push(i) } }
+    let found: Vec<Vec<u8>> = []
+    for n in 0..starts.len() {
+        let kind = data[starts[n] + 3] & 31
+        let end = if n + 1 < starts.len() { starts[n + 1] } else { data.len() }
+        if kind == 7 || kind == 8 { found.push(data[starts[n]..end].to_vec()) }
+    }
+    found
+}
+
+priv fn check_parameters(small: bool) needs { Sys } fails { Error } {
+    let planes = Planes.new(320, 192)
+    let whole = rdp.codec.Rect { x: 0, y: 0, width: 320, height: 192 }
+    // Not every system has a codec.
+    let encoder = Encoder.open(planes, 38, 1, small) catch { _ => return }
+    defer encoder.close()
+    let first: Vec<Vec<u8>> = []
+    for time in 0..8u64 {
+        // Every other picture has nothing in common with the one before.
+        let k = time / 2 * 37 + 11
+        let image = rdp.codec.Image.new(320, 192)
+        for y in 0..192u64 {
+            for x in 0..320u64 { image.pixels[y * 320 + x] = rdp.codec.OPAQUE | ((x / 24 * 97 + y / 24 * 57) * k % 200).to_u32() * 0x01_0101 }
+        }
+        planes.draw(image, whole)
+        let data: Vec<u8> = []
+        encoder.encode(planes, mut data)?
+        for set in parameters(data) { if time == 0 { first.push(set.clone()) } else { assert first.contains(set) } }
+    }
+}
+
+test "a new scene does not change the parameter sets" {
+    for small in [false, true] { provide { Sys } { check_parameters(small)? } }
+}
