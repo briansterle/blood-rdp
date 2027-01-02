@@ -156,6 +156,22 @@ test "a tile is sent without loss once it has come to rest" {
     assert m.next_settled() == .None
 }
 
+test "a tile with a small animation in it comes to rest too" {
+    let m = Motion.new(200, 100)
+    assert m.is_moving(CORNER, 0, true)
+    let tiles: Vec<rdp.codec.Rect> = []
+    for now in 1u64..10 {
+        assert !m.is_moving(CORNER, now * 16, false)
+        m.sharp(rdp.codec.Rect { width: 8, height: 8, ..CORNER }, 100, now * 16)
+        m.settled(now * 16, 10, mut tiles)
+    }
+    assert tiles.len() == 0 && m.is_rough(CORNER)
+    m.settled(160, 10, mut tiles)
+    assert tiles == [CORNER]
+    m.sharp(CORNER, 9000, 160)
+    assert !m.is_rough(CORNER)
+}
+
 test "commands survive the wire" {
     let area = rdp.codec.Rect { x: 1, y: 2, width: 3, height: 4 }
     let list: Vec<u8> = []
