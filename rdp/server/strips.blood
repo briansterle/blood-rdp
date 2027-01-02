@@ -99,7 +99,8 @@ fn Strips.put_back(mut s: Strips, i: u64, move drawn: Drawn) { s.all[i].with { m
 
 priv fn Strip.encode(mut s: Strip, image: rdp.codec.Image, manner: Manner) -> bool needs { rdp.h264.Sys } {
     for tile in s.drawn.tiles { s.planes.draw_from(image, s.band.top, tile) }
-    rdp.graphics.push_h264_areas(mut s.drawn.coded, [rdp.codec.Rect { y: tile.y - s.band.top, ..tile } for tile in s.drawn.tiles], manner.quantizer)
+    // Some clients hand each area to all their threads, so few large ones save them most of their time.
+    rdp.graphics.push_h264_areas(mut s.drawn.coded, joined([rdp.codec.Rect { y: tile.y - s.band.top, ..tile } for tile in s.drawn.tiles]), manner.quantizer)
     if (s.video is .Some(open)) && open.small != manner.small { s.stop() }
     let encoder = match std.mem.take(mut s.video) {
         .Some(open) => open,
