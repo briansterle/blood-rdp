@@ -46,3 +46,43 @@ test "frames are counted, as a server may leave out numbers" {
         assert counts == [(1, 1), (2, 2), (6, 3)]
     }
 }
+
+test "a frame shows only once all of it is here" {
+    provide { rdp.h264.Sys, std.tasks.PoolTasks } {
+        let via = rdp.ChannelId { raw: 1004 }
+        let p = Pipeline.open(rdp.Session {
+            sender: rdp.Sender { side: .Client, user: rdp.UserId(1007), channel: rdp.ChannelId { raw: 1003 } }
+            channels: [rdp.Channel { name: rdp.DYNAMIC_CHANNEL, id: via }]
+            peer: rdp.Capabilities { width: 8, height: 8 }
+            desktop: rdp.Desktop { width: 8, height: 8 }
+            license: .None
+        })
+        defer p.close()
+        let screen = Screen.new(rdp.Desktop { width: 8, height: 8 })
+        let sounds: Vec<Vec<u8>> = []
+        let mics: Vec<Vec<u8>> = []
+        let tx: Vec<u8> = []
+        let open: Vec<u8> = []
+        rdp.push_dynamic_open(mut open, 7, rdp.graphics.CHANNEL)
+        p.receive(chunk(open), mut screen, mut tx, mut sounds, mut mics)?
+        tx.clear()
+        let whole = b"\x00\x00\x00\x00\x08\x00\x08\x00"
+        let first: Vec<u8> = []
+        rdp.graphics.Command.CreateSurface { surface: 0, width: 8, height: 8 }.encode(mut first)
+        rdp.graphics.Command.ShowSurface { surface: 0, x: 0, y: 0 }.encode(mut first)
+        rdp.graphics.Command.Start { frame: 1 }.encode(mut first)
+        rdp.graphics.Command.Fill { surface: 0, color: 0x11_1111, rects: whole }.encode(mut first)
+        rdp.graphics.Command.End { frame: 1 }.encode(mut first)
+        // The next frame begins in the same message.
+        rdp.graphics.Command.Start { frame: 2 }.encode(mut first)
+        rdp.graphics.Command.Fill { surface: 0, color: 0x22_2222, rects: whole }.encode(mut first)
+        let second: Vec<u8> = []
+        rdp.graphics.Command.End { frame: 2 }.encode(mut second)
+        for (commands, color) in [(first, 0x11_1111u32), (second, 0x22_2222u32)] {
+            let message = b"\x30\x07".to_vec()
+            rdp.graphics.push_segments(mut message, commands)
+            p.receive(chunk(message), mut screen, mut tx, mut sounds, mut mics)?
+            assert screen.image.pixels[0] == rdp.codec.OPAQUE | color
+        }
+    }
+}

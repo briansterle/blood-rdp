@@ -7,6 +7,9 @@ const MAX_MESSAGE: u64 = 1 << 28
 /// Most bytes of one display control message from the server.
 const MAX_DISPLAY_MESSAGE: u64 = 4096
 
+/// Most bytes of a frame to hold back until its end is here.
+const MAX_HELD: u64 = 64 * 1024 * 1024
+
 linear struct Pipeline {
     priv from: rdp.Sender
     priv via: Option<rdp.ChannelId>
@@ -17,6 +20,7 @@ linear struct Pipeline {
     priv parts: Vec<u8>
     priv expected: u64
     priv bulk: rdp.graphics.Bulk
+    /// Between messages, what is here of a frame that has not ended.
     priv commands: Vec<u8>
     priv canvas: Canvas
     /// How many frames came since the graphics channel was opened.
@@ -276,11 +280,12 @@ priv fn Pipeline.finish_parts(mut p: Pipeline, mut screen: Screen, mut tx: Vec<u
 
 priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx: Vec<u8>) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     let commands = std.mem.take(mut p.commands)
-    commands.clear()
+    let held = commands.len()
     p.bulk.unwrap(wrapped, mut commands)?
+    let ready = whole_frames(commands, held)?
     p.canvas.attach(mut screen)
     let at: u64 = 0
-    while at < commands.len() {
+    while at < ready {
         let command = rdp.graphics.Command.decode(commands, mut at) catch {
             e => {
                 p.canvas.detach(mut screen)
@@ -301,5 +306,23 @@ priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx
         }
     }
     p.canvas.detach(mut screen)
+    commands.consume(ready)
     p.commands = commands
+}
+
+/// How many bytes of `commands` can be drawn without showing a part of a frame. The first `held` bytes are of a frame
+/// that had not ended.
+priv fn whole_frames(commands: [u8], held: u64) -> u64 fails { rdp.Error } {
+    let begun: Option<u64> = if held > 0 { .Some(0) } else { .None }
+    let at = held
+    while at < commands.len() {
+        let here = at
+        match rdp.graphics.Command.decode(commands, mut at)? {
+            .Start { .. } => begun = .Some(begun ?? here),
+            .End { .. } => begun = .None,
+            _ => {}
+        }
+    }
+    let ready = begun ?? commands.len()
+    if commands.len() - ready > MAX_HELD { commands.len() } else { ready }
 }
