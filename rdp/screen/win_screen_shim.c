@@ -4,11 +4,14 @@
  * Windows lets a program duplicate a monitor only once, so all screens that are open share one
  * capture, which lives as long as the last of them. Its thread blocks in AcquireNextFrame, as DXGI
  * has nothing else to wait on, copies what changed to a texture that the processor can read, and
- * signals the event of each screen. */
+ * signals the event of each screen.
+ *
+ * AcquireNextFrame keeps the device locked while it waits. Whoever else used the device would have to
+ * wait for the next change of the screen, so only the thread does, and leaves the texture mapped for
+ * rs_grab. */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
-#include <d3d10_1.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -23,8 +26,6 @@ static const GUID RS_IID_IDXGIOutput1 = {
     0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
 static const GUID RS_IID_ID3D11Texture2D = {
     0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
-static const GUID RS_IID_ID3D10Multithread = {
-    0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
 
 enum {
     RS_MAX_PENDING = 256,
@@ -62,6 +63,8 @@ typedef struct rs_capture {
     ID3D11Device *device;
     ID3D11DeviceContext *ctx;
     ID3D11Texture2D *staging;
+    const uint8_t *pixels; /* of `staging` while it is mapped, or NULL */
+    size_t pitch;
     uint32_t width, height;
     int32_t origin_x, origin_y; /* of the monitor on the desktop of all monitors */
     int has_frame;
@@ -178,16 +181,25 @@ static HRESULT create_device(rs_capture *s) {
         fprintf(stderr, "blood-rdp-server: D3D11CreateDevice failed (0x%08lx)\n", (unsigned long)hr);
         return hr;
     }
-    /* Duplication uses the context on the thread while rs_grab reads the texture on another. */
-    ID3D10Multithread *guard = NULL;
-    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(s->ctx, &RS_IID_ID3D10Multithread, (void **)&guard))) {
-        guard->lpVtbl->SetMultithreadProtected(guard, TRUE);
-        guard->lpVtbl->Release(guard);
-    }
     return hr;
 }
 
+static void unmap_staging(rs_capture *s) {
+    if (s->pixels) ID3D11DeviceContext_Unmap(s->ctx, (ID3D11Resource *)s->staging, 0);
+    s->pixels = NULL;
+}
+
+/* Waits until the graphics card has copied everything. */
+static void map_staging(rs_capture *s) {
+    D3D11_MAPPED_SUBRESOURCE map;
+    memset(&map, 0, sizeof(map));
+    if (FAILED(ID3D11DeviceContext_Map(s->ctx, (ID3D11Resource *)s->staging, 0, D3D11_MAP_READ, 0, &map))) return;
+    s->pixels = map.pData;
+    s->pitch = map.RowPitch;
+}
+
 static HRESULT create_staging(rs_capture *s, uint32_t width, uint32_t height) {
+    unmap_staging(s);
     if (s->staging) ID3D11Texture2D_Release(s->staging);
     s->staging = NULL;
     D3D11_TEXTURE2D_DESC desc;
@@ -417,6 +429,7 @@ static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUP
     }
     if (count > 0) {
         EnterCriticalSection(&s->lock);
+        unmap_staging(s);
         for (size_t i = 0; i < count; i++) {
             rs_rect r = rects[i];
             D3D11_BOX box = {r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
@@ -424,11 +437,12 @@ static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUP
                                                       (ID3D11Resource *)frame, 0, &box);
             for (rs_screen *v = s->screens; v; v = v->next) add_pending(v, r);
         }
-        s->has_frame = 1;
+        map_staging(s);
+        s->has_frame = s->pixels != NULL;
         tell_all(s);
         LeaveCriticalSection(&s->lock);
         /* A frame that only brings the pointer may come first, with nothing in the picture yet. */
-        if (info->LastPresentTime.QuadPart != 0) s->whole = 0;
+        s->whole = info->LastPresentTime.QuadPart == 0 || !s->has_frame;
     }
     ID3D11Texture2D_Release(frame);
 }
@@ -481,6 +495,7 @@ static void capture_close(rs_capture *s) {
         CloseHandle(s->thread);
     }
     release_duplication(s);
+    unmap_staging(s);
     if (s->staging) ID3D11Texture2D_Release(s->staging);
     if (s->ctx) ID3D11DeviceContext_Release(s->ctx);
     if (s->device) ID3D11Device_Release(s->device);
@@ -613,21 +628,17 @@ int32_t rs_grab(rs_screen *v, const uint32_t *rects, size_t n, uint32_t *pixels,
     rs_capture *s = v->capture;
     if (count < (size_t)v->width * v->height) return -1;
     EnterCriticalSection(&s->lock);
-    D3D11_MAPPED_SUBRESOURCE map;
-    memset(&map, 0, sizeof(map));
     /* After a change of size there is nothing to copy until the client knows of it. */
-    int copies = s->has_frame && v->width == s->width && v->height == s->height &&
-        SUCCEEDED(ID3D11DeviceContext_Map(s->ctx, (ID3D11Resource *)s->staging, 0, D3D11_MAP_READ, 0, &map));
+    int copies = s->has_frame && v->width == s->width && v->height == s->height;
     for (size_t i = 0; copies && i < n / 4u; i++) {
         const uint32_t *r = rects + i * 4u;
         if ((uint64_t)r[0] + r[2] > s->width || (uint64_t)r[1] + r[3] > s->height) continue;
         for (uint32_t row = r[1]; row < r[1] + r[3]; row++) {
-            const uint32_t *in = (const uint32_t *)((const uint8_t *)map.pData + (size_t)row * map.RowPitch) + r[0];
+            const uint32_t *in = (const uint32_t *)(s->pixels + (size_t)row * s->pitch) + r[0];
             uint32_t *out = pixels + (size_t)row * s->width + r[0];
             for (uint32_t c = 0; c < r[2]; c++) out[c] = in[c] | 0xFF000000u;
         }
     }
-    if (copies) ID3D11DeviceContext_Unmap(s->ctx, (ID3D11Resource *)s->staging, 0);
     LeaveCriticalSection(&s->lock);
     return 0;
 }
