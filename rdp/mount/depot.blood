@@ -313,7 +313,7 @@ priv fn Depot.settle(mut d: Depot) {
         is_wanted || !chunk.failed && !(is_read && chunk.is_here())
     })
     // Programs that read here and there would otherwise keep all that they left out.
-    while d.chunks.len() > MOST_CHUNKS {
+    while d.chunks.len() > MAX_CHUNKS {
         let .Some(i) = d.chunks.find_index({ chunk => chunk.is_here() && !waiting.any({ w => w.0 == chunk.node && w.1 < chunk.offset + chunk.length && w.2 > chunk.offset }) }) else { return }
         let _ = d.chunks.try_remove(i)
     }

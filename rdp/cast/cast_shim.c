@@ -398,7 +398,19 @@ int64_t rc_renewed(cast *c, uint32_t *out, size_t n) {
             uint32_t end = x;
             while (end < c->width && differs[end / TILE]) end += TILE;
             rect r = {x, y, SPA_MIN(end, c->width) - x, SPA_MIN((uint32_t)TILE, c->height - y)};
-            if (count < n / 4) memcpy(out + count++ * 4, &r, sizeof r);
+            if (count < n / 4) {
+                memcpy(out + count++ * 4, &r, sizeof r);
+            } else if (count > 0) {
+                /* The last one grows to cover what has no room of its own. */
+                rect last;
+                memcpy(&last, out + (count - 1) * 4, sizeof last);
+                uint32_t right = SPA_MAX(last.x + last.w, r.x + r.w), bottom = SPA_MAX(last.y + last.h, r.y + r.h);
+                last.x = SPA_MIN(last.x, r.x);
+                last.y = SPA_MIN(last.y, r.y);
+                last.w = right - last.x;
+                last.h = bottom - last.y;
+                memcpy(out + (count - 1) * 4, &last, sizeof last);
+            }
             x = end;
         }
     }

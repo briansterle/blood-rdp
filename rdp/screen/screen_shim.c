@@ -225,22 +225,27 @@ int32_t rs_grab(rs_screen *s, const uint32_t *rects, size_t n, uint32_t *pixels,
     }
     /* Start over before reading, so a change during the grab is reported again. */
     xcb_damage_subtract(s->x, s->damage, XCB_NONE, XCB_NONE);
-    for (size_t from = 0; from < n / 4; from += MOST) {
-        size_t batch = n / 4 - from < MOST ? n / 4 - from : MOST;
+    for (size_t next = 0; next < n / 4;) {
         xcb_shm_get_image_cookie_t cookies[MOST];
-        uint32_t offsets[MOST], offset = 0;
-        for (size_t i = 0; i < batch; i++) {
-            const uint32_t *r = rects + (from + i) * 4;
-            offsets[i] = offset;
-            cookies[i] = xcb_shm_get_image_unchecked(s->x, s->root, (int16_t)r[0], (int16_t)r[1], (uint16_t)r[2],
+        const uint32_t *taken[MOST];
+        size_t offsets[MOST], offset = 0, batch = 0;
+        for (; next < n / 4 && batch < MOST; next++) {
+            const uint32_t *r = rects + next * 4;
+            size_t size = (size_t)r[2] * r[3];
+            if (size == 0) continue;
+            /* Rectangles that overlap can need more room than the whole display. */
+            if (offset + size > (size_t)s->width * s->height) break;
+            taken[batch] = r;
+            offsets[batch] = offset;
+            cookies[batch++] = xcb_shm_get_image_unchecked(s->x, s->root, (int16_t)r[0], (int16_t)r[1], (uint16_t)r[2],
                                                      (uint16_t)r[3], ~0u, XCB_IMAGE_FORMAT_Z_PIXMAP, s->segment,
-                                                     offset * 4);
-            offset += r[2] * r[3];
+                                                     (uint32_t)(offset * 4));
+            offset += size;
         }
         int failed = 0;
         for (size_t i = 0; i < batch; i++) {
             xcb_shm_get_image_reply_t *reply = xcb_shm_get_image_reply(s->x, cookies[i], NULL);
-            const uint32_t *r = rects + (from + i) * 4;
+            const uint32_t *r = taken[i];
             if (!reply) { failed = 1; continue; }
             free(reply);
             for (uint32_t row = 0; row < r[3]; row++) {

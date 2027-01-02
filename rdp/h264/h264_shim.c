@@ -309,7 +309,7 @@ WIDE static void draw_chroma(const uint32_t *restrict above, const uint32_t *res
 void rh_draw_planes(uint8_t *planes, size_t plane_bytes, uint32_t pw, uint32_t ph,
                     const uint32_t *pixels, size_t pixel_count, uint32_t img_w, uint32_t img_h,
                     uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah) {
-    if (aw == 0 || ah == 0 || (ax & 1u) || (ay & 1u)) return;
+    if (aw == 0 || ah == 0 || (ax & 1u) || (ay & 1u) || (pw & 1u) || (ph & 1u)) return;
     if ((uint64_t)ax + aw > img_w || (uint64_t)ay + ah > img_h) return;
     if (img_w > pw || img_h > ph) return;
     size_t luma = (size_t)pw * ph, half = pw / 2;

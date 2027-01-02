@@ -52,11 +52,14 @@ int64_t rb_receive(int32_t fd, uint8_t *out, size_t n, int32_t *files, size_t mo
     while ((got = recvmsg(fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)) < 0 && errno == EINTR) {}
     if (got < 0) return errno == EAGAIN ? 0 : -1;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
         size_t here = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        if (count[0] + here > most) here = most - count[0];
-        memcpy(files + count[0], CMSG_DATA(c), here * sizeof(int));
-        count[0] += (uint32_t)here;
+        for (size_t i = 0; i < here; i++) {
+            int file;
+            memcpy(&file, CMSG_DATA(c) + i * sizeof file, sizeof file);
+            if (got > 0 && count[0] < most) files[count[0]++] = file;
+            else close(file);
+        }
     }
     return got == 0 ? -1 : got;
 }

@@ -642,6 +642,7 @@ static bool scale_pane(rw_pane *p, int desktop_w, SDL_Surface *s, const uint32_t
     top = SDL_max(top, 0);
     int n = SDL_min(right, pl->w) - left;
     bottom = SDL_min(bottom, pl->h);
+    if (n <= 0 || bottom <= top) { *r = (SDL_Rect){0, 0, 0, 0}; return true; }
     uint32_t *line[2] = {p->lines, p->lines + n}, *mixed = p->lines + 2 * n;
     int have[2] = {-1, -1}; /* which lines of the pane these are */
     for (int y = top; y < bottom; y++) {

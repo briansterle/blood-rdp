@@ -15,9 +15,9 @@ pub fn read_licenses(folder: str) -> Vec<rdp.License> needs { std.sys.Fs } fails
 }
 
 /// Records a license in place of an older one for the same product.
-pub fn keep_license(folder: str, license: rdp.License) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn keep_license(folder: str, license: rdp.License) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = "${license.subject} ${std.enc.base64_str(license.bytes, .Standard)}\n"
-    for old in read_licenses(folder) ?? [] {
+    for old in read_licenses(folder)? {
         if old.subject != license.subject { text = "$text${old.subject} ${std.enc.base64_str(old.bytes, .Standard)}\n" }
     }
     std.sys.Fs.make_dir_all(folder)?

@@ -380,6 +380,7 @@ pub fn Logon.of(d: Device) -> Logon {
 /// The next row that can be chosen, around the ends.
 priv fn next_row(items: Vec<Item>, cursor: Option<u64>, down: bool) -> Option<u64> {
     let n = items.len()
+    if n == 0 { return .None }
     let at = cursor ?? if down { n - 1 } else { 0 }
     for _ in 0..n {
         at = if down { (at + 1) % n } else { (at + n - 1) % n }
