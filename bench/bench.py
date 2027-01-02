@@ -92,7 +92,7 @@ def metadata(args, pairs, unsupported):
                      "font": sh("rpm", "-q", "dejavu-sans-mono-fonts"), "harness": sh("git", "-C", str(HERE), "describe", "--always", "--dirty")},
         "machine": {"cpu": next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?"), "cores": os.cpu_count(),
                     "loadavg_start": os.getloadavg(), "tcp": sh("sysctl", "-n", "net.ipv4.tcp_congestion_control")},
-        "links": [], "commands": {},
+        "size": list(args.size), "links": [], "commands": {},
     }
 
 
@@ -108,7 +108,15 @@ def load(d):
         return [json.loads(line) for line in f], json.loads((d / "meta.json").read_text())
 
 
+def size(text):
+    width, _, height = text.partition("x")
+    if not (width.isdigit() and height.isdigit() and int(width) >= 1280 and int(height) >= 720):
+        raise argparse.ArgumentTypeError("a size is written as 1920x1080, and 1280x720 is the smallest")
+    return int(width), int(height)
+
+
 def measure(args):
+    session.set_size(*args.size)
     pairs, unsupported = parse_pairs(args.pair)
     for u in unsupported:
         print(u)
@@ -192,6 +200,7 @@ def main():
         p.add_argument("--trials", type=int, default=trials, help="latency trials per session")
         p.add_argument("--seconds", type=float, default=seconds, help="length of the workload phase")
         p.add_argument("--input", choices=("button", "key"), default="button")
+        p.add_argument("--size", type=size, default=(1280, 720), metavar="WxH", help="of the desktop")
         p.add_argument("--out", help="result folder")
         p.set_defaults(func=measure)
     sub.add_parser("list").set_defaults(func=cmd_list)

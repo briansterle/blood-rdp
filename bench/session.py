@@ -4,10 +4,17 @@ from pathlib import Path
 
 from lab import SERVER_IP, TOOLS, remove_display, wait_for
 
-W, H = 1280, 720
 PORT = 34000
-POINTER, BOX = (W - 150, H - 40), (W - 184 + 120, H - 72 + 8)  # the same places as in scene.c
 LOCAL = "local"  # the pseudo pair without any RDP: the floor
+
+
+def set_size(width, height):
+    global W, H, POINTER, BOX
+    W, H = width, height
+    POINTER, BOX = (W - 150, H - 40), (W - 184 + 120, H - 72 + 8)  # the same places as in scene.c
+
+
+set_size(1280, 720)
 
 
 def free_displays(count):
