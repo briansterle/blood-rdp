@@ -41,11 +41,13 @@ pub struct Pace {
     /// What a frame may cost.
     priv most: u64
     priv silent: bool
+    /// How long nobody has looked for answers. The next ones may have come at any time since.
+    priv away: u64
 }
 
 /// For a client that takes `round_trip` milliseconds to answer.
 pub fn Pace.new(round_trip: u64) -> Pace {
-    Pace { waiting: [], flying: 0, quickest: round_trip + DRAWING_MS, most: if round_trip < FAR_MS { PLENTY } else { CAUTIOUS }, silent: false }
+    Pace { waiting: [], flying: 0, quickest: round_trip + DRAWING_MS, most: if round_trip < FAR_MS { PLENTY } else { CAUTIOUS }, silent: false, away: 0 }
 }
 
 /// Notes that `frame`, which took this many `bytes`, was sent at `now`.
@@ -55,6 +57,9 @@ pub fn Pace.sent(mut p: Pace, frame: u32, bytes: u64, now: u64) {
     p.waiting.push(Sent { frame, at: now, bytes, load: p.flying })
 }
 
+/// Says for how long nobody has looked for answers, as the next frame was in the making.
+pub fn Pace.look(mut p: Pace, away: u64) { p.away = away }
+
 /// Notes that the client has shown `frame` and all before it. If something is known about the `way`
 /// there, a client that merely draws slowly is not taken for a slow network.
 pub fn Pace.shown(mut p: Pace, frame: u32, now: u64, way: Option<rdp.Way>) {
@@ -63,7 +68,7 @@ pub fn Pace.shown(mut p: Pace, frame: u32, now: u64, way: Option<rdp.Way>) {
         if sent.frame != frame { continue }
         let took = now - sent.at
         p.quickest = std.num.min(p.quickest, took)
-        if way is .Some(w) && w.is_fast() { p.most = PLENTY } else { p.learn(sent, took - p.quickest) }
+        if way is .Some(w) && w.is_fast() { p.most = PLENTY } else { p.learn(sent, took - std.num.min(took, p.quickest + p.away)) }
         for k in 0..i + 1 { p.flying -= p.waiting[k].bytes }
         p.waiting = [p.waiting[k] for k in i + 1..p.waiting.len()]
         return
@@ -76,8 +81,8 @@ priv fn rdp.Way.is_fast(w: rdp.Way) -> bool { w.rate * TARGET_MS >= PLENTY && w.
 /// Corrects the budget by a frame that was shown `lag` later than the quickest one.
 priv fn Pace.learn(mut p: Pace, sent: Sent, lag: u64) {
     if lag > TARGET_MS {
-        // One late frame may be bad luck, so it does not count in full.
-        let fits = std.num.max(sent.load * TARGET_MS / lag, sent.load / 4)
+        // One late frame may be bad luck, and a small one says little, so neither counts in full.
+        let fits = std.num.max(sent.load * TARGET_MS / lag, p.most / 2)
         p.most = std.num.max(std.num.min(p.most, fits), LEAST_BUDGET)
     } else if sent.bytes * 2 >= p.most {
         // Only a frame that used the budget shows that there is room for more.

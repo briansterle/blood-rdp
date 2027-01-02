@@ -431,7 +431,8 @@ fn Pipeline.paint(mut p: Pipeline) {
     p.rects = rects
 }
 
-/// Shows what was drawn since the last frame.
+/// Shows what was drawn since the last frame. It leaves at `now`, so the time it took to draw does not count as the
+/// network's.
 fn Pipeline.show(mut p: Pipeline, now: u64, mut tx: Vec<u8>) {
     if !p.in_frame { return }
     p.in_frame = false

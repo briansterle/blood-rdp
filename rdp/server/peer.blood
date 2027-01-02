@@ -72,6 +72,9 @@ pub linear struct Peer {
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
     priv clock: std.time.Timer
+    /// When answers were last read, and whether something was drawn since, which takes a while.
+    priv listened: u64
+    priv drew: bool
     priv pipeline: Pipeline
     priv motion: rdp.graphics.Motion
     priv strips: Strips
@@ -167,6 +170,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         scale
         tracker: rdp.codec.Tracker.new(width, height)
         clock: std.time.Timer.start()
+        listened: 0
+        drew: false
         pipeline
         motion: rdp.graphics.Motion.new(width, height)
         strips: Strips.new(session.desktop)
@@ -522,6 +527,7 @@ pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
 /// Sends what changed in `image`, until all of it is sent or the network has enough for now.
 /// Returns how many bytes that took.
 pub fn Peer.draw(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys } fails { rdp.link.Error } {
+    p.drew = true
     if p.pipeline.is_ready() { p.draw_frame(image)? } else { p.draw_bitmaps(image)? }
 }
 
@@ -533,7 +539,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
         if p.pipeline.is_in_frame() {
             // The network was too slow for all of the last frame. Show what it got.
             p.draw_moving(image, now)
-            p.pipeline.show(now, mut p.link.tx)
+            p.pipeline.show(p.clock.elapsed_ms(), mut p.link.tx)
         }
         if p.taken >= MIN_SEARCHED {
             // In a film the thorough search finds nothing, so after some failures it is made now and then only.
@@ -569,7 +575,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
     p.pipeline.paint()
     if p.left == 0 || p.tracker.is_clean() {
         p.draw_moving(image, now)
-        p.pipeline.show(now, mut p.link.tx)
+        p.pipeline.show(p.clock.elapsed_ms(), mut p.link.tx)
     }
     sent += p.link.tx.len()
     p.link.flush()?
@@ -711,6 +717,10 @@ pub fn Peer.fd(p: Peer) -> std.os.BorrowedFd { p.link.fd() }
 
 /// Sends what waits for room, and appends the input that has arrived to `events`. Never waits.
 pub fn Peer.listen(mut p: Peer, mut events: Vec<rdp.Input>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.link.Sys, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error } {
+    let begun = p.clock.elapsed_ms()
+    p.pipeline.pace.look(if p.drew { begun - p.listened } else { 0 })
+    p.listened = begun
+    p.drew = false
     p.link.flush()?
     let _ = p.link.receive()?
     while p.link.take_buffered()? {}

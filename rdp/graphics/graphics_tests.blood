@@ -85,6 +85,25 @@ test "a near client that draws slowly gets the next frame meanwhile" {
     assert p.budget() is .Some(_)
 }
 
+test "an answer that waited to be read does not make the network slow" {
+    let p = Pace.new(5)
+    p.sent(1, 200_000, 0)
+    p.look(30)
+    p.shown(1, 55, .None)
+    assert p.budget() == .None
+    p.sent(2, 200_000, 100)
+    p.look(0)
+    p.shown(2, 155, .None)
+    assert p.budget() is .Some(_)
+}
+
+test "one small frame that is late does not use up the budget" {
+    let p = Pace.new(5)
+    p.sent(1, 640, 0)
+    p.shown(1, 100, .None)
+    assert (p.budget() ?? 0) >= 1024 * 1024
+}
+
 /// Sends frames of `size` bytes, or less if the budget says so, over a link that takes `rate` bytes
 /// per millisecond, and returns what the last one took.
 priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
