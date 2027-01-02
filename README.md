@@ -2,7 +2,7 @@
 
 A Remote Desktop (RDP) client and server for Linux, macOS and Windows, written in [Blood](https://blood-lang.org).
 
-**10x faster than xrdp.** Click while a page scrolls or a video plays, and the screen answers in 1.3 ms. FreeRDP with xrdp takes 15 to 18 ms.
+**10x faster than xrdp.** Click while a page scrolls or a video plays, and the screen answers in 1.1 to 1.6 ms. FreeRDP with xrdp takes 13 to 17 ms.
 [See the numbers](#speed).
 
 Use the client to reach Windows PCs, xrdp or GNOME's remote desktop. Use the server to share a desktop with any RDP client, such as
@@ -21,17 +21,17 @@ Time from a click until the screen changes, median in milliseconds, while someth
 
 | Network | On screen | blood-rdp | FreeRDP with xrdp |
 |---|---|---|---|
-| Direct | Typing | **1.3** | 6.9 |
-| | Scrolling | **1.2** | 14.7 |
-| | Video | **1.3** | 18.3 |
+| Direct | Typing | **1.3** | 6.8 |
+| | Scrolling | **1.1** | 13 |
+| | Video | **1.6** | 17 |
 | 80 ms away | Typing | **81** | 87 |
-| | Scrolling | **82** | 130 |
-| | Video | **81** | 143 |
+| | Scrolling | **82** | 133 |
+| | Video | **82** | 144 |
 | Bad Wi-Fi | Typing | **44** | 51 |
-| | Scrolling | **100** | 507 |
-| | Video | **88** | 328 |
+| | Scrolling | **99** | 516 |
+| | Video | **79** | 340 |
 
-Over bad Wi-Fi, video ran at 36 frames/s with blood-rdp and at 7 with FreeRDP and xrdp. Most of the gain comes from the server, because FreeRDP is about as
+Over bad Wi-Fi, video ran at 31 frames/s with blood-rdp and at 7 with FreeRDP and xrdp. Most of the gain comes from the server, because FreeRDP is about as
 fast as our client when it connects to `blood-rdp-server`.
 
 These are three rounds of [`bench/bench.py`](bench/bench.py) on one Linux computer with emulated networks at 1280x720. There was no real monitor, which
