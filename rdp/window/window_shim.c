@@ -86,6 +86,9 @@ typedef struct rw_window {
     char title[MAX_TITLE];
     uint32_t socket_event, raise_event, watched_event, mic_event;
     SDL_Cursor *cursor;
+    SDL_Surface *shape; /* what `cursor` is made from, in pixels of the desktop, or NULL */
+    int hot_x, hot_y;
+    float cursor_scale; /* of `cursor` to `shape` */
 #if !defined(_WIN32)
     SDL_Thread *watcher;
     SDL_AtomicInt wants; /* what the watcher waits for */
@@ -256,6 +259,7 @@ void rw_close(rw_window *w) {
     end_orders(w);
 #endif
     if (w->cursor) SDL_DestroyCursor(w->cursor);
+    SDL_DestroySurface(w->shape);
     for (int i = 0; i < w->pane_count; i++) close_pane(&w->panes[i]);
     SDL_free(w->clip);
     free(w);
@@ -697,10 +701,38 @@ static int32_t show_pane(rw_pane *p, const uint32_t *pixels, int desktop_w, int 
     return (all ? SDL_UpdateWindowSurface(p->window) : SDL_UpdateWindowSurfaceRects(p->window, &local, 1)) ? 0 : -1;
 }
 
+/* How large a pixel of the desktop is in the window, in the units that pointers are measured in. */
+static float pointer_scale(rw_window *w) {
+    const rw_pane *p = &w->panes[0];
+    int across = 0, down = 0;
+    if (!p->window || p->width <= 0 || p->height <= 0 || !SDL_GetWindowSize(p->window, &across, &down)) return 1.0f;
+    float scale = SDL_min((float)across / (float)p->width, (float)down / (float)p->height);
+    return scale > 0.0f ? scale : 1.0f;
+}
+
+/* Makes the pointer from its shape, and as large as it is on the desktop around it. */
+static void make_cursor(rw_window *w, float scale) {
+    SDL_Cursor *fresh = NULL;
+    SDL_Surface *s = w->shape;
+    if (s && scale != 1.0f) {
+        int across = SDL_max((int)((float)s->w * scale + 0.5f), 1), down = SDL_max((int)((float)s->h * scale + 0.5f), 1);
+        s = SDL_ScaleSurface(w->shape, across, down, SDL_SCALEMODE_LINEAR);
+        /* Screens with more pixels than units can show the shape itself. */
+        if (s && SDL_GetWindowPixelDensity(w->panes[0].window) > 1.0f) SDL_AddSurfaceAlternateImage(s, w->shape);
+    }
+    if (s) fresh = SDL_CreateColorCursor(s, SDL_min((int)((float)w->hot_x * scale), s->w - 1), SDL_min((int)((float)w->hot_y * scale), s->h - 1));
+    if (s != w->shape) SDL_DestroySurface(s);
+    SDL_SetCursor(fresh ? fresh : SDL_GetDefaultCursor());
+    if (w->cursor) SDL_DestroyCursor(w->cursor);
+    w->cursor = fresh;
+    w->cursor_scale = scale;
+}
+
 /* Shows the given rectangle of `pixels`, which is the whole desktop. */
 int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, uint32_t y, uint32_t width,
                 uint32_t height) {
     if (count < (size_t)w->width * (size_t)w->height) return -1;
+    if (w->shape && pointer_scale(w) != w->cursor_scale) make_cursor(w, pointer_scale(w));
     SDL_Rect damage = {(int)x, (int)y, (int)width, (int)height};
     for (int i = 0; i < w->pane_count; i++) {
         if (show_pane(&w->panes[i], pixels, w->width, w->height, &damage) != 0) return -1;
@@ -711,17 +743,18 @@ int32_t rw_show(rw_window *w, const uint32_t *pixels, size_t count, uint32_t x, 
 /* Gives the pointer a shape of ARGB pixels, or the system's arrow if there are none. */
 void rw_point(rw_window *w, const uint32_t *pixels, size_t count, uint32_t width, uint32_t height, uint32_t hot_x,
               uint32_t hot_y) {
-    SDL_Cursor *fresh = NULL;
+    SDL_DestroySurface(w->shape);
+    w->shape = NULL;
     if (width && height && count >= (size_t)width * height) {
         SDL_Surface *s = SDL_CreateSurfaceFrom((int)width, (int)height, SDL_PIXELFORMAT_ARGB8888, (void *)(uintptr_t)pixels,
                                                (int)width * 4);
-        if (s) fresh = SDL_CreateColorCursor(s, (int)hot_x, (int)hot_y);
+        if (s) w->shape = SDL_DuplicateSurface(s);
         SDL_DestroySurface(s);
     }
-    SDL_SetCursor(fresh ? fresh : SDL_GetDefaultCursor());
+    w->hot_x = (int)hot_x;
+    w->hot_y = (int)hot_y;
+    make_cursor(w, pointer_scale(w));
     SDL_ShowCursor();
-    if (w->cursor) SDL_DestroyCursor(w->cursor);
-    w->cursor = fresh;
 }
 
 void rw_hide_pointer(rw_window *w) { (void)w; SDL_HideCursor(); }
