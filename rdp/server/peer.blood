@@ -20,6 +20,9 @@ const COARSEST: u8 = 44
 /// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.
 const COARSE: u8 = 38
 
+/// Video gets finer by one step for each time this long without any. In motion pictures come more often than that.
+const STEP_MS: u64 = 200
+
 /// Most that a picture may take without loss, however fast the network is. What is larger goes as video, in one piece, so
 /// that it neither tears nor holds up the next picture.
 const LARGE: u64 = 256 * 1024
@@ -73,6 +76,9 @@ pub linear struct Peer {
     priv motion: rdp.graphics.Motion
     priv strips: Strips
     priv quantizer: u8
+    /// What a tile took in the last picture that had video, and when that was.
+    priv video_cost: u64
+    priv video_at: u64
     /// Whether video is small rather than quickly made.
     priv is_small: bool
     /// Whether there was video yet.
@@ -165,6 +171,8 @@ pub fn Peer.accept(move fd: std.os.Fd, identity: rdp.tls.Identity, options: rdp.
         motion: rdp.graphics.Motion.new(width, height)
         strips: Strips.new(session.desktop)
         quantizer: FINE
+        video_cost: 0
+        video_at: 0
         is_small: false
         has_video: false
         density: 1024
@@ -524,7 +532,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
         p.fresh = false
         if p.pipeline.is_in_frame() {
             // The network was too slow for all of the last picture. Show what it got.
-            p.draw_moving(image)
+            p.draw_moving(image, now)
             p.pipeline.show(now, mut p.link.tx)
         }
         if p.taken >= MIN_SEARCHED {
@@ -560,7 +568,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
     }
     p.pipeline.paint()
     if p.left == 0 || p.tracker.is_clean() {
-        p.draw_moving(image)
+        p.draw_moving(image, now)
         p.pipeline.show(now, mut p.link.tx)
     }
     sent += p.link.tx.len()
@@ -601,13 +609,15 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
 }
 
 /// Puts the tiles that go to the video codec into the frame.
-priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { std.tasks.Tasks, rdp.h264.Sys } {
+priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image, now: u64) needs { std.tasks.Tasks, rdp.h264.Sys } {
     if p.moving.len() == 0 { return }
     let tiles = std.mem.take(mut p.moving)
     for tile in tiles { p.moving_mask[tile.y / rdp.codec.TILE * p.moving_columns + tile.x / rdp.codec.TILE] = false }
     let budget = p.pipeline.pace.budget()
     let small = should_be_small(image.width * image.height, budget, p.is_small)
-    if (small != p.is_small || !p.has_video) && budget is .Some(_) { p.quantizer = COARSE }
+    if budget is .Some(most) {
+        p.quantizer = if small != p.is_small || !p.has_video { COARSE } else { rested_quantizer(p.quantizer, p.video_cost * tiles.len(), most, now - p.video_at) }
+    }
     p.is_small = small
     p.has_video = true
     if p.strips.encode(image, tiles, p.quantizer, small) {
@@ -619,6 +629,8 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { std.tasks.
             p.strips.put_back(i, drawn)
         }
         p.quantizer = next_quantizer(p.quantizer, size, budget)
+        p.video_cost = size / tiles.len() + 1
+        p.video_at = now
     } else {
         // Without an encoder everything goes lossless, starting with what was meant for it.
         p.pipeline.h264 = false
@@ -626,6 +638,19 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image) needs { std.tasks.
     }
     tiles.clear()
     p.moving = tiles
+}
+
+/// How coarse a picture should be after a `pause`, if it would take about `size` bytes when as coarse as the `last` one.
+/// What is rarely sent has to look good at once, as the client may then move it about for long.
+fn rested_quantizer(last: u8, size: u64, most: u64, pause: u64) -> u8 {
+    let (finer, expected) = (last, size * 3)
+    for _ in 0..pause / STEP_MS {
+        if expected >= most || finer <= QUANTIZER { break }
+        finer -= 1
+        // Each step makes a picture about an eighth larger.
+        expected += expected / 8 + 1
+    }
+    finer
 }
 
 /// How coarse the next picture should be after one of `size` bytes.

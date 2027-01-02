@@ -8,3 +8,13 @@ test "video is small on a slow network, and not on a large desktop" {
     // In between it stays as it is, as each change costs a large picture.
     assert !should_be_small(usual, .Some(64_000), false) && should_be_small(usual, .Some(64_000), true)
 }
+
+test "video gets finer after a pause as far as there is room" {
+    let most = 48_000u64
+    assert rested_quantizer(38, 1000, most, 100) == 38
+    assert rested_quantizer(38, 1000, most, 1000) == 33
+    assert rested_quantizer(38, 1, most, 60_000) == 18
+    assert rested_quantizer(38, 20_000, most, 60_000) == 38
+    let between = rested_quantizer(38, 10_000, most, 60_000)
+    assert between > 30 && between < 36
+}
