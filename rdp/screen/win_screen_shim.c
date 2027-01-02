@@ -13,7 +13,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,8 @@ static const GUID RS_IID_IDXGIDevice = {
     0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
 static const GUID RS_IID_IDXGIOutput1 = {
     0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
+static const GUID RS_IID_IDXGIOutput6 = {
+    0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1}};
 static const GUID RS_IID_ID3D11Texture2D = {
     0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 
@@ -75,6 +78,14 @@ typedef struct rs_capture {
     uint32_t cursor_w, cursor_h, cursor_hot_x, cursor_hot_y;
     uint32_t *cursor_pixels;
     size_t cursor_cap;
+
+    /* For a monitor in HDR, whose frames are drawn to `plain` as they would look without. */
+    int is_hdr;
+    ID3D11VertexShader *cover;
+    ID3D11PixelShader *flatten;
+    ID3D11Buffer *white;
+    ID3D11Texture2D *plain;
+    ID3D11RenderTargetView *plain_view;
 
     /* The thread's own. */
     IDXGIOutputDuplication *dupl;
@@ -220,6 +231,108 @@ static void release_duplication(rs_capture *s) {
     s->dupl = NULL;
 }
 
+/* HDR frames are linear, with 1.0 at 80 nits, while the white of most programs is where the user wants it. */
+static const char rs_shaders[] =
+    "Texture2D<float4> frame; cbuffer b { float white; };"
+    "float4 cover(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }"
+    "float4 flatten(float4 at : SV_Position) : SV_Target {"
+    "  float3 c = saturate(frame.Load(int3(at.xy, 0)).rgb / white);"
+    "  return float4(c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055, 1);"
+    "}";
+
+static ID3DBlob *compile(const char *entry, const char *target) {
+    HMODULE library = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    FARPROC raw = library ? GetProcAddress(library, "D3DCompile") : NULL;
+    pD3DCompile fn = NULL;
+    ID3DBlob *code = NULL;
+    memcpy(&fn, &raw, sizeof(fn));
+    if (fn) fn(rs_shaders, sizeof(rs_shaders) - 1, NULL, NULL, NULL, entry, target, 0, 0, &code, NULL);
+    return code;
+}
+
+/* How bright white is on the monitor of this name, where 1.0 is 80 nits. */
+static float white_level(const WCHAR *name) {
+    DISPLAYCONFIG_PATH_INFO paths[32];
+    DISPLAYCONFIG_MODE_INFO modes[64];
+    UINT32 path_count = 32, mode_count = 64;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL) != ERROR_SUCCESS) return 1.0f;
+    for (UINT32 i = 0; i < path_count; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source;
+        memset(&source, 0, sizeof(source));
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, name) != 0) continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL level;
+        memset(&level, 0, sizeof(level));
+        level.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        level.header.size = sizeof(level);
+        level.header.adapterId = paths[i].targetInfo.adapterId;
+        level.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&level.header) == ERROR_SUCCESS && level.SDRWhiteLevel > 0) return (float)level.SDRWhiteLevel / 1000.0f;
+    }
+    return 1.0f;
+}
+
+static void release_plain(rs_capture *s) {
+    if (s->plain_view) ID3D11RenderTargetView_Release(s->plain_view);
+    if (s->plain) ID3D11Texture2D_Release(s->plain);
+    if (s->white) ID3D11Buffer_Release(s->white);
+    s->plain_view = NULL;
+    s->plain = NULL;
+    s->white = NULL;
+}
+
+/* Makes what `draw_plain` needs for frames of this size. */
+static HRESULT prepare_plain(rs_capture *s, uint32_t width, uint32_t height, float white) {
+    HRESULT hr = S_OK;
+    release_plain(s);
+    if (!s->cover || !s->flatten) {
+        ID3DBlob *cover = compile("cover", "vs_4_0"), *flatten = compile("flatten", "ps_4_0");
+        hr = cover && flatten ? S_OK : E_FAIL;
+        if (SUCCEEDED(hr) && !s->cover) hr = ID3D11Device_CreateVertexShader(s->device, ID3D10Blob_GetBufferPointer(cover), ID3D10Blob_GetBufferSize(cover), NULL, &s->cover);
+        if (SUCCEEDED(hr) && !s->flatten) hr = ID3D11Device_CreatePixelShader(s->device, ID3D10Blob_GetBufferPointer(flatten), ID3D10Blob_GetBufferSize(flatten), NULL, &s->flatten);
+        if (cover) ID3D10Blob_Release(cover);
+        if (flatten) ID3D10Blob_Release(flatten);
+    }
+    const float values[4] = {white, 0, 0, 0};
+    D3D11_BUFFER_DESC constants = {sizeof(values), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_SUBRESOURCE_DATA data = {values, 0, 0};
+    D3D11_TEXTURE2D_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(s->device, &constants, &data, &s->white);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(s->device, &desc, NULL, &s->plain);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(s->device, (ID3D11Resource *)s->plain, NULL, &s->plain_view);
+    if (FAILED(hr)) release_plain(s);
+    return hr;
+}
+
+/* Draws an HDR frame to `plain`. */
+static int draw_plain(rs_capture *s, ID3D11Texture2D *frame) {
+    ID3D11ShaderResourceView *view = NULL;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(s->device, (ID3D11Resource *)frame, NULL, &view))) return 0;
+    D3D11_VIEWPORT port = {0, 0, (float)s->width, (float)s->height, 0, 1};
+    ID3D11DeviceContext_RSSetViewports(s->ctx, 1, &port);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s->ctx, s->cover, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s->ctx, s->flatten, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s->ctx, 0, 1, &s->white);
+    ID3D11DeviceContext_PSSetShaderResources(s->ctx, 0, 1, &view);
+    ID3D11DeviceContext_OMSetRenderTargets(s->ctx, 1, &s->plain_view, NULL);
+    ID3D11DeviceContext_Draw(s->ctx, 3, 0);
+    ID3D11DeviceContext_ClearState(s->ctx);
+    ID3D11ShaderResourceView_Release(view);
+    return 1;
+}
+
 /* The primary monitor is the one at (0, 0). */
 static IDXGIOutput *find_primary(IDXGIAdapter *adapter, DXGI_OUTPUT_DESC *desc) {
     IDXGIOutput *out = NULL;
@@ -258,7 +371,19 @@ static HRESULT open_duplication(rs_capture *s, int log_error) {
         if (!output || desc.Rotation > DXGI_MODE_ROTATION_IDENTITY) hr = DXGI_ERROR_UNSUPPORTED;
     }
     if (SUCCEEDED(hr)) hr = IDXGIOutput_QueryInterface(output, &RS_IID_IDXGIOutput1, (void **)&output1);
-    if (SUCCEEDED(hr)) hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)s->device, &s->dupl);
+    /* Windows makes frames of 8 bits from HDR too, but with the wrong colors. */
+    IDXGIOutput6 *output6 = NULL;
+    DXGI_OUTPUT_DESC1 more;
+    s->is_hdr = 0;
+    if (SUCCEEDED(hr) && SUCCEEDED(IDXGIOutput_QueryInterface(output, &RS_IID_IDXGIOutput6, (void **)&output6))) {
+        const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        s->is_hdr = SUCCEEDED(IDXGIOutput6_GetDesc1(output6, &more)) && more.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+            SUCCEEDED(prepare_plain(s, (uint32_t)(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left),
+                                    (uint32_t)(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top), white_level(desc.DeviceName))) &&
+            SUCCEEDED(IDXGIOutput6_DuplicateOutput1(output6, (IUnknown *)s->device, 0, 1, &format, &s->dupl));
+        IDXGIOutput6_Release(output6);
+    }
+    if (SUCCEEDED(hr) && !s->is_hdr) hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)s->device, &s->dupl);
     if (SUCCEEDED(hr)) {
         uint32_t w = (uint32_t)(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
         uint32_t h = (uint32_t)(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
@@ -424,9 +549,11 @@ static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUP
     rs_rect rects[RS_MAX_PENDING];
     size_t count = 0;
     /* Another size means that the monitor just changed, and the next AcquireNextFrame says so. */
-    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width == s->width && desc.Height == s->height) {
+    const DXGI_FORMAT format = s->is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (desc.Format == format && desc.Width == s->width && desc.Height == s->height) {
         count = changed_rects(s, info, rects);
     }
+    if (count > 0 && s->is_hdr && !draw_plain(s, frame)) count = 0;
     if (count > 0) {
         EnterCriticalSection(&s->lock);
         unmap_staging(s);
@@ -434,7 +561,7 @@ static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUP
             rs_rect r = rects[i];
             D3D11_BOX box = {r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
             ID3D11DeviceContext_CopySubresourceRegion(s->ctx, (ID3D11Resource *)s->staging, 0, r.x, r.y, 0,
-                                                      (ID3D11Resource *)frame, 0, &box);
+                                                      (ID3D11Resource *)(s->is_hdr ? s->plain : frame), 0, &box);
             for (rs_screen *v = s->screens; v; v = v->next) add_pending(v, r);
         }
         map_staging(s);
@@ -496,6 +623,9 @@ static void capture_close(rs_capture *s) {
     }
     release_duplication(s);
     unmap_staging(s);
+    release_plain(s);
+    if (s->cover) ID3D11VertexShader_Release(s->cover);
+    if (s->flatten) ID3D11PixelShader_Release(s->flatten);
     if (s->staging) ID3D11Texture2D_Release(s->staging);
     if (s->ctx) ID3D11DeviceContext_Release(s->ctx);
     if (s->device) ID3D11Device_Release(s->device);
