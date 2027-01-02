@@ -37,6 +37,7 @@ ID(key_frame_distance, 0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f,
 ID(b_frames, 0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
 
 enum { QUALITY_MODE = 3, MAIN_PROFILE = 77, PROGRESSIVE = 2, FRAMES_PER_SECOND = 60, TICKS = 10000000 };
+enum { LONGEST_WAIT = 500 }; /* for a frame, in milliseconds */
 
 static HRESULT (WINAPI *make_sample)(IMFSample **);
 static HRESULT (WINAPI *make_buffer)(DWORD, IMFMediaBuffer **);
@@ -194,6 +195,27 @@ static int32_t take_frames(rh_mf_decoder *d) {
     }
 }
 
+/* Whether `data` has a slice of a frame, and not only parameters. */
+static bool has_slice(const uint8_t *data, size_t size) {
+    for (size_t i = 0; i + 3 < size; i++) {
+        if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
+        int kind = data[i + 3] & 31;
+        if (kind == 1 || kind == 5) return true;
+    }
+    return false;
+}
+
+/* The decoder works on threads of its own and can ask for more input just before a frame is ready. */
+static int32_t wait_for_frame(rh_mf_decoder *d) {
+    const ULONGLONG end = GetTickCount64() + LONGEST_WAIT;
+    int32_t found = take_frames(d);
+    for (int tries = 0; found == 0 && GetTickCount64() < end; tries++) {
+        Sleep(tries < 16 ? 0 : 1);
+        found = take_frames(d);
+    }
+    return found;
+}
+
 int32_t rh_mf_decode(rh_mf_decoder *d, const uint8_t *data, size_t size, rh_frame *frame) {
     if (size == 0 || size > INT32_MAX) return -1;
     let_go(d);
@@ -203,7 +225,7 @@ int32_t rh_mf_decode(rh_mf_decoder *d, const uint8_t *data, size_t size, rh_fram
     HRESULT hr = IMFTransform_ProcessInput(d->transform, 0, sample, 0);
     if (hr == MF_E_NOTACCEPTING && take_frames(d) >= 0) hr = IMFTransform_ProcessInput(d->transform, 0, sample, 0);
     IMFSample_Release(sample);
-    if (FAILED(hr) || take_frames(d) < 0) return -1;
+    if (FAILED(hr) || (has_slice(data, size) ? wait_for_frame(d) : take_frames(d)) < 0) return -1;
     if (!d->shown) return 0;
     BYTE *bytes = NULL;
     DWORD length = 0;
