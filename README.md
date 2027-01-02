@@ -180,6 +180,15 @@ Its certificate and key are made on the first start and kept in
 Limits
 ------
 
+The server has had no outside security audit. Use it on a local network or behind a
+VPN, and never open its port to the internet.
+
+Kerberos, smart cards, RemoteApp, the UDP transport and hardware codecs are not supported.
+In 1 of 7 tries the Windows App ended its first login to the server with error 0x200d. The
+cause is not known, and connecting again worked. On Windows, a server that is started by a
+scheduled task runs at BelowNormal priority unless the task says otherwise. A click then
+took 275 ms instead of 57.
+
 The server needs X11, GNOME on Wayland, or another Wayland desktop whose portal offers
 RemoteDesktop. Only the portal of GNOME has been tried. --start needs X11. The session
 is resized when the screen changes size, but through a portal it may end then. The
