@@ -1,6 +1,6 @@
 namespace rdp.h264
 
-/// A dark picture with a bright square that is somewhere else each time.
+/// A dark frame with a bright square that is somewhere else each time.
 priv fn scene(time: u64) -> rdp.codec.Image {
     let image = rdp.codec.Image { width: 320, height: 192, pixels: Vec.filled(320 * 192, 0xFF20_3040) }
     for y in 60..100u64 {
@@ -40,7 +40,7 @@ priv fn check_codec(small: bool) needs { Sys } fails { Error } {
     }
 }
 
-test "each picture comes back at once, also after the quality has changed" {
+test "each frame comes back at once, also after the quality has changed" {
     for small in [false, true] { provide { Sys } { check_codec(small)? } }
 }
 
@@ -65,7 +65,7 @@ priv fn check_parameters(small: bool) needs { Sys } fails { Error } {
     defer encoder.close()
     let first: Vec<Vec<u8>> = []
     for time in 0..8u64 {
-        // Every other picture has nothing in common with the one before.
+        // Every other frame has nothing in common with the one before.
         let k = time / 2 * 37 + 11
         let image = rdp.codec.Image.new(320, 192)
         for y in 0..192u64 {

@@ -20,12 +20,12 @@ pub shareable extern service Sys {
 
 @derive(Copy, Eq, Show)
 pub enum Error {
-    /// The pictures ended.
+    /// The frames ended.
     Ended,
     Resized,
 }
 
-/// Every second tile of a row may differ, and a picture has at most 256 by 256 tiles.
+/// Every second tile of a row may differ, and a frame has at most 256 by 256 tiles.
 const MAX_RECTS: u64 = 128 * 256
 
 /// What a client would like to see.
@@ -36,7 +36,7 @@ pub struct Wish {
     pub scale: u32
 }
 
-/// The pictures of one monitor.
+/// The frames of one monitor.
 pub linear struct Cast {
     priv handle: Handle
     /// What the shim reports, as x, y, width, height.
@@ -45,11 +45,11 @@ pub linear struct Cast {
     priv pointer: Vec<u32>
 }
 
-/// How long it may take until pictures come.
+/// How long it may take until frames come.
 const BEGIN_MS: i32 = 5000
 
 /// Connects to `node` of the PipeWire at the descriptor `remote`, which it closes, or of the user's own. Returns
-/// `.None` if no pictures come from there. A screen that the desktop makes for them becomes like `wish`.
+/// `.None` if no frames come from there. A screen that the desktop makes for them becomes like `wish`.
 pub fn Cast.open(remote: Option<i32>, node: u32, wish: Wish) -> Option<Cast> needs { Sys } {
     let handle = Sys.open(remote ?? -1, node, wish.size.width.to_u32(), wish.size.height.to_u32(), wish.scale, BEGIN_MS)?
     .Some(Cast { handle, raw: Vec.filled(MAX_RECTS * 4, 0), pointer: Vec.filled(rdp.MAX_POINTER * rdp.MAX_POINTER, 0) })
@@ -60,7 +60,7 @@ pub fn Cast.close(move c: Cast) needs { Sys } {
     Sys.close(handle)
 }
 
-/// The size of the pictures.
+/// The size of the frames.
 pub fn Cast.size(c: Cast) -> rdp.Desktop needs { Sys } {
     rdp.Desktop { width: Sys.width(c.handle).to_u16(), height: Sys.height(c.handle).to_u16() }
 }
@@ -68,7 +68,7 @@ pub fn Cast.size(c: Cast) -> rdp.Desktop needs { Sys } {
 /// Becomes readable when `take` has something to do.
 pub fn Cast.fd(c: Cast) -> i32 needs { Sys } { Sys.fd(c.handle) }
 
-/// Takes the newest picture, which `renew` copies.
+/// Takes the newest frame, which `renew` copies.
 pub fn Cast.take(mut c: Cast) needs { Sys } fails { Error } {
     let result = Sys.take(c.handle)
     if result == -2 { fail .Resized }
@@ -87,7 +87,7 @@ priv fn Cast.append(c: Cast, count: u64, mut areas: Vec<rdp.codec.Rect>) {
     }
 }
 
-/// Brings `image`, which must have its size, up to the picture that `take` took, and adds to `areas` what differed.
+/// Brings `image`, which must have its size, up to the frame that `take` took, and adds to `areas` what differed.
 pub fn Cast.renew(mut c: Cast, mut image: rdp.codec.Image, mut areas: Vec<rdp.codec.Rect>) needs { Sys, std.tasks.Tasks } {
     if Sys.hold(c.handle, image.pixels.len()) == 0 { return }
     let handle = c.handle

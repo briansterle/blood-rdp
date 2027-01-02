@@ -83,7 +83,7 @@ server, also those that your own desktop would act on, such as Alt+Tab. With
 --all-monitors (or `use multimon:i:1` in an .rdp file), the session fills every
 monitor with its own window.
 
-If the network fails, the window stays, with a darker picture, and the client
+If the network fails, the window stays, with a darker frame, and the client
 connects again until you close it. A gap of some seconds does not end the session
 at all.
 
@@ -97,7 +97,7 @@ If a server sends the client on to another one, as farms and GNOME's remote logi
 do, the client follows.
 
 It understands the RDP 8 graphics pipeline with H.264, RemoteFX (also
-progressive), ClearCodec and planar pictures, and plain bitmaps from older
+progressive), ClearCodec and planar images, and plain bitmaps from older
 servers.
 
     blood-rdp HOST -u NAME --drive NAME=FOLDER [--drive NAME=FOLDER]... [--drive-read-only]
@@ -191,8 +191,8 @@ The server needs X11, GNOME on Wayland, or another Wayland desktop whose portal 
 RemoteDesktop. Only the portal of GNOME has been tried. --start needs X11. The session
 is resized when the screen changes size, but through a portal it may end then. The
 server never changes the size of a screen that it did not start itself. The clipboard
-carries plain text up to 1 MiB, pictures, and up to 16384 files and folders. The
-client fetches a picture when you leave its window, as only then you can paste it.
+carries plain text up to 1 MiB, images, and up to 16384 files and folders. The
+client fetches an image when you leave its window, as only then you can paste it.
 What is in files moves while you paste them. The side where you do that needs
 Linux and fusermount3, from the package fuse3. xrdp leaves out folders. The client
 hears what the server's default output plays, if PulseAudio or PipeWire runs there.

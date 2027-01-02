@@ -80,7 +80,7 @@ pub fn ClipboardChannel.set(mut c: ClipboardChannel, move clip: Clip) {
     c.send(messages)
 }
 
-/// Asks for the picture that the peer offered. It arrives as news.
+/// Asks for the image that the peer offered. It arrives as news.
 pub fn ClipboardChannel.fetch(mut c: ClipboardChannel) {
     let messages: Vec<Vec<u8>> = []
     if c.clipboard.fetch(mut messages) is .Some(news) { c.news.push_back(news) }

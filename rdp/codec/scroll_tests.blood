@@ -1,6 +1,6 @@
 namespace rdp.codec
 
-/// A picture in which every row of every column looks different.
+/// A frame in which every row of every column looks different.
 priv fn page(width: u64, height: u64, seed: u64) -> Image {
     let image = Image.new(width, height)
     for y in 0..height {
@@ -80,7 +80,7 @@ test "what the peer does not have is not copied" {
     }
 }
 
-test "whatever changes, the peer ends with the same picture" {
+test "whatever changes, the peer ends with the same frame" {
     for seed in 0u64..60 {
         let old = page(330, 270, seed)
         // Blank rows and repeated rows make distances ambiguous.

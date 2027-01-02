@@ -5,7 +5,7 @@ namespace rdp.graphics
 /// up on the way, in routers as well as in a client that decodes slowly.
 const MAX_LAG_MS: u64 = 40
 
-/// How long a picture should take to pass.
+/// How long a frame should take to pass.
 const TARGET_MS: u64 = 30
 
 /// What a client may need to draw its first frame.
@@ -38,7 +38,7 @@ pub struct Pace {
     priv flying: u64
     /// The shortest time from sending a frame to hearing that it was shown.
     priv quickest: u64
-    /// What a picture may cost.
+    /// What a frame may cost.
     priv most: u64
     priv silent: bool
 }
@@ -70,7 +70,7 @@ pub fn Pace.shown(mut p: Pace, frame: u32, now: u64, way: Option<rdp.Way>) {
     }
 }
 
-/// Whether any picture passes in no time, and nothing piles up. Then only the client can be slow.
+/// Whether any frame passes in no time, and nothing piles up. Then only the client can be slow.
 priv fn rdp.Way.is_fast(w: rdp.Way) -> bool { w.rate * TARGET_MS >= PLENTY && w.delay <= HELD_BACK_MS }
 
 /// Corrects the budget by a frame that was shown `lag` later than the quickest one.
@@ -85,7 +85,7 @@ priv fn Pace.learn(mut p: Pace, sent: Sent, lag: u64) {
     }
 }
 
-/// How many bytes the next picture may take, or `.None` if the way there never was the limit.
+/// How many bytes the next frame may take, or `.None` if the way there never was the limit.
 pub fn Pace.budget(p: Pace) -> Option<u64> { if p.most == PLENTY { .None } else { .Some(p.most) } }
 
 /// Notes that the client will not report frames any more.

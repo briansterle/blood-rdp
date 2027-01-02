@@ -85,7 +85,7 @@ test "a near client that draws slowly gets the next frame meanwhile" {
     assert p.budget() is .Some(_)
 }
 
-/// Sends pictures of `size` bytes, or less if the budget says so, over a link that takes `rate` bytes
+/// Sends frames of `size` bytes, or less if the budget says so, over a link that takes `rate` bytes
 /// per millisecond, and returns what the last one took.
 priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
     let p = Pace.new(way)
@@ -99,7 +99,7 @@ priv fn settle_on(rate: u64, way: u64, size: u64) -> u64 {
     last
 }
 
-test "a picture costs what the link can take in a moment" {
+test "a frame costs what the link can take in a moment" {
     let slow = settle_on(400, 40, 300_000)
     assert slow >= 8 * 1024 && slow < 400 * 60
     let middle = settle_on(6000, 20, 300_000)

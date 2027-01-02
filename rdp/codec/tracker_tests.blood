@@ -28,7 +28,7 @@ test "only what really changed in marked tiles is sent" {
     assert t.is_clean()
 }
 
-test "marks outside the picture are harmless" {
+test "marks outside the frame are harmless" {
     let t = Tracker.new(200, 100)
     let _ = changed(mut t, Image.new(200, 100))
     t.mark(Rect { x: 500, y: 500, width: 10, height: 10 })
@@ -36,7 +36,7 @@ test "marks outside the picture are harmless" {
     assert t.is_clean()
 }
 
-test "a peer that fell behind gets the newest picture, and no area starves" {
+test "a peer that fell behind gets the newest frame, and no area starves" {
     let image = Image.new(256, 64)
     let t = Tracker.new(256, 64)
     let limit: u64 = 1

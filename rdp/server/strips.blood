@@ -19,7 +19,7 @@ fn bands(size: rdp.Desktop) -> Vec<Band> {
     [Band { top: i * side, height: std.num.min(side, height - i * side) } for i in 0..(height + side - 1) / side]
 }
 
-/// What a strip has of one picture.
+/// What a strip has of one frame.
 @derive(Default)
 struct Drawn {
     /// By their place on the desktop.
@@ -40,7 +40,7 @@ linear struct Strips {
     priv threads: u32
 }
 
-/// How a picture is to be encoded.
+/// How a frame is to be encoded.
 @derive(Copy)
 struct Manner { quantizer: u8, small: bool, threads: u32 }
 
@@ -89,7 +89,7 @@ fn Strips.encode(mut s: Strips, image: rdp.codec.Image, tiles: [rdp.codec.Rect],
 
 fn Strips.len(s: Strips) -> u64 { s.all.len() }
 
-/// What strip `i` has of the last picture, or `.None` if nothing moved there. Hand it back with `put_back`, which keeps
+/// What strip `i` has of the last frame, or `.None` if nothing moved there. Hand it back with `put_back`, which keeps
 /// its memory for the next one.
 fn Strips.take(mut s: Strips, i: u64) -> Option<Drawn> {
     s.all[i].with { mut strip => if strip.drawn.coded.is_empty() { .None } else { .Some(std.mem.take(mut strip.drawn)) } }

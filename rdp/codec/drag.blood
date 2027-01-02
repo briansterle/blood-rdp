@@ -1,6 +1,6 @@
 /// Finds a window that was dragged, in any direction.
 ///
-/// Lines of the old picture, one every few rows, and columns of the new one, one every few pixels, cross somewhere in
+/// Lines of the old frame, one every few rows, and columns of the new one, one every few pixels, cross somewhere in
 /// whatever moved. Snippets of the lines are looked up from every row of the columns, and the distance most of them
 /// agree on is checked against the pixels themselves. All of it runs on several threads.
 namespace rdp.codec
@@ -41,9 +41,9 @@ fn Sound.covers(s: Sound, x: u64, y: u64, width: u64) -> bool {
     true
 }
 
-/// Scratch tables, kept between pictures.
+/// Scratch tables, kept between frames.
 struct Places {
-    /// Where snippets of the old picture were.
+    /// Where snippets of the old frame were.
     priv known: Vec<u64>
     /// Distances in the upper 48 bits, and how many snippets agree on each.
     priv ballot: Vec<u64>

@@ -1,7 +1,7 @@
 /* Watches and owns the Windows clipboard using a hidden message-only window in its own thread.
  *
  * Uses AddClipboardFormatListener so nothing is polled. Supports CF_UNICODETEXT (LF locally,
- * CRLF on the clipboard), PNG and CF_DIB/CF_DIBV5 pictures (DIB <-> PNG conversion happens in
+ * CRLF on the clipboard), PNG and CF_DIB/CF_DIBV5 images (DIB <-> PNG conversion happens in
  * Blood via rdp.png_of_dib / rdp.dib_of_png), and delayed rendering for rx_promise.
  * No global state is kept. */
 #define WIN32_LEAN_AND_MEAN
@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { TEXT = 0, PICTURE = 1, FILES = 2, PICTURE_DIB = 3, KINDS = 3 };
+enum { TEXT = 0, IMAGE = 1, FILES = 2, IMAGE_DIB = 3, KINDS = 3 };
 enum { WM_RX_CMD = WM_APP + 1 };
 enum { CMD_NONE = 0, CMD_SET = 1, CMD_PROMISE = 2, CMD_REFUSE = 3 };
 /* Upper bound for a blocked WM_RENDERFORMAT so a silent peer never hangs another app. */
@@ -49,7 +49,7 @@ typedef struct rx_selection {
     int cmd;
     int out_kind;
     rx_bytes out;     /* UTF-8 text or PNG bytes */
-    rx_bytes out_dib; /* CF_DIB bytes for pictures */
+    rx_bytes out_dib; /* CF_DIB bytes for images */
 
     /* Incoming data waiting for Blood's rx_poll/rx_copy (protected by `lock`). */
     int has_ready;
@@ -221,13 +221,13 @@ static void read_clipboard(rx_selection *s) {
             if (w) GlobalUnlock(h);
         }
     } else if (s->cf_png && IsClipboardFormatAvailable(s->cf_png)) {
-        if (read_raw_format(s->cf_png, s->limits[PICTURE], &got)) kind = PICTURE;
+        if (read_raw_format(s->cf_png, s->limits[IMAGE], &got)) kind = IMAGE;
     } else if (s->cf_png_mime && IsClipboardFormatAvailable(s->cf_png_mime)) {
-        if (read_raw_format(s->cf_png_mime, s->limits[PICTURE], &got)) kind = PICTURE;
+        if (read_raw_format(s->cf_png_mime, s->limits[IMAGE], &got)) kind = IMAGE;
     } else if (IsClipboardFormatAvailable(CF_DIBV5)) {
-        if (read_raw_format(CF_DIBV5, s->limits[PICTURE], &got)) kind = PICTURE_DIB;
+        if (read_raw_format(CF_DIBV5, s->limits[IMAGE], &got)) kind = IMAGE_DIB;
     } else if (IsClipboardFormatAvailable(CF_DIB)) {
-        if (read_raw_format(CF_DIB, s->limits[PICTURE], &got)) kind = PICTURE_DIB;
+        if (read_raw_format(CF_DIB, s->limits[IMAGE], &got)) kind = IMAGE_DIB;
     }
 
     CloseClipboard();
@@ -257,7 +257,7 @@ static void apply_command(rx_selection *s) {
         if (kind == TEXT) {
             HGLOBAL h = utf8_to_utf16_crlf(data.data ? data.data : (const uint8_t *)"", data.len);
             if (h && !SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
-        } else if (kind == PICTURE) {
+        } else if (kind == IMAGE) {
             if (s->cf_png && data.len > 0) {
                 HGLOBAL h = global_copy(data.data, data.len);
                 if (h && !SetClipboardData(s->cf_png, h)) GlobalFree(h);
@@ -344,7 +344,7 @@ static LRESULT CALLBACK clip_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             EnterCriticalSection(&s->lock);
             int ready = s->owning && GetClipboardOwner() == hwnd && (s->render_state == 1 || !s->promised);
             rx_bytes png = {NULL, 0}, dib = {NULL, 0};
-            if (ready && s->out_kind == PICTURE) {
+            if (ready && s->out_kind == IMAGE) {
                 copy_bytes(&png, s->out.data, s->out.len);
                 copy_bytes(&dib, s->out_dib.data, s->out_dib.len);
             }
@@ -423,15 +423,15 @@ static DWORD WINAPI clip_thread(LPVOID param) {
 }
 
 rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies,
-                      uint64_t text_limit, uint64_t picture_limit, uint64_t files_limit) {
+                      uint64_t text_limit, uint64_t image_limit, uint64_t files_limit) {
     (void)name; (void)n; (void)cookie; (void)cookies;
-    if (text_limit == 0 || picture_limit == 0 || files_limit == 0) return NULL;
+    if (text_limit == 0 || image_limit == 0 || files_limit == 0) return NULL;
 
     rx_selection *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     InitializeCriticalSection(&s->lock);
     s->limits[TEXT] = (size_t)text_limit;
-    s->limits[PICTURE] = (size_t)picture_limit;
+    s->limits[IMAGE] = (size_t)image_limit;
     s->limits[FILES] = (size_t)files_limit;
     s->cf_png = RegisterClipboardFormatW(L"PNG");
     s->cf_png_mime = RegisterClipboardFormatW(L"image/png");
@@ -535,14 +535,14 @@ uint64_t rx_copy(rx_selection *s, uint8_t *out, size_t cap) {
 }
 
 void rx_set(rx_selection *s, uint32_t kind, const uint8_t *data, size_t n, const uint8_t *more, size_t m) {
-    if (!s || kind >= KINDS || n > s->limits[kind] || m > s->limits[PICTURE]) return;
+    if (!s || kind >= KINDS || n > s->limits[kind] || m > s->limits[IMAGE]) return;
     int fulfill_promise = 0;
     int wake_render = 0;
     EnterCriticalSection(&s->lock);
     copy_bytes(&s->out, data, n);
-    copy_bytes(&s->out_dib, kind == PICTURE ? more : NULL, kind == PICTURE ? m : 0);
+    copy_bytes(&s->out_dib, kind == IMAGE ? more : NULL, kind == IMAGE ? m : 0);
     s->out_kind = (int)kind;
-    if (s->owning && s->promised && kind == PICTURE) {
+    if (s->owning && s->promised && kind == IMAGE) {
         s->promised = 0;
         s->render_state = 1;
         fulfill_promise = 1;
@@ -565,7 +565,7 @@ void rx_promise(rx_selection *s) {
     EnterCriticalSection(&s->lock);
     free_bytes(&s->out);
     free_bytes(&s->out_dib);
-    s->out_kind = PICTURE;
+    s->out_kind = IMAGE;
     s->render_state = 0;
     s->cmd = CMD_PROMISE;
     LeaveCriticalSection(&s->lock);

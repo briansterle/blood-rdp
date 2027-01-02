@@ -7,7 +7,7 @@ priv struct Cli {
     @cli.Command(short: "u", last_wins: true, default: "", value_name: "USER", help: "who may connect, with the password in BLOOD_RDP_PASSWORD; without it, anyone may") user: str
     @cli.Command(last_wins: true, default: "", value_name: "DISPLAY", help: "X11 display to share; by default the desktop that this runs in") display: str
     @cli.Command(last_wins: true, value_name: "COMMAND", help: "share a desktop of its own that runs COMMAND, in the size of the client's window") start: Option<str>
-    @cli.Command(help: "show a moving test picture instead of the screen") demo: bool
+    @cli.Command(help: "show a moving test pattern instead of the screen") demo: bool
     @cli.Command(help: "stop after the first client leaves") once: bool
 }
 

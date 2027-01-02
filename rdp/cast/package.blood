@@ -1,4 +1,4 @@
-/// `rdp.cast`: the pictures of a desktop, as PipeWire passes them on.
+/// `rdp.cast`: the frames of a desktop, as PipeWire passes them on.
 ///
 /// `cast_shim.c` and PipeWire run as trusted native code.
 Package {

@@ -1,4 +1,4 @@
-/* A deterministic desktop picture. Frame n of a workload is a pure function
+/* A deterministic desktop image. Frame n of a workload is a pure function
  * of (size, workload, seed, n), so a watcher can redraw any frame by itself
  * and compare it with what a client really shows. */
 #pragma once
@@ -22,7 +22,7 @@ double scene_due(const Scene *, int n, double fps);
 int scene_damage(const Scene *, int prev, int n, Rect out[64]);
 
 /* Every frame n >= 1 carries its number as 24 black or white blocks: once where
- * little changes, eight times spread over the picture where much changes.
+ * little changes, eight times spread over the frame where much changes.
  * 2: all markers of frame n are on screen, 1: some of them, 0: none. */
 int scene_shows(const Scene *, int n, const uint32_t *px, int stride);
 

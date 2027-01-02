@@ -54,10 +54,10 @@ test "what the portals say about the clipboard of this session and not of others
     assert portal().hear(signal("/p", PORTAL_SESSION, "Closed", [.options([])])) == .Closed
 }
 
-test "files come before text, and text before pictures" {
+test "files come before text, and text before images" {
     assert best_of(["image/png", "text/plain", "text/uri-list"]) == .Some(("text/uri-list", .Files))
     assert best_of(["image/png", "STRING", "UTF8_STRING", "text/plain"]) == .Some(("UTF8_STRING", .Text))
-    assert best_of(["image/png", "image/bmp"]) == .Some(("image/png", .Picture))
+    assert best_of(["image/png", "image/bmp"]) == .Some(("image/png", .Image))
     assert best_of(["text/html", "x-special/gnome-copied-files"]) == .None
 }
 
@@ -67,6 +67,6 @@ test "programs get what was copied in the form they ask for, or nothing" {
     assert bytes_of(files, "x-special/gnome-copied-files") == .Some(b"copy\nfile:///a%20b".to_vec())
     assert bytes_of(files, "text/plain") == .None
     assert bytes_of(.Text("hé"), "text/plain;charset=utf-8") == .Some(b"h\xC3\xA9".to_vec())
-    assert bytes_of(.Picture([1, 2]), "image/png") == .Some(b"\x01\x02".to_vec())
-    assert bytes_of(.Picture([1, 2]), "image/bmp") == .None
+    assert bytes_of(.Image([1, 2]), "image/png") == .Some(b"\x01\x02".to_vec())
+    assert bytes_of(.Image([1, 2]), "image/bmp") == .None
 }

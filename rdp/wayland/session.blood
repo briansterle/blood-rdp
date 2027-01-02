@@ -55,7 +55,7 @@ pub fn Session.has_own_screen(s: Session) -> bool { s.is_own }
 /// Becomes readable when something happens, also on the clipboard.
 pub fn Session.fd(s: Session) -> i32 { s.line.group.fd() }
 
-/// Takes the newest picture, which `renew` copies.
+/// Takes the newest frame, which `renew` copies.
 pub fn Session.take(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
     let result = try s.cast.take()
     if s.has_ended || result == .Err(.Ended) {
@@ -77,7 +77,7 @@ priv fn Session.begin_again(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys } 
     s.board.offer_again(mut s.line)
 }
 
-/// Brings `image`, which must have its size, up to the picture that `take` took, and adds to `areas` what differed.
+/// Brings `image`, which must have its size, up to the frame that `take` took, and adds to `areas` what differed.
 pub fn Session.renew(mut s: Session, mut image: rdp.codec.Image, mut areas: Vec<rdp.codec.Rect>) needs { rdp.cast.Sys, std.tasks.Tasks } { s.cast.renew(mut image, mut areas) }
 
 /// What the pointer looks like, if that changed since the last call. `take` notices it.
@@ -149,23 +149,23 @@ priv fn Session.listen(mut s: Session) needs { rdp.bus.Sys, rdp.cast.Sys, Xkb } 
     s.line.bus.flush()?
 }
 
-/// Offers `clip` to all programs, also to those who wait for a promised picture.
+/// Offers `clip` to all programs, also to those who wait for a promised image.
 pub fn Session.set_clip(mut s: Session, clip: rdp.Clip) needs { rdp.bus.Sys } fails { Error } {
     s.board.set(clip, mut s.line) catch { _ => fail .Lost }
     s.flush()?
 }
 
-/// Offers a picture that is not here yet.
+/// Offers an image that is not here yet.
 pub fn Session.promise_clip(mut s: Session) needs { rdp.bus.Sys } fails { Error } {
     s.board.promise(mut s.line)
     s.flush()?
 }
 
-/// Whether somebody began to wait for the promised picture since the last call. Answer with `set_clip` or
+/// Whether somebody began to wait for the promised image since the last call. Answer with `set_clip` or
 /// `refuse_clip`.
 pub fn Session.is_clip_wanted(mut s: Session) -> bool { s.board.take_wanted() }
 
-/// Tells those who wait for the promised picture that it does not come.
+/// Tells those who wait for the promised image that it does not come.
 pub fn Session.refuse_clip(mut s: Session) needs { rdp.bus.Sys } fails { Error } {
     s.board.refuse(mut s.line)
     s.flush()?

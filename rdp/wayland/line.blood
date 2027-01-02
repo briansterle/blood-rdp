@@ -3,7 +3,7 @@ namespace rdp.wayland
 /// The connection to a desktop.
 linear struct Line {
     bus: rdp.bus.Bus
-    /// All that there is to wait for: the bus, the pictures, and what is copied.
+    /// All that there is to wait for: the bus, the frames, and what is copied.
     group: rdp.bus.Group
     route: Route
     /// Who answers for the desktop. Nobody else may tell us about it.

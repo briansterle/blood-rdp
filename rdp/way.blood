@@ -15,7 +15,7 @@ const CROWDED_MS: u64 = 20
 /// Longest rest between two pieces.
 const LONGEST_REST_MS: u64 = 250
 
-/// Keeps files from filling the queues of the routers on the way, where input and pictures would wait behind them.
+/// Keeps files from filling the queues of the routers on the way, where input and frames would wait behind them.
 /// As soon as packets take longer, files get half of what the network carries, until the queues are empty.
 @derive(Copy, Eq, Show)
 pub struct Courtesy { priv due: u64 }

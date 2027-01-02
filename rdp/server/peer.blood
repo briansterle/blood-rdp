@@ -17,14 +17,14 @@ const QUANTIZER: u8 = 18
 const FINE: u8 = 12
 const COARSEST: u8 = 44
 
-/// How coarse the first picture is if the link is slow. It has nothing to build on, so it is large.
+/// How coarse the first frame is if the link is slow. It has nothing to build on, so it is large.
 const COARSE: u8 = 38
 
-/// Video gets finer by one step for each time this long without any. In motion pictures come more often than that.
+/// Video gets finer by one step for each time this long without any. In motion frames come more often than that.
 const STEP_MS: u64 = 200
 
-/// Most that a picture may take without loss, however fast the network is. What is larger goes as video, in one piece, so
-/// that it neither tears nor holds up the next picture.
+/// Most that a frame may take without loss, however fast the network is. What is larger goes as video, in one piece, so
+/// that it neither tears nor holds up the next frame.
 const LARGE: u64 = 256 * 1024
 
 /// How much of the budget there must be for each tile that is sharpened.
@@ -35,7 +35,7 @@ priv fn video_threads(width: u64, height: u64) -> u32 {
     if pixels <= 1_000_000 { 1 } else if pixels <= 2_500_000 { 2 } else { 4 }
 }
 
-/// With less than `SCARCE` for a picture, video should be small rather than quickly made, until there is `AMPLE` again.
+/// With less than `SCARCE` for a frame, video should be small rather than quickly made, until there is `AMPLE` again.
 /// Changing that takes a key frame. In a desktop of more pixels than `SEARCHED` it would take too long.
 const SCARCE: u64 = 32 * 1024
 const AMPLE: u64 = 128 * 1024
@@ -62,12 +62,12 @@ pub linear struct Peer {
     /// How many tiles to look at in one go: all of them on a fast link, a few on a slow one, where
     /// the rest would be old by the time it could be sent.
     priv reach: u64
-    /// Tiles in the picture being sent, and how many of them are still to be looked at.
+    /// Tiles in the frame being sent, and how many of them are still to be looked at.
     priv taken: u64
     priv left: u64
     /// Around those tiles.
     priv span: rdp.codec.Rect
-    /// Nothing of the picture has been drawn yet.
+    /// Nothing of the frame has been drawn yet.
     priv fresh: bool
     priv planar: rdp.codec.Planar
     priv coded: Vec<u8>
@@ -76,18 +76,18 @@ pub linear struct Peer {
     priv motion: rdp.graphics.Motion
     priv strips: Strips
     priv quantizer: u8
-    /// What a tile took in the last picture that had video, and when that was.
+    /// What a tile took in the last frame that had video, and when that was.
     priv video_cost: u64
     priv video_at: u64
     /// Whether video is small rather than quickly made.
     priv is_small: bool
     /// Whether there was video yet.
     priv has_video: bool
-    /// How many pictures in a row were mostly new, and not just moved.
+    /// How many frames in a row were mostly new, and not just moved.
     priv misses: u64
     /// What 1024 pixels have been taking without loss.
     priv density: u64
-    /// Tiles of the picture being sent that go to the video codec, and O(1) membership mask.
+    /// Tiles of the frame being sent that go to the video codec, and O(1) membership mask.
     priv moving: Vec<rdp.codec.Rect>
     priv moving_mask: Vec<bool>
     priv moving_columns: u64
@@ -121,7 +121,7 @@ pub linear struct Peer {
     pub scale: u32
     /// The layout of the client's keyboard, by the number that Windows has for it.
     pub keyboard: u32
-    /// Whether the client wants pictures. False while its window is hidden.
+    /// Whether the client wants frames. False while its window is hidden.
     pub visible: bool
 }
 
@@ -281,7 +281,7 @@ pub fn Peer.take_clipboard(mut p: Peer) -> Option<rdp.ClipboardNews> { p.clipboa
 /// Tells the client what was copied on this side. Call `listen` until it is no longer `is_sending`.
 pub fn Peer.set_clipboard(mut p: Peer, move clip: rdp.Clip) { p.clipboard.set(clip) }
 
-/// Asks for the picture that the client offered.
+/// Asks for the image that the client offered.
 pub fn Peer.fetch_clipboard(mut p: Peer) { p.clipboard.fetch() }
 
 /// Asks for a part of one of the client's files.
@@ -305,7 +305,7 @@ pub fn Peer.is_sending(p: Peer) -> bool needs { std.sys.Clock } {
 /// Whether parts of files have to leave, which give way to everything else.
 priv fn Peer.has_load(p: Peer) -> bool { p.clipboard.is_sending() || p.folders.is_sending() }
 
-/// Where a picture may cost no more than this, plain sound would take too large a part of the network.
+/// Where a frame may cost no more than this, plain sound would take too large a part of the network.
 const TIGHT: u64 = 32 * 1024
 
 /// Starts the `rdpsnd` handshake once the server has a live sound source.
@@ -427,7 +427,7 @@ priv fn Peer.keep_pointer(mut p: Peer, move shape: rdp.PointerShape, slots: u64)
     .Shape { slot: slot.to_u16(), shape }
 }
 
-/// Notes that `area` of the desktop may have changed. Not while `is_drawing`: the picture being sent
+/// Notes that `area` of the desktop may have changed. Not while `is_drawing`: the frame being sent
 /// does not show the change, so the mark would be lost.
 pub fn Peer.mark(mut p: Peer, area: rdp.codec.Rect) { p.tracker.mark(area) }
 
@@ -470,14 +470,14 @@ pub fn Peer.resize(mut p: Peer, size: rdp.Desktop) needs { std.sys.Net, rdp.tls.
 /// Whether there is something new to draw.
 pub fn Peer.is_behind(p: Peer) -> bool { p.visible && !p.reactivating && !p.tracker.is_clean() }
 
-/// Whether a picture has been sent only in part. Go on with `draw` once `is_full` is false, or give
+/// Whether a frame has been sent only in part. Go on with `draw` once `is_full` is false, or give
 /// it up with `begin`.
 pub fn Peer.is_drawing(p: Peer) -> bool { p.visible && !p.reactivating && p.left > 0 && !p.tracker.is_clean() }
 
 /// Whether output waits for the network. If so, wait until the socket is writable.
 pub fn Peer.is_full(p: Peer) -> bool { p.link.is_full() }
 
-/// Whether a new picture would reach the client without delay.
+/// Whether a new frame would reach the client without delay.
 pub fn Peer.is_open(p: Peer) -> bool needs { std.sys.Clock } {
     let now = p.clock.elapsed_ms()
     if p.link.is_full() { false }
@@ -503,14 +503,14 @@ pub fn Peer.rest(mut p: Peer) -> Option<u64> needs { std.sys.Clock } {
     .Some(std.num.min(sharpening ?? files, files))
 }
 
-/// How many bytes of a picture may go without loss.
+/// How many bytes of a frame may go without loss.
 priv fn Peer.most_lossless(p: Peer) -> u64 { std.num.min(p.pipeline.pace.budget() ?? LARGE, LARGE) }
 
-/// Starts a new picture, and replaces `areas` with what `draw` needs of it in its newest state.
-/// What an unfinished picture left out is part of the new one.
+/// Starts a new frame, and replaces `areas` with what `draw` needs of it in its newest state.
+/// What an unfinished frame left out is part of the new one.
 pub fn Peer.begin(mut p: Peer, mut areas: Vec<rdp.codec.Rect>) {
     p.reach = if p.left > 0 { std.num.max(MIN_REACH, (p.taken - p.left) * 2) } else { std.num.min(p.reach * 2, EVERYTHING) }
-    // With video all of a picture goes at once.
+    // With video all of a frame goes at once.
     p.taken = if p.pipeline.is_ready() && p.pipeline.h264 { p.tracker.open_tiles() } else { std.num.min(p.reach, p.tracker.open_tiles()) }
     p.left = p.taken
     p.tracker.wanted(p.taken, mut areas)
@@ -531,7 +531,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
     if p.fresh {
         p.fresh = false
         if p.pipeline.is_in_frame() {
-            // The network was too slow for all of the last picture. Show what it got.
+            // The network was too slow for all of the last frame. Show what it got.
             p.draw_moving(image, now)
             p.pipeline.show(now, mut p.link.tx)
         }
@@ -547,7 +547,7 @@ priv fn Peer.draw_frame(mut p: Peer, image: rdp.codec.Image) -> u64 needs { std.
         }
     }
     if p.pipeline.h264 {
-        // The picture goes out in one piece, without loss only if all of it can.
+        // The frame goes out in one piece, without loss only if all of it can.
         let changes = std.mem.take(mut p.changes)
         changes.clear()
         let pixels: u64 = 0
@@ -583,7 +583,7 @@ priv fn Peer.draw_change(mut p: Peer, image: rdp.codec.Image, changed: rdp.codec
     // Video meant for this tile would be drawn last, over what is newer. Then all of it goes now.
     let area = if p.moving_mask[tile_idx] { tile } else { changed }
     let color = image.plain(area)
-    // A large picture goes as video in all its parts, so that none of them stands out.
+    // A large frame goes as video in all its parts, so that none of them stands out.
     if (scarce || color is .None) && p.pipeline.h264 && p.motion.is_moving(tile, now, scarce) {
         // It may be there from before the network was full. Clients refuse areas that overlap.
         if !p.moving_mask[tile_idx] {
@@ -645,20 +645,20 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image, now: u64) needs { 
     p.moving = tiles
 }
 
-/// How coarse a picture should be after a `pause`, if it would take about `size` bytes when as coarse as the `last` one.
+/// How coarse a frame should be after a `pause`, if it would take about `size` bytes when as coarse as the `last` one.
 /// What is rarely sent has to look good at once, as the client may then move it about for long.
 fn rested_quantizer(last: u8, size: u64, most: u64, pause: u64) -> u8 {
     let (finer, expected) = (last, size * 3)
     for _ in 0..pause / STEP_MS {
         if expected >= most || finer <= QUANTIZER { break }
         finer -= 1
-        // Each step makes a picture about an eighth larger.
+        // Each step makes a frame about an eighth larger.
         expected += expected / 8 + 1
     }
     finer
 }
 
-/// How coarse the next picture should be after one of `size` bytes.
+/// How coarse the next frame should be after one of `size` bytes.
 priv fn next_quantizer(last: u8, size: u64, budget: Option<u64>) -> u8 {
     let .Some(most) = budget else { return FINE }
     if size > most { std.num.min(if size > most * 3 { last + 6 } else { last + 3 }, COARSEST) }

@@ -66,7 +66,7 @@ typedef struct rw_pane {
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     bool direct;
-    bool stale; /* the whole picture of this pane has to be drawn again */
+    bool stale; /* the whole frame of this pane has to be drawn again */
     int offset_x, offset_y; /* top-left of this pane in the desktop image, in pixels */
     int width, height;      /* size of this pane in desktop pixels */
     SDL_Rect place;         /* where this pane's desktop area sits on the surface, in pixels */
@@ -910,11 +910,11 @@ int32_t rw_next(rw_window *w, int32_t timeout_ms, rw_event *out) {
     return 1;
 }
 
-enum { TEXT, PICTURE, FILES };
+enum { TEXT, IMAGE, FILES };
 
-/* Programs here offer pictures in other formats too, but all know this one. Lists of files come in a second
+/* Programs here offer images in other formats too, but all know this one. Lists of files come in a second
  * form for the file managers that want it. */
-static const char *const TYPES[][3] = {[PICTURE] = {"image/png"},
+static const char *const TYPES[][3] = {[IMAGE] = {"image/png"},
                                        [FILES] = {"text/uri-list", "x-special/gnome-copied-files", "x-special/mate-copied-files"}};
 
 /* Fetches the clipboard's content of one kind, if it exists and fits in `limit`. Call `rw_clipboard_copy`

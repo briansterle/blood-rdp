@@ -4,7 +4,7 @@ namespace rdp.graphics
 const HISTORY: u64 = 2_500_000
 /// Most bytes one segment yields.
 const SEGMENT: u64 = 65_535
-/// Most bytes one message yields: two whole pictures of an 8K display.
+/// Most bytes one message yields: two whole frames of an 8K display.
 const MAX_YIELD: u64 = 1 << 28
 
 const COMPRESSED: u8 = 0x20

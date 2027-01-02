@@ -41,7 +41,7 @@ What the numbers mean
             its side, 100% = one core. Compare the sums: xrdp captures the screen inside
             its X server, the others do it themselves. The X server on the server's side
             also draws the scene; the "local" rows show how much that is.
-  quality   PSNR of five pictures at the client against the scene, drawn again from
+  quality   PSNR of five frames at the client against the scene, drawn again from
             its seed. Compare speed only at similar quality. Below 30 dB during motion
             usually means a mix of two frames.
   connect   From the first TCP SYN until every 16x16 tile of the desktop is there.

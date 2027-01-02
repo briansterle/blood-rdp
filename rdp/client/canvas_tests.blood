@@ -9,7 +9,7 @@ test "oversized reset and surface commands are rejected before allocating" {
     assert valid_surface_size(15_360, 2160)
 }
 
-/// A stream's first picture, all of it in `color`, for a surface of 64 by 64. `.None` where there is no encoder.
+/// A stream's first frame, all of it in `color`, for a surface of 64 by 64. `.None` where there is no encoder.
 priv fn film(color: u32) -> Option<Vec<u8>> needs { rdp.h264.Sys } {
     let whole = rdp.codec.Rect { x: 0, y: 0, width: 64, height: 64 }
     let planes = rdp.h264.Planes.new(64, 64)

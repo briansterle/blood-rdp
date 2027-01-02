@@ -1,5 +1,5 @@
 /// The bytes of these tests come from FreeRDP's encoders, or are random where it has none, and the
-/// pictures are what FreeRDP makes of them.
+/// images are what FreeRDP makes of them.
 namespace rdp.codec
 
 /// Whether no color of `a` and `b` is further apart than `most`.

@@ -1,4 +1,4 @@
-/// A desktop-like picture that reacts to input, until there is a real screen to capture.
+/// A desktop-like frame that reacts to input, until there is a real screen to capture.
 namespace blood_rdp_server
 
 priv struct Demo { image: rdp.codec.Image, x: u64, y: u64, pressed: bool, frame: u64 }

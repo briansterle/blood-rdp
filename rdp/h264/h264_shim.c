@@ -50,7 +50,7 @@ static int start(rh_encoder *e, int quantizer, int threads, bool compact) {
     (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_TRACE_LEVEL, &quiet);
     SEncParamExt p;
     if ((*e->encoder)->GetDefaultParams(e->encoder, &p) != 0) return -1;
-    /* The mode for screens finds what was scrolled, which can halve a picture, but takes three to nine times as long. */
+    /* The mode for screens finds what was scrolled, which can halve a frame, but takes three to nine times as long. */
     p.iUsageType = compact ? SCREEN_CONTENT_REAL_TIME : CAMERA_VIDEO_REAL_TIME;
     p.iPicWidth = e->width;
     p.iPicHeight = e->height;
@@ -89,7 +89,7 @@ static int start(rh_encoder *e, int quantizer, int threads, bool compact) {
     return (*e->encoder)->SetOption(e->encoder, ENCODER_OPTION_DATAFORMAT, &format) == 0 ? 0 : -1;
 }
 
-/* Changes the quality from the next picture on. That needs no new key frame. */
+/* Changes the quality from the next frame on. That needs no new key frame. */
 int32_t rh_set_quantizer(rh_encoder *e, uint32_t quantizer) {
     if (e->system) return rh_mf_set_quantizer(e->system, quantizer);
     SEncParamExt p;
@@ -115,7 +115,7 @@ static rh_lib open_library(void) {
 #endif
 }
 
-/* NULL if there is no encoder, or if it refuses. Pictures are `compact` or quickly made, where there is a choice. */
+/* NULL if there is no encoder, or if it refuses. Frames are `compact` or quickly made, where there is a choice. */
 rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads, bool compact) {
     rh_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
@@ -129,23 +129,23 @@ rh_encoder *rh_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_
     return NULL;
 }
 
-/* Encodes one picture: `planes` holds the luma plane, then the two chroma planes at half the size each
+/* Encodes one frame: `planes` holds the luma plane, then the two chroma planes at half the size each
  * way. Returns the size of the result, which `rh_take` copies, or -1. */
 int64_t rh_encode(rh_encoder *e, const uint8_t *planes, size_t count) {
     if (e->system) return rh_mf_encode(e->system, planes, count);
     size_t luma = (size_t)e->width * (size_t)e->height;
     if (count < luma + luma / 2) return -1;
-    SSourcePicture picture = {0};
-    picture.iColorFormat = videoFormatI420;
-    picture.iPicWidth = e->width;
-    picture.iPicHeight = e->height;
-    picture.iStride[0] = e->width;
-    picture.iStride[1] = picture.iStride[2] = e->width / 2;
-    picture.pData[0] = (unsigned char *)planes;
-    picture.pData[1] = picture.pData[0] + luma;
-    picture.pData[2] = picture.pData[1] + luma / 4;
+    SSourcePicture frame = {0};
+    frame.iColorFormat = videoFormatI420;
+    frame.iPicWidth = e->width;
+    frame.iPicHeight = e->height;
+    frame.iStride[0] = e->width;
+    frame.iStride[1] = frame.iStride[2] = e->width / 2;
+    frame.pData[0] = (unsigned char *)planes;
+    frame.pData[1] = frame.pData[0] + luma;
+    frame.pData[2] = frame.pData[1] + luma / 4;
     memset(&e->info, 0, sizeof e->info);
-    if ((*e->encoder)->EncodeFrame(e->encoder, &picture, &e->info) != 0) return -1;
+    if ((*e->encoder)->EncodeFrame(e->encoder, &frame, &e->info) != 0) return -1;
     return e->info.eFrameType == videoFrameTypeSkip ? 0 : e->info.iFrameSizeInBytes;
 }
 
@@ -243,12 +243,12 @@ int32_t rh_prepare(rh_decoders *d, uint32_t id) {
     return at < 0 ? -1 : d->stream[at].decoder != NULL;
 }
 
-/* Returns 1 and the next picture of stream `id`, which stays until the next call, 0 if the stream needs more
+/* Returns 1 and the next frame of stream `id`, which stays until the next call, 0 if the stream needs more
  * data first, or -1 if it is broken. */
-static int32_t next_picture(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, rh_picture *picture) {
+static int32_t next_frame(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, rh_frame *frame) {
     int at = size > INT32_MAX ? -1 : find_stream(d, id);
     if (at < 0) return -1;
-    if (d->stream[at].system) return rh_mf_decode(d->stream[at].system, data, size, picture);
+    if (d->stream[at].system) return rh_mf_decode(d->stream[at].system, data, size, frame);
     ISVCDecoder *decoder = d->stream[at].decoder;
     unsigned char *from[3] = {0};
     SBufferInfo info = {0};
@@ -256,7 +256,7 @@ static int32_t next_picture(rh_decoders *d, uint32_t id, const uint8_t *data, si
     if (info.iBufferStatus != 1) return 0;
     const SSysMEMBuffer *m = &info.UsrData.sSystemBuffer;
     if (m->iFormat != videoFormatI420 || m->iWidth <= 0 || m->iHeight <= 0) return -1;
-    *picture = (rh_picture){{from[0], from[1], from[2]}, (uint32_t)m->iStride[0], (uint32_t)m->iStride[1], (uint32_t)m->iWidth, (uint32_t)m->iHeight};
+    *frame = (rh_frame){{from[0], from[1], from[2]}, (uint32_t)m->iStride[0], (uint32_t)m->iStride[1], (uint32_t)m->iWidth, (uint32_t)m->iHeight};
     return 1;
 }
 
@@ -374,13 +374,13 @@ void rh_show_planes(const uint8_t *planes, size_t plane_bytes, uint32_t pw, uint
 }
 
 /* Decodes directly into ARGB `pixels` for the packed `(x, y, w, h)` rects in `rects`, skipping the
- * intermediate full-frame plane copy. Returns 1 if a picture was drawn, 0 if more data is needed, -1 on error. */
+ * intermediate full-frame plane copy. Returns 1 if a frame was drawn, 0 if more data is needed, -1 on error. */
 int32_t rh_decode_show(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size,
                        uint32_t *pixels, size_t pixel_count, uint32_t img_w, uint32_t img_h,
                        const uint32_t *rects, size_t rect_words) {
     if (pixel_count < (size_t)img_w * img_h) return -1;
-    rh_picture p;
-    int32_t got = next_picture(d, id, data, size, &p);
+    rh_frame p;
+    int32_t got = next_frame(d, id, data, size, &p);
     if (got != 1) return got;
     for (size_t i = 0; i + 4 <= rect_words; i += 4) {
         show_strided(p.plane[0], p.stride, p.plane[1], p.plane[2], p.half_stride, p.width, p.height,
@@ -390,15 +390,15 @@ int32_t rh_decode_show(rh_decoders *d, uint32_t id, const uint8_t *data, size_t 
     return 1;
 }
 
-/* Decodes the next picture of stream `id` into planes of `width` by `height` pixels, laid out as for
- * `rh_encode`. Parts the picture does not cover stay as they are. Returns 1 if there was a picture, 0
+/* Decodes the next frame of stream `id` into planes of `width` by `height` pixels, laid out as for
+ * `rh_encode`. Parts the frame does not cover stay as they are. Returns 1 if there was a frame, 0
  * if the stream needs more data first, -1 if it is broken. */
 int32_t rh_decode(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, uint8_t *planes, size_t count,
                   uint32_t width, uint32_t height) {
     size_t luma = (size_t)width * height;
     if (count < luma + luma / 2) return -1;
-    rh_picture p;
-    int32_t got = next_picture(d, id, data, size, &p);
+    rh_frame p;
+    int32_t got = next_frame(d, id, data, size, &p);
     if (got != 1) return got;
     uint8_t *to = planes;
     for (int plane = 0; plane < 3; plane++) {

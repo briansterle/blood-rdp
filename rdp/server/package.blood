@@ -1,4 +1,4 @@
-/// `rdp.server`: serves a picture that changes to any RDP client, and reports its input.
+/// `rdp.server`: serves a screen to any RDP client, and reports its input.
 Package {
     name: "rdp.server"
     caps: [.Net, .Random]

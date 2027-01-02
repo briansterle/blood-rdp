@@ -99,10 +99,10 @@ priv fn card(mut v: ui.View<Msg>, devices: [Device], at: u64, columns: u64, widt
     right_click(mut v, d.id)
 }
 
-/// What a card shows: the picture of the computer, and its name over a shade.
+/// What a card shows: the artwork of the computer, and its name over a shade.
 priv fn face(mut v: ui.View<Msg>, d: Device, width: f32, height: f32, now: u64) {
     let white = ui.Color.from_rgb(0xffffff, 1.0)
-    picture(mut v, "picture", d.pc, width, height)
+    artwork(mut v, "artwork", d.pc, width, height)
     let shade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.82), vertical: true }) })
     v.col("shade", ui.Box.fill()) { mut v =>
         v.spacer("clear", .Fill, pt(height * 0.4))
@@ -227,10 +227,10 @@ priv fn nothing_here(mut v: ui.View<Msg>, s: State, skin: Skin) {
     }
 }
 
-/// An abstract picture of its own for each computer, from the name of its host.
-priv fn picture(mut v: ui.View<Msg>, key: str, pc: Computer, width: f32, height: f32) {
+/// Abstract artwork of its own for each computer, from the name of its host.
+priv fn artwork(mut v: ui.View<Msg>, key: str, pc: Computer, width: f32, height: f32) {
     let seed = std.hash.fnv1a(pc.address.text())
-    // From the sky to the nearest wave. Neighbors blend well, so a picture can lie between two.
+    // From the sky to the nearest wave. Neighbors blend well, so the artwork can lie between two.
     let hues: [[u32; 4]; 6] = [
         [0x9fc3e8, 0x4f86d9, 0x2f5fc4, 0x1d3f94], [0xd9c8ee, 0x9a78d6, 0x6a49b8, 0x452c8a],
         [0xe9c3d3, 0xcf6f97, 0xa8447a, 0x732a5c], [0xf0cdb8, 0xe08a5c, 0xc25c3c, 0x8a3a2f],

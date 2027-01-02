@@ -1,7 +1,7 @@
 /// Finds what changed between frames, so a still screen costs nothing to send.
 ///
 /// Changes wait here as a set of tiles, not as frames in a queue. However slow the link is, what is
-/// sent next is always the newest picture.
+/// sent next is always the newest frame.
 namespace rdp.codec
 
 /// Tiles are this many pixels on a side, except at the right and bottom edges.
@@ -30,7 +30,7 @@ pub struct Tracker {
     priv line: Vec<u32>
 }
 
-/// Tracks a picture of this size, of which the peer has nothing yet.
+/// Tracks a frame of this size, of which the peer has nothing yet.
 pub fn Tracker.new(width: u64, height: u64) -> Tracker {
     let columns = (width + TILE - 1) / TILE
     let count = columns * ((height + TILE - 1) / TILE)

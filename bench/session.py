@@ -24,7 +24,7 @@ def free_displays(count):
 
 
 class Screen:
-    """An X server without a monitor. With Xvfb, `fb` is its picture as a file in shared memory."""
+    """An X server without a monitor. With Xvfb, `fb` is its frame as a file in shared memory."""
 
     def __init__(self, lab, role, number, home=None, custom=None):
         self.number, self.display, self.fb = number, f":{number}", None
@@ -42,7 +42,7 @@ class Screen:
     def ready(self):
         wait_for(f"display {self.display}", lambda: Path(f"/tmp/.X11-unix/X{self.number}").exists() and (not self.fb or self.fb.exists()), 10, self.proc)
         time.sleep(0.1)
-        # X draws the pointer into the picture, so put it where nobody compares.
+        # X draws the pointer into the frame, so put it where nobody compares.
         subprocess.run([TOOLS / "watch", "park", "--display", self.display, "--pointer-x", str(POINTER[0]), "--pointer-y", str(POINTER[1])], check=True)
 
     def remove(self):
@@ -116,7 +116,7 @@ def run(lab, client, server, workload, *, seed=1, seconds=5, trials=12, warmup=2
                         env={"DISPLAY": eye.display, "XDG_CONFIG_HOME": home / "client-config"} | client.env)
             rec["connect"] = json_lines(look, 25)[-1] | {"spawn": spawned}
             if not rec["connect"]["complete"]:
-                raise RuntimeError(f"no complete picture after 20 s ({rec['connect']['tiles_here']} of {rec['connect']['tiles']} tiles); "
+                raise RuntimeError(f"no complete frame after 20 s ({rec['connect']['tiles_here']} of {rec['connect']['tiles']} tiles); "
                                    f"client: {' | '.join(cli.tail(3))}; server: {' | '.join(srv.tail(3))}")
 
         rec.setdefault("trials_planned", trials if "latency" in wants else 0)

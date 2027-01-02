@@ -1,4 +1,4 @@
-/// Tells moving pictures from everything else, tile by tile.
+/// Tells video from everything else, tile by tile.
 ///
 /// Lossless coding is best for what people read, and for anything small or rare. Where it would
 /// cost too much for too long, a video codec takes over, until the tile has been still for a moment.

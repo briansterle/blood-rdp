@@ -133,7 +133,7 @@ def report(cells, records, meta):
     lines += ["\"there\" is input to the probe on the server's desktop; \"back\" is the probe's drawing to the client's screen. "
               "With fewer than 100 trials the p99 is simply the slowest trial.", ""]
 
-    lines += ["## Frames, bytes, CPU and picture quality", ""]
+    lines += ["## Frames, bytes, CPU and image quality", ""]
     rows = []
     for c in order:
         if "seconds" not in c:
@@ -149,7 +149,7 @@ def report(cells, records, meta):
 
     con = [c for c in order if c["connect_ms"]]
     if con:
-        lines += ["## Connect: first SYN to the complete first picture, ms", ""]
+        lines += ["## Connect: first SYN to the complete first frame, ms", ""]
         pooled = defaultdict(list)
         for r in records:
             if "connect" in r:

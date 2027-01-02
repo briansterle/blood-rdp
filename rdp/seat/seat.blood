@@ -163,23 +163,23 @@ pub fn Seat.take_clip(mut s: Seat) -> Option<rdp.Clip> needs { Sys } fails { Err
 /// Has `take_clip` return what was copied before. The desktop on Wayland tells that by itself, if at all.
 pub fn Seat.look_at_clip(s: Seat) needs { Sys } { if s.selection is .Some(one) { one.look() } }
 
-/// Offers `clip` to all programs, also to those who wait for a promised picture.
+/// Offers `clip` to all programs, also to those who wait for a promised image.
 pub fn Seat.set_clip(mut s: Seat, clip: rdp.Clip) needs { Sys } fails { Error } {
     if s.selection is .Some(one) { one.set(clip) } else if !s.is_x11() { s.desktops[0].set_clip(clip) catch { e => fail from_wayland(e) } }
 }
 
-/// Offers a picture that is not here yet.
+/// Offers an image that is not here yet.
 pub fn Seat.promise_clip(mut s: Seat) needs { Sys } fails { Error } {
     if s.selection is .Some(one) { one.promise() } else if !s.is_x11() { s.desktops[0].promise_clip() catch { e => fail from_wayland(e) } }
 }
 
-/// Whether somebody began to wait for the promised picture since the last call. Answer with `set_clip` or
+/// Whether somebody began to wait for the promised image since the last call. Answer with `set_clip` or
 /// `refuse_clip`.
 pub fn Seat.is_clip_wanted(mut s: Seat) -> bool needs { Sys } {
     if s.selection is .Some(one) { one.is_wanted() } else { !s.is_x11() && s.desktops[0].is_clip_wanted() }
 }
 
-/// Tells those who wait for the promised picture that it does not come.
+/// Tells those who wait for the promised image that it does not come.
 pub fn Seat.refuse_clip(mut s: Seat) needs { Sys } fails { Error } {
     if s.selection is .Some(one) { one.refuse() } else if !s.is_x11() { s.desktops[0].refuse_clip() catch { e => fail from_wayland(e) } }
 }

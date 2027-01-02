@@ -1,9 +1,9 @@
 /* watch: looks at an Xvfb framebuffer through shared memory (Xvfb -fbdir), so
  * looking costs the X server nothing. Every time is CLOCK_MONOTONIC in ns.
- *   watch connect  first SYN to a port, until the whole first picture is there
+ *   watch connect  first SYN to a port, until the whole first frame is there
  *   watch frames   which scene frames appear, and how faithful they are
  *   watch latency  XTEST input, until the probe's box changes colour
- *   watch park     moves the pointer out of the compared picture
+ *   watch park     moves the pointer out of the compared frame
  * Output: one JSON object per line. */
 #include "scene.h"
 #include "util.h"
@@ -126,7 +126,7 @@ static int cmd_frames(int argc, char **argv) {
         for (int n = last + 1; n <= last + 1200 && !seen; n++) {
             int state = scene_shows(s, n, fb, stride);
             if (state == 2) seen = n;
-            if (state && n > part) { part = n; partial++; } /* a part of a newer frame: progress, but a torn picture */
+            if (state && n > part) { part = n; partial++; } /* a part of a newer frame: progress, but a torn frame */
         }
         if (seen && count < MAXF) { last = seen; ns[count] = seen; ts[count++] = now_ns(); }
         /* Copy a few frames to compare later. Keep a copy only if the frame was still there afterwards. */
@@ -205,7 +205,7 @@ static int cmd_latency(int argc, char **argv) {
 }
 
 /* ---- park ---- */
-static int cmd_park(int argc, char **argv) { /* X draws the pointer into the picture: put it where nobody compares */
+static int cmd_park(int argc, char **argv) { /* X draws the pointer into the frame: put it where nobody compares */
     Display *d = XOpenDisplay(opt(argc, argv, "display", NULL));
     if (!d) { fprintf(stderr, "no display\n"); return 2; }
     XTestFakeMotionEvent(d, 0, num(argc, argv, "pointer-x", NULL), num(argc, argv, "pointer-y", NULL), 0);

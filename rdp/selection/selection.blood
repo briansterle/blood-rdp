@@ -6,7 +6,7 @@ priv struct Handle { priv raw: u64 }
 
 /// Each task owns its own `Handle`, and the shim keeps no global state.
 pub shareable extern service Sys {
-    priv fn open(name: [u8], cookie: [u8], text_limit: u64, picture_limit: u64, files_limit: u64) -> Option<Handle> = "rx_open"
+    priv fn open(name: [u8], cookie: [u8], text_limit: u64, image_limit: u64, files_limit: u64) -> Option<Handle> = "rx_open"
     priv fn close(s: Handle) = "rx_close"
     priv fn fd(s: Handle) -> i32 = "rx_fd"
     priv fn wait(s: Handle, timeout_ms: i32) -> i32 = "rx_wait"
@@ -23,9 +23,9 @@ pub shareable extern service Sys {
 
 /// What the shim calls the kinds of content.
 const TEXT: u32 = 0
-const PICTURE: u32 = 1
+const IMAGE: u32 = 1
 const FILES: u32 = 2
-const PICTURE_DIB: u32 = 3
+const IMAGE_DIB: u32 = 3
 
 pub linear struct Selection { priv handle: Handle }
 
@@ -33,7 +33,7 @@ pub linear struct Selection { priv handle: Handle }
 /// one in the user's Xauthority file.
 /// Returns `.None` when there is no X11 display or XFIXES is missing.
 pub fn Selection.open(name: str, cookie: [u8]) -> Option<Selection> needs { Sys } {
-    let handle = Sys.open(std.bytes.of_str(name), cookie, rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_PICTURE, rdp.MAX_URI_LIST)?
+    let handle = Sys.open(std.bytes.of_str(name), cookie, rdp.MAX_CLIPBOARD_TEXT, rdp.MAX_CLIPBOARD_IMAGE, rdp.MAX_URI_LIST)?
     .Some(Selection { handle })
 }
 
@@ -67,10 +67,10 @@ pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
     let got = Sys.copy(s.handle, mut buf)
     buf.truncate(got)
     .Some(match kind {
-        PICTURE => .Picture(buf),
-        PICTURE_DIB => {
+        IMAGE => .Image(buf),
+        IMAGE_DIB => {
             let .Some(png) = rdp.png_of_dib(buf) else { return .None }
-            .Picture(png)
+            .Image(png)
         },
         FILES => .Files(rdp.paths_of_uris(std.text.from_utf8_lossy(buf))),
         _ => .Text(std.text.from_utf8_lossy(buf)),
@@ -80,23 +80,23 @@ pub fn Selection.take(s: Selection) -> Option<rdp.Clip> needs { Sys } {
 /// Has `take` return what is there now, as if it had just been copied.
 pub fn Selection.look(s: Selection) needs { Sys } { Sys.look(s.handle) }
 
-/// Claims ownership of CLIPBOARD and serves `clip`, also to those who waited for a promised picture.
+/// Claims ownership of CLIPBOARD and serves `clip`, also to those who waited for a promised image.
 pub fn Selection.set(s: Selection, clip: rdp.Clip) needs { Sys } {
     match clip {
         .Text(text) => Sys.set(s.handle, TEXT, std.bytes.of_str(text), []),
-        .Picture(png) => {
+        .Image(png) => {
             let dib: Vec<u8> = if std.os.target() is .Windows { rdp.dib_of_png(png) ?? [] } else { [] }
-            Sys.set(s.handle, PICTURE, png, dib)
+            Sys.set(s.handle, IMAGE, png, dib)
         },
         .Files(paths) => Sys.set(s.handle, FILES, std.bytes.of_str(rdp.uris_of_paths(paths)), std.bytes.of_str(rdp.copied_uris(paths))),
     }
 }
 
-/// Claims ownership of CLIPBOARD for a picture that is not here yet.
+/// Claims ownership of CLIPBOARD for an image that is not here yet.
 pub fn Selection.promise(s: Selection) needs { Sys } { Sys.promise(s.handle) }
 
-/// Whether somebody began to wait for the promised picture since the last call. Answer with `set` or `refuse`.
+/// Whether somebody began to wait for the promised image since the last call. Answer with `set` or `refuse`.
 pub fn Selection.is_wanted(s: Selection) -> bool needs { Sys } { Sys.is_wanted(s.handle) != 0 }
 
-/// Tells those who wait for the promised picture that it does not come.
+/// Tells those who wait for the promised image that it does not come.
 pub fn Selection.refuse(s: Selection) needs { Sys } { Sys.refuse(s.handle) }

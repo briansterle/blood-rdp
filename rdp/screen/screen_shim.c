@@ -215,7 +215,7 @@ static int has_new_size(rs_screen *s) {
     return changed;
 }
 
-/* Copies the given rectangles of the display into `pixels`, a picture of the whole display. */
+/* Copies the given rectangles of the display into `pixels`, a frame of the whole display. */
 int32_t rs_grab(rs_screen *s, const uint32_t *rects, size_t n, uint32_t *pixels, size_t count) {
     enum { MOST = 64 };
     if (count < (size_t)s->width * s->height) return -1;

@@ -286,17 +286,17 @@ pub fn Window.mic_event(w: Window) -> u32 needs { Sys } { Sys.mic_event(w.handle
 
 /// What the shim calls the kinds of content.
 const TEXT: u32 = 0
-const PICTURE: u32 = 1
+const IMAGE: u32 = 1
 const FILES: u32 = 2
 
-/// Returns what the local clipboard holds: files, else text, else a picture.
+/// Returns what the local clipboard holds: files, else text, else an image.
 pub fn Window.clipboard(w: Window) -> Option<rdp.Clip> needs { Sys } {
     if w.read_clipboard(FILES, rdp.MAX_URI_LIST) is .Some(list) {
         let paths = rdp.paths_of_uris(std.text.from_utf8_lossy(list))
         if paths.len() > 0 { return .Some(.Files(paths)) }
     }
     if w.read_clipboard(TEXT, rdp.MAX_CLIPBOARD_TEXT) is .Some(text) { return .Some(.Text(std.text.from_utf8_lossy(text))) }
-    .Some(.Picture(w.read_clipboard(PICTURE, rdp.MAX_CLIPBOARD_PICTURE)?))
+    .Some(.Image(w.read_clipboard(IMAGE, rdp.MAX_CLIPBOARD_IMAGE)?))
 }
 
 priv fn Window.read_clipboard(w: Window, kind: u32, limit: u64) -> Option<Vec<u8>> needs { Sys } {
@@ -312,7 +312,7 @@ priv fn Window.read_clipboard(w: Window, kind: u32, limit: u64) -> Option<Vec<u8
 pub fn Window.set_clipboard(w: Window, clip: rdp.Clip) needs { Sys } {
     match clip {
         .Text(text) => Sys.set_clipboard(w.handle, TEXT, std.bytes.of_str(text), []),
-        .Picture(png) => Sys.set_clipboard(w.handle, PICTURE, png, []),
+        .Image(png) => Sys.set_clipboard(w.handle, IMAGE, png, []),
         .Files(paths) => Sys.set_clipboard(w.handle, FILES, std.bytes.of_str(rdp.uris_of_paths(paths)), std.bytes.of_str(rdp.copied_uris(paths))),
     }
 }

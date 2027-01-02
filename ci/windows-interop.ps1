@@ -88,8 +88,8 @@ Write-Host '== mstsc and our server'
 $null = New-Item -Force 'HKCU:\Software\Microsoft\Terminal Server Client'
 Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
 cmdkey /generic:TERMSRV/127.0.0.2 /user:rdptry /pass:$password | Out-Null
-# First a moving test picture, then this screen, in which the window of mstsc shows itself.
-foreach ($kind in @{ name = 'picture'; port = 33891; more = '--demo' }, @{ name = 'screen'; port = 33892; more = '' }) {
+# First a moving test pattern, then this screen, in which the window of mstsc shows itself.
+foreach ($kind in @{ name = 'pattern'; port = 33891; more = '--demo' }, @{ name = 'screen'; port = 33892; more = '' }) {
   $log = "$out/interop-server-$($kind.name).log"
   $server = Start-Process "$out/blood-rdp-server.exe" "$($kind.more) --bind 127.0.0.2 --port $($kind.port) -u rdptry" -PassThru -WindowStyle Minimized -RedirectStandardError $log
   Start-Sleep 1

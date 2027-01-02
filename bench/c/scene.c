@@ -135,7 +135,7 @@ int scene_shows(const Scene *s, int n, const uint32_t *px, int stride) {
     return hits == 0 ? 0 : hits == k ? 2 : 1;
 }
 
-/* Smooth noise in several sizes that repeats at the edges: stands in for natural pictures. */
+/* Smooth noise in several sizes that repeats at the edges: stands in for natural images. */
 static uint32_t *noise_texture(uint64_t seed) {
     uint32_t *tex = malloc(TEX_W * TEX_H * 4);
     for (int y = 0; y < TEX_H; y++) for (int x = 0; x < TEX_W; x++) {

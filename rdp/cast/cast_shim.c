@@ -1,9 +1,9 @@
-/* Receives the pictures of a desktop over PipeWire.
+/* Receives the frames of a desktop over PipeWire.
  *
- * A picture stays where the desktop put it, in memory that both sides share, and only what changed is copied out of
- * it. The desktop does not draw into a picture that is kept here.
+ * A frame stays where the desktop put it, in memory that both sides share, and only what changed is copied out of
+ * it. The desktop does not draw into a frame that is kept here.
  *
- * Pictures arrive on a thread of their own. A desktop without a free buffer leaves pictures out, and the last one of an
+ * Frames arrive on a thread of their own. A desktop without a free buffer leaves frames out, and the last one of an
  * animation would then never come. The lock of the loop guards everything in `cast`. */
 #include <pipewire/pipewire.h>
 #include <spa/param/tag-utils.h>
@@ -27,11 +27,11 @@ typedef struct cast {
     struct pw_stream *stream;
     struct spa_hook listener;
     struct pw_buffer *newest;
-    struct pw_buffer *taken; /* the picture that the caller copies from, often the newest */
+    struct pw_buffer *taken; /* the frame that the caller copies from, often the newest */
     uint32_t width, height, format;
     int has_failed, is_resized;
-    int is_new; /* all of the next picture is news */
-    int has_missed; /* what the next picture says about changes leaves some out */
+    int is_new; /* all of the next frame is news */
+    int has_missed; /* what the next frame says about changes leaves some out */
     uint64_t number; /* of the last buffer */
     rect changed[MOST_RECTS];
     uint32_t changes;
@@ -78,7 +78,7 @@ static void read_pointer(cast *c, struct spa_buffer *b) {
     struct spa_meta *meta = spa_buffer_find_meta(b, SPA_META_Cursor);
     if (!meta || meta->size < sizeof(struct spa_meta_cursor)) return;
     struct spa_meta_cursor *m = meta->data;
-    /* Without a number it is elsewhere, and without a picture it only moved. */
+    /* Without a number it is elsewhere, and without a frame it only moved. */
     if (!spa_meta_cursor_is_valid(m) || m->bitmap_offset < sizeof *m) return;
     if (m->bitmap_offset > meta->size - sizeof(struct spa_meta_bitmap)) return;
     struct spa_meta_bitmap *bits = SPA_PTROFF(m, m->bitmap_offset, struct spa_meta_bitmap);
@@ -101,7 +101,7 @@ static void read_pointer(cast *c, struct spa_buffer *b) {
     c->has_pointer = 1;
 }
 
-static int has_picture(const cast *c, const struct spa_buffer *b) {
+static int has_frame(const cast *c, const struct spa_buffer *b) {
     if (c->width == 0 || c->height == 0 || b->n_datas < 1) return 0;
     const struct spa_data *d = &b->datas[0];
     const struct spa_meta_header *head = spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *head);
@@ -116,7 +116,7 @@ static const uint32_t *row_of(const struct pw_buffer *b, uint32_t y) {
     return (const uint32_t *)SPA_PTROFF(d->data, d->chunk->offset + (size_t)d->chunk->stride * y, uint8_t);
 }
 
-/* While all buffers are in use, a desktop leaves out pictures, and GNOME forgets what changed in them. The numbers show
+/* While all buffers are in use, a desktop leaves out frames, and GNOME forgets what changed in them. The numbers show
  * that. A desktop that does not count is never trusted. */
 static void count(cast *c, const struct spa_buffer *b) {
     const struct spa_meta_header *head = spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *head);
@@ -157,7 +157,7 @@ static void on_process(void *user) {
     while ((b = pw_stream_dequeue_buffer(c->stream))) {
         read_pointer(c, b->buffer);
         count(c, b->buffer);
-        if (c->width == 0 || c->height == 0 || !has_picture(c, b->buffer)) {
+        if (c->width == 0 || c->height == 0 || !has_frame(c, b->buffer)) {
             pw_stream_queue_buffer(c->stream, b);
             continue;
         }
@@ -225,7 +225,7 @@ static const struct pw_stream_events EVENTS = {
     PW_VERSION_STREAM_EVENTS, .state_changed = on_state, .param_changed = on_param, .process = on_process, .remove_buffer = on_remove_buffer,
 };
 
-/* Takes pictures of any size, where a screen without one takes `usual`, and never asks for fewer of them than there
+/* Takes frames of any size, where a screen without one takes `usual`, and never asks for fewer of them than there
  * are. Some desktops only know rates above zero. */
 static const struct spa_pod *format_of(struct spa_pod_builder *b, struct spa_rectangle usual, int is_plain) {
     struct spa_pod_frame frame;
@@ -253,7 +253,7 @@ static const struct spa_pod *scale_of(struct spa_pod_builder *b, uint32_t scale)
 
 static int start(cast *c, int32_t remote, uint32_t node, struct spa_rectangle usual, uint32_t scale) {
     c->news = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (c->news >= 0) c->loop = pw_thread_loop_new("pictures", NULL);
+    if (c->news >= 0) c->loop = pw_thread_loop_new("frames", NULL);
     if (c->loop) c->context = pw_context_new(pw_thread_loop_get_loop(c->loop), NULL, 0);
     if (!c->context) {
         if (remote >= 0) close(remote);
@@ -282,7 +282,7 @@ static void finish(cast *c) {
     pw_deinit();
 }
 
-/* Waits until the size of the pictures is agreed on, at most `ms`. */
+/* Waits until the size of the frames is agreed on, at most `ms`. */
 static int settle(cast *c, int ms) {
     struct timespec end;
     if (pw_thread_loop_start(c->loop) < 0) return -1;
@@ -294,7 +294,7 @@ static int settle(cast *c, int ms) {
     return is_ready ? 0 : -1;
 }
 
-/* Connects to the pictures of `node`, over the connection `remote`, which it closes, or the user's own PipeWire if
+/* Connects to the frames of `node`, over the connection `remote`, which it closes, or the user's own PipeWire if
  * that is -1. A screen that is made for them gets this size and `scale` in percent. Returns NULL if they do not
  * begin within `ms`. */
 cast *rc_open(int32_t remote, uint32_t node, uint32_t width, uint32_t height, uint32_t scale, int32_t ms) {
@@ -328,7 +328,7 @@ static void make_due(cast *c, rect r) {
     c->is_due = 1;
 }
 
-/* Takes the newest picture. Returns 0, -1 if the pictures ended, or -2 if they have another size now. */
+/* Takes the newest frame. Returns 0, -1 if the frames ended, or -2 if they have another size now. */
 int32_t rc_take(cast *c) {
     eventfd_t ignored;
     int32_t result = 0;
@@ -340,7 +340,7 @@ int32_t rc_take(cast *c) {
         c->is_resized = 0;
         result = -2;
     } else {
-        /* The caller copies from the picture that these changes lead to, even if a newer one comes. */
+        /* The caller copies from the frame that these changes lead to, even if a newer one comes. */
         if (c->taken && c->taken != c->newest) pw_stream_queue_buffer(c->stream, c->taken);
         c->taken = c->newest;
         for (uint32_t i = 0; i < c->changes; i++) make_due(c, c->changed[i]);
@@ -358,11 +358,11 @@ static void copy_row(uint32_t *restrict to, const uint32_t *restrict from, uint3
     }
 }
 
-/* Begins to bring the caller's copy of the picture up to date, if there is anything to do. Then `rc_renew` has to follow
+/* Begins to bring the caller's copy of the frame up to date, if there is anything to do. Then `rc_renew` has to follow
  * for all rows, and `rc_renewed`. */
 int32_t rc_hold(cast *c, size_t room) {
     pw_thread_loop_lock(c->loop);
-    if (c->is_due && !c->is_resized && c->taken && has_picture(c, c->taken->buffer) && room == (size_t)c->width * c->height
+    if (c->is_due && !c->is_resized && c->taken && has_frame(c, c->taken->buffer) && room == (size_t)c->width * c->height
         && c->width <= TILE * MOST_TILES && c->height <= TILE * MOST_TILES) return 1;
     pw_thread_loop_unlock(c->loop);
     return 0;

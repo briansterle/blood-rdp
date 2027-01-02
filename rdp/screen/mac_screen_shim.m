@@ -322,7 +322,7 @@ int64_t rs_collect(void *s, uint32_t *rects, size_t n) {
     }
 }
 
-/* Copies the given rectangles of the newest frame into `pixels`, a picture of the whole display. */
+/* Copies the given rectangles of the newest frame into `pixels`, a frame of the whole display. */
 int32_t rs_grab(void *s, const uint32_t *rects, size_t n, uint32_t *pixels, size_t count) {
     RSCapture *c = of(s);
     if (count < (size_t)c->width * c->height) return -1;

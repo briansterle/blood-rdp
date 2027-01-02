@@ -14,7 +14,7 @@ const WITHOUT_AVC: u32 = 0x20
 /// The versions this server speaks, best first.
 const KNOWN: [u32; 10] = [0x000A_0701, 0x000A_0600, 0x000A_0502, 0x000A_0400, 0x000A_0301, 0x000A_0200, 0x000A_0100, 0x000A_0002, 0x0008_0105, 0x0008_0004]
 
-/// Whether pictures may be H.264 with subsampled color.
+/// Whether frames may be H.264 with subsampled color.
 pub fn Version.has_h264(v: Version) -> bool {
     if v.number >= 0x000A_0002 { v.flags & WITHOUT_AVC == 0 } else { v.number == 0x0008_0105 && v.flags & WITH_AVC420 != 0 }
 }
@@ -73,7 +73,7 @@ pub enum Command {
     Keep { surface: u16, slot: u16, area: rdp.codec.Rect },
     Recall { slot: u16, surface: u16, points: [u8] },
     Drop { slot: u16 },
-    /// Answers a client's offer of pictures from an earlier session: none is wanted.
+    /// Answers a client's offer of bitmaps from an earlier session: none is wanted.
     DeclineCache,
     /// Nothing a client has to act on.
     Other,
@@ -338,7 +338,7 @@ priv fn listed(body: [u8], mut r: rdp.Reader, size: u64) -> [u8] fails { rdp.Err
     body[r.pos()..r.pos() + len]
 }
 
-/// Appends what precedes the H.264 stream in a `Draw`: which parts of the decoded picture to show.
+/// Appends what precedes the H.264 stream in a `Draw`: which parts of the decoded frame to show.
 pub fn push_h264_areas(mut out: Vec<u8>, areas: [rdp.codec.Rect], quantizer: u8) requires quantizer < 52 {
     out.push_u32_le(areas.len().to_u32())
     for area in areas { push_rect(mut out, area) }
@@ -363,7 +363,7 @@ pub enum Report {
     /// The client has shown `frame`, its `count`th, or, if `silent`, will not say so from now on. Windows leaves
     /// out numbers of frames, and ends the session if `count` is higher than it should be.
     Shown { frame: u32, count: u32, silent: bool },
-    /// Pictures the client kept from an earlier session.
+    /// Bitmaps the client kept from an earlier session.
     CacheOffer,
     /// Nothing a server has to act on.
     Other,
@@ -438,7 +438,7 @@ pub fn Report.decode(mut r: rdp.Reader) -> Report fails { rdp.Error } {
 /// Most bytes one segment can hold.
 const MAX_SEGMENT: u64 = 65_535
 
-/// Wraps messages for the channel, without compressing them: the pictures in them already are.
+/// Wraps messages for the channel, without compressing them: the images in them already are.
 pub fn push_segments(mut out: Vec<u8>, messages: [u8]) {
     let plain: u8 = 0x04
     if messages.len() <= MAX_SEGMENT {

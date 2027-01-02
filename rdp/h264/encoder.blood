@@ -27,10 +27,10 @@ pub enum Error {
     Failed,
 }
 
-/// Turns one picture after another into a stream that only makes sense as a whole.
+/// Turns one frame after another into a stream that only makes sense as a whole.
 pub linear struct Encoder { priv handle: Handle, pub quantizer: u8, pub small: bool }
 
-/// `quantizer` goes from 0, the best picture, to 51, the smallest. Looking for what was only scrolled makes pictures
+/// `quantizer` goes from 0, the best frame, to 51, the smallest. Looking for what was only scrolled makes frames
 /// `small`, but takes much longer.
 pub fn Encoder.open(planes: Planes, quantizer: u8, threads: u32, small: bool) -> Encoder needs { Sys } fails { Error } requires quantizer < 52 && threads > 0 {
     let .Some(handle) = Sys.open(planes.width.to_u32(), planes.height.to_u32(), quantizer.to_u32(), threads, small) else { fail .Unavailable }
@@ -42,14 +42,14 @@ pub fn Encoder.close(move e: Encoder) needs { Sys } {
     Sys.close(handle)
 }
 
-/// Changes the quality from the next picture on.
+/// Changes the quality from the next frame on.
 pub fn Encoder.set_quantizer(mut e: Encoder, quantizer: u8) needs { Sys } fails { Error } requires quantizer < 52 {
     if quantizer == e.quantizer { return }
     if Sys.set_quantizer(e.handle, quantizer.to_u32()) != 0 { fail .Failed }
     e.quantizer = quantizer
 }
 
-/// Appends the next picture to `out`. Parts that did not change cost almost nothing.
+/// Appends the next frame to `out`. Parts that did not change cost almost nothing.
 pub fn Encoder.encode(mut e: Encoder, planes: Planes, mut out: Vec<u8>) needs { Sys } fails { Error } {
     let size = Sys.encode(e.handle, planes.bytes)
     if size < 0 { fail .Failed }

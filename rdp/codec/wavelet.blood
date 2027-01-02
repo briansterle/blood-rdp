@@ -196,7 +196,7 @@ priv fn to_byte(v: i32) -> u32 { std.num.clamp(v >> 21, 0, 255).to_u32() }
 /// Turns brightness, blueness and redness, each with five fractional bits, into pixels.
 priv fn to_pixels(y: [i32], cb: [i32], cr: [i32], mut out: [u32]) {
     for i in 0..AREA {
-        // No picture needs more than this range, and within it nothing overflows.
+        // No image needs more than this range, and within it nothing overflows.
         let l = (std.num.clamp(y[i], -8192, 8191) + 4096) * 65536
         let b = std.num.clamp(cb[i], -8192, 8191)
         let r = std.num.clamp(cr[i], -8192, 8191)

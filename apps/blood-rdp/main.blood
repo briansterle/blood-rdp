@@ -230,7 +230,7 @@ priv fn screenshot(args: Plan, path: str) needs { std.tasks.Tasks, std.sys.Net, 
     let drawing = std.time.Timer.start()
     client.drain()?
     while drawing.elapsed_ms() < args.settle_ms { let _ = client.pump_for(std.time.millis(50))? }
-    let png = to_png(client.screen.image) catch { _ => fail Stop { message: "cannot encode the picture" } }
+    let png = to_png(client.screen.image) catch { _ => fail Stop { message: "cannot encode the frame" } }
     std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
 }
 
@@ -434,7 +434,7 @@ priv fn interactive(args: Plan) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dn
 /// The time between two sessions.
 priv struct Gap {
     /// What the window shows meanwhile.
-    picture: rdp.codec.Image
+    frame: rdp.codec.Image
     /// Where the server wants the client to go, if that is why the session ended.
     to: Option<rdp.Redirection>
 }
@@ -443,9 +443,9 @@ priv struct Gap {
 const MIN_RETRY_MS: u64 = 4000
 const RETRY_PAUSE_MS: u64 = 1000
 
-/// The picture at half its brightness, which shows that it is old.
-priv fn dimmed(picture: rdp.codec.Image) -> rdp.codec.Image {
-    rdp.codec.Image { width: picture.width, height: picture.height, pixels: [(p >> 1) & 0x7F_7F7F for p in picture.pixels] }
+/// The frame at half its brightness, which shows that it is old.
+priv fn dimmed(frame: rdp.codec.Image) -> rdp.codec.Image {
+    rdp.codec.Image { width: frame.width, height: frame.height, pixels: [(p >> 1) & 0x7F_7F7F for p in frame.pixels] }
 }
 
 /// Tries once to connect again. `.None` means that the network is still gone, and any other problem is
@@ -472,17 +472,17 @@ priv fn attempt(args: Plan, around: Surroundings, size: rdp.Desktop, monitors: [
 priv fn connect_again(args: Plan, around: Surroundings, limit_ms: u64, mut window: rdp.window.Window, gap: Gap, mut wanted: Wanted) -> Option<rdp.client.Client> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys } fails { Stop, rdp.window.Error } {
     // The user agreed to one new certificate, not to any that comes later.
     let same = Plan { replace_pin: .None, ..args.clone() }
-    let Gap { picture, to } = gap.clone()
-    window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: picture.width, height: picture.height })?
+    let Gap { frame, to } = gap.clone()
+    window.show(frame, rdp.codec.Rect { x: 0, y: 0, width: frame.width, height: frame.height })?
     while true {
         let since = std.time.Timer.start()
         let closed = false
         // The window may have another size by now.
         let monitors = wanted.monitors()
-        let size = rdp.desktop_spanning(monitors) ?? rdp.Desktop { width: picture.width.to_u16(), height: picture.height.to_u16() }
+        let size = rdp.desktop_spanning(monitors) ?? rdp.Desktop { width: frame.width.to_u16(), height: frame.height.to_u16() }
         let outcome = scope {
             let task = fork { attempt(same, around, size, monitors, limit_ms, to)? }
-            while !task.is_finished() { closed = closed || !keep_open(mut window, picture, mut wanted) }
+            while !task.is_finished() { closed = closed || !keep_open(mut window, frame, mut wanted) }
             task.join()
         }
         match move outcome {
@@ -493,14 +493,14 @@ priv fn connect_again(args: Plan, around: Surroundings, limit_ms: u64, mut windo
             .Ok(.None) => to = .None, // what a server arranged does not last
             .Err(stop) => fail stop,
         }
-        while !closed && since.elapsed_ms() < RETRY_PAUSE_MS { closed = !keep_open(mut window, picture, mut wanted) }
+        while !closed && since.elapsed_ms() < RETRY_PAUSE_MS { closed = !keep_open(mut window, frame, mut wanted) }
         if closed { return .None }
     }
     .None
 }
 
 /// Lets a window without a session live on for a moment. Returns whether it is still there and wanted.
-priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut wanted: Wanted) -> bool needs { rdp.window.Sys } {
+priv fn keep_open(mut window: rdp.window.Window, frame: rdp.codec.Image, mut wanted: Wanted) -> bool needs { rdp.window.Sys } {
     let events: Vec<rdp.window.Event> = []
     window.wait(mut events, .Some(50))
     for event in events {
@@ -510,7 +510,7 @@ priv fn keep_open(mut window: rdp.window.Window, picture: rdp.codec.Image, mut w
                 return false
             }
             .Resized { size, scale } => wanted.window = rdp.MonitorLayout.primary(size, scale),
-            .Exposed => if (try window.show(picture, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
+            .Exposed => if (try window.show(frame, rdp.codec.Rect { x: 0, y: 0, width: 0, height: 0 })) is .Err(_) { return false },
             .Input(_) | .Readable | .Watched | .Clipboard | .Mic | .DisplaysChanged => {}
         }
     }
@@ -531,7 +531,7 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
     let begun = std.time.Timer.start()
     talk(args, mut client, mut window, mut folders, mut printers, mut known_printers, names, audio, mic, mut wanted) catch {
         rdp.link.Error.Network(_) | rdp.link.Error.Closed => {
-            if client.take_redirection() is .Some(to) { return .Some(Gap { picture: client.screen.image.clone(), to: .Some(to) }) }
+            if client.take_redirection() is .Some(to) { return .Some(Gap { frame: client.screen.image.clone(), to: .Some(to) }) }
             let is_short = begun.elapsed_ms() < MIN_SESSION_MS
             let dismissed = client.was_dismissed()
             match rdp.client.Goodbye.of(client.reason) {
@@ -544,7 +544,7 @@ priv fn run(args: Plan, move client: rdp.client.Client, mut window: rdp.window.W
                 .None => if dismissed || is_short && was_short { fail rdp.link.Error.Closed },
             }
             was_short = is_short
-            return .Some(Gap { picture: dimmed(client.screen.image), to: .None })
+            return .Some(Gap { frame: dimmed(client.screen.image), to: .None })
         }
         e => fail e,
     }
@@ -721,7 +721,7 @@ priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.win
         }
         if client.take_pointer() is .Some(pointer) { window.point(pointer) }
         handle_clipboard(mut client, window, mut mount, mut offered)?
-        // To paste the server's picture elsewhere, people leave the window first.
+        // To paste the server's image elsewhere, people leave the window first.
         if offered && !window.has_focus() {
             offered = false
             client.fetch_clipboard()?
@@ -747,7 +747,7 @@ priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.win
                 .Readable | .Watched | .Exposed | .Clipboard | .Mic => {} // handled below and on the next turn
             }
         }
-        // Input leaves before pictures are decoded: it is what the user is waiting on.
+        // Input leaves before frames are decoded: it is what the user is waiting on.
         if input.len() > 0 { client.send(input)? }
         if events.contains(.Clipboard) {
             if window.clipboard() is .Some(clip) && !is_from(mount, clip) { client.set_clipboard(clip)? }
@@ -894,8 +894,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
             rdp.nla.Error.Unsupported => complain(args, .Unsupported, "the server only offers login methods that are not safe"),
             rdp.window.Error.NoDisplay => complain(args, .Other, "cannot open a window"),
             rdp.window.Error.Lost => complain(args, .Other, "the window was lost"),
-            rdp.codec.Error.Malformed => complain(args, .Other, "the server sent a broken picture"),
-            rdp.codec.Error.Unsupported => complain(args, .Other, "the server sent a picture in an unknown format"),
+            rdp.codec.Error.Malformed => complain(args, .Other, "the server sent a broken frame"),
+            rdp.codec.Error.Unsupported => complain(args, .Other, "the server sent a frame in an unknown format"),
         }
     }
 }

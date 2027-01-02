@@ -18,7 +18,7 @@ const IN_PIXELS: u32 = 2
 const PORTAL_CAST: str = "org.freedesktop.portal.ScreenCast"
 const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
 
-/// That the shape of the pointer comes beside the picture, in the words of GNOME and of the portals.
+/// That the shape of the pointer comes beside the video, in the words of GNOME and of the portals.
 const POINTER_BESIDE: u32 = 2
 const PORTAL_POINTER_BESIDE: u32 = 4
 
@@ -31,7 +31,7 @@ const FOREVER: u32 = 2
 /// A session that has begun.
 linear struct Begun {
     cast: rdp.cast.Cast
-    /// Where the picture is on the desktop.
+    /// Where the stream is on the desktop.
     place: rdp.bus.Value
     /// Whether the desktop made this screen for the session.
     is_own: bool
@@ -74,7 +74,7 @@ fn Line.start(mut l: Line, token: str, wish: rdp.cast.Wish) -> Begun needs { rdp
     l.start_mutter(first(made.body).text() ?? fail why(.Malformed), .None, wish)?
 }
 
-/// Begins another session after the desktop ended one whose picture was at `before`. GNOME does that when the monitor
+/// Begins another session after the desktop ended one whose stream was at `before`. GNOME does that when the monitor
 /// changes. If the monitor is as it was, the user ended it, and that is `Lost`: nothing is shared again then. Portals do
 /// not tell which it was before they share, so there the end is always the end.
 fn Line.start_again(mut l: Line, before: rdp.bus.Value, wish: rdp.cast.Wish) -> Begun needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
@@ -83,7 +83,7 @@ fn Line.start_again(mut l: Line, before: rdp.bus.Value, wish: rdp.cast.Wish) -> 
     l.start_mutter(session, .Some(before.clone()), wish)?
 }
 
-/// Where a picture is on the desktop. The rest of what a desktop says about it is new in each session.
+/// Where a stream is on the desktop. The rest of what a desktop says about it is new in each session.
 fn spot(parameters: rdp.bus.Value) -> rdp.bus.Value {
     .Struct([parameters.find("position") ?? .Bool(false), parameters.find("size") ?? .Bool(false)])
 }
@@ -141,9 +141,9 @@ priv fn extent(v: rdp.bus.Value) -> Option<(f64, f64)> {
     if width <= 0 || height <= 0 { .None } else { .Some((width.to_f64(), height.to_f64())) }
 }
 
-/// Connects to the pictures.
+/// Connects to the frames.
 priv fn Line.watch(l: Line, remote: Option<i32>, node: u32, wish: rdp.cast.Wish) -> rdp.cast.Cast needs { rdp.bus.Sys, rdp.cast.Sys } fails { Error } {
-    let .Some(cast) = rdp.cast.Cast.open(remote, node, wish) else { fail .Unavailable { reason: "no picture comes from the desktop. Is PipeWire running?" } }
+    let .Some(cast) = rdp.cast.Cast.open(remote, node, wish) else { fail .Unavailable { reason: "no video comes from the desktop. Is PipeWire running?" } }
     errdefer { cast.close() }
     l.group.join(cast.fd(), false) catch { e => fail why(e) }
     cast

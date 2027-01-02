@@ -1,4 +1,4 @@
-/// Pictures on the clipboard. Here they are PNG files. Windows also has them as a `CF_DIB`: a bitmap
+/// Images on the clipboard. Here they are PNG files. Windows also has them as a `CF_DIB`: a bitmap
 /// file without the header that says it is one.
 namespace rdp
 
@@ -23,21 +23,21 @@ fn is_dib(bytes: [u8]) -> bool {
 
 /// A bitmap as a PNG file, if it is a whole one of a sensible size.
 pub fn png_of_dib(dib: [u8]) -> Option<Vec<u8>> {
-    let picture: Option<image.Image> = try image.bmp_decode_dib(dib, image.Caps {})
-    try image.png_encode(picture?)
+    let bitmap: Option<image.Image> = try image.bmp_decode_dib(dib, image.Caps {})
+    try image.png_encode(bitmap?)
 }
 
 /// A PNG file as a bitmap with 24 bits per pixel, which every program can read. That has no transparency,
-/// so the picture lies on white.
+/// so the image lies on white.
 pub fn dib_of_png(png: [u8]) -> Option<Vec<u8>> {
     let decoded: Option<image.Image> = try image.decode(png, image.Caps {})
-    let picture = decoded?
-    let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
+    let bitmap = decoded?
+    let (width, height) = (bitmap.w.to_u64(), bitmap.h.to_u64())
     let line = (width * 3 + 3) / 4 * 4
     let out: Vec<u8> = Vec.with_capacity(DIB_HEADER + line * height)
     out.push_u32_le(DIB_HEADER.to_u32())
-    out.push_u32_le(picture.w)
-    out.push_u32_le(picture.h)
+    out.push_u32_le(bitmap.w)
+    out.push_u32_le(bitmap.h)
     out.push_u16_le(1) // planes
     out.push_u16_le(24)
     out.push_u32_le(0) // not compressed
@@ -48,7 +48,7 @@ pub fn dib_of_png(png: [u8]) -> Option<Vec<u8>> {
     out.push_u32_le(0)
     // The last line comes first.
     for back in 1..=height {
-        let row = picture.pixels[(height - back) * width * 4..(height - back + 1) * width * 4]
+        let row = bitmap.pixels[(height - back) * width * 4..(height - back + 1) * width * 4]
         for x in 0..width {
             let alpha = row[x * 4 + 3]
             out.push_byte(on_white(row[x * 4 + 2], alpha))

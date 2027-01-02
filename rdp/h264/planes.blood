@@ -1,6 +1,6 @@
 namespace rdp.h264
 
-/// A picture as H.264 wants it: brightness for every pixel, color for every block of four.
+/// A frame as H.264 wants it: brightness for every pixel, color for every block of four.
 pub struct Planes {
     /// Multiples of 16, so the right and bottom edges may lie outside the desktop.
     pub width: u64
@@ -9,7 +9,7 @@ pub struct Planes {
     pub bytes: Vec<u8>
 }
 
-/// A black picture that covers `width` by `height` pixels.
+/// A black frame that covers `width` by `height` pixels.
 pub fn Planes.new(width: u64, height: u64) -> Planes {
     let w = (width + 15) / 16 * 16
     let h = (height + 15) / 16 * 16

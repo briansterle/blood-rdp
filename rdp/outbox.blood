@@ -1,4 +1,4 @@
-/// Messages for one static channel on their way out. They leave in pieces, so that input and pictures
+/// Messages for one static channel on their way out. They leave in pieces, so that input and frames
 /// can go in between.
 namespace rdp
 

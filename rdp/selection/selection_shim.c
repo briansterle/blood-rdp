@@ -8,7 +8,7 @@
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
 
-enum { TEXT, PICTURE, FILES, KINDS };
+enum { TEXT, IMAGE, FILES, KINDS };
 
 /* Somebody who wants what we have on the clipboard. */
 typedef struct rx_asker {
@@ -38,7 +38,7 @@ typedef struct rx_selection {
     xcb_atom_t prop;
     unsigned turn;
 
-    /* What we serve to X11 clients when we own CLIPBOARD. A picture may have been promised only. Then the
+    /* What we serve to X11 clients when we own CLIPBOARD. An image may have been promised only. Then the
      * askers wait for it, and `wanted` is set until the caller knows. */
     int owning;
     int out_kind;
@@ -89,17 +89,17 @@ static xcb_intern_atom_cookie_t intern(xcb_connection_t *x, const char *name) {
     return xcb_intern_atom(x, 0, (uint16_t)strlen(name), name);
 }
 
-rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit,
+rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t image_limit,
                       uint64_t files_limit) {
     char text[256];
-    if (n >= sizeof text || text_limit == 0 || picture_limit == 0 || files_limit == 0) return NULL;
+    if (n >= sizeof text || text_limit == 0 || image_limit == 0 || files_limit == 0) return NULL;
     memcpy(text, name, n);
     text[n] = 0;
 
     rx_selection *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->limits[TEXT] = (size_t)text_limit;
-    s->limits[PICTURE] = (size_t)picture_limit;
+    s->limits[IMAGE] = (size_t)image_limit;
     s->limits[FILES] = (size_t)files_limit;
 
     int index = 0;
@@ -132,7 +132,7 @@ rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size
     free(xcb_xfixes_query_version_reply(s->x, ver, NULL));
     s->clipboard = get_atom(s->x, c_clip);
     s->types[TEXT] = get_atom(s->x, c_utf8);
-    s->types[PICTURE] = get_atom(s->x, c_png);
+    s->types[IMAGE] = get_atom(s->x, c_png);
     s->types[FILES] = get_atom(s->x, c_uris);
     s->gnome_files = get_atom(s->x, c_gnome);
     s->mate_files = get_atom(s->x, c_mate);
@@ -140,7 +140,7 @@ rx_selection *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size
     s->incr = get_atom(s->x, c_incr);
     for (int i = 0; i < 4; i++) s->props[i] = get_atom(s->x, c_props[i]);
     s->prop = s->props[0];
-    if (!s->clipboard || !s->types[TEXT] || !s->types[PICTURE] || !s->types[FILES] || !s->gnome_files || !s->mate_files ||
+    if (!s->clipboard || !s->types[TEXT] || !s->types[IMAGE] || !s->types[FILES] || !s->gnome_files || !s->mate_files ||
         !s->targets || !s->incr || !s->prop)
         goto fail;
 
@@ -167,7 +167,7 @@ static size_t limit_of(const rx_selection *s) { return s->limits[s->in_kind]; }
 
 /* Asks the clipboard's owner. What is still on its way from earlier goes to another property. */
 static void ask(rx_selection *s, xcb_atom_t target) {
-    s->in_kind = target == s->types[PICTURE] ? PICTURE : target == s->types[FILES] ? FILES : TEXT;
+    s->in_kind = target == s->types[IMAGE] ? IMAGE : target == s->types[FILES] ? FILES : TEXT;
     s->in_else = XCB_ATOM_NONE;
     s->in_incr = 0;
     s->in_len = 0;
@@ -176,7 +176,7 @@ static void ask(rx_selection *s, xcb_atom_t target) {
     xcb_convert_selection(s->x, s->win, s->clipboard, target, s->prop, XCB_CURRENT_TIME);
 }
 
-/* Files come before their names, and text before a picture of it, as from a spreadsheet. */
+/* Files come before their names, and text before an image of it, as from a spreadsheet. */
 static void choose_target(rx_selection *s) {
     xcb_get_property_reply_t *r = xcb_get_property_reply(
         s->x, xcb_get_property(s->x, 1, s->win, s->prop, XCB_GET_PROPERTY_TYPE_ANY, 0, 1024), NULL);
@@ -189,7 +189,7 @@ static void choose_target(rx_selection *s) {
         }
     }
     free(r);
-    xcb_atom_t other = has_kind[TEXT] ? s->types[TEXT] : has_kind[PICTURE] ? s->types[PICTURE] : XCB_ATOM_NONE;
+    xcb_atom_t other = has_kind[TEXT] ? s->types[TEXT] : has_kind[IMAGE] ? s->types[IMAGE] : XCB_ATOM_NONE;
     if (has_kind[FILES]) {
         ask(s, s->types[FILES]);
         s->in_else = other;
@@ -418,18 +418,18 @@ void rx_set(rx_selection *s, uint32_t kind, const uint8_t *data, size_t n, const
     keep(&s->out_list, more, m);
     s->out_kind = (int)kind;
     /* What was promised is not news to those who watch the clipboard. */
-    if (!(s->owning && s->promised && kind == PICTURE)) claim(s);
+    if (!(s->owning && s->promised && kind == IMAGE)) claim(s);
     s->promised = 0;
-    answer_all(s, kind == PICTURE);
+    answer_all(s, kind == IMAGE);
     xcb_flush(s->x);
 }
 
-/* Claims the clipboard for a picture that is to follow when somebody wants it. */
+/* Claims the clipboard for an image that is to follow when somebody wants it. */
 void rx_promise(rx_selection *s) {
     answer_all(s, 0);
     keep(&s->out, NULL, 0);
     keep(&s->out_list, NULL, 0);
-    s->out_kind = PICTURE;
+    s->out_kind = IMAGE;
     s->promised = 1;
     claim(s);
     xcb_flush(s->x);

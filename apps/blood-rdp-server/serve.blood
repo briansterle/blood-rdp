@@ -17,19 +17,19 @@ const WAKE: std.sys.Token = std.sys.Token { raw: 7 }
 /// Reused PCM read buffer size (~20 ms of 44.1 kHz stereo s16le).
 const SOUND_CHUNK_BYTES: u64 = 3528
 
-/// How long one picture may take to send before a newer one replaces the rest of it. Finishing it
+/// How long one frame may take to send before a newer one replaces the rest of it. Finishing it
 /// keeps moving content in one piece; giving up keeps a slow link from showing the past.
-const MAX_PICTURE_MS: u64 = 16
+const MAX_FRAME_MS: u64 = 16
 
 /// Most areas to remember one by one.
 const MAX_LATER: u64 = 256
 
-/// Notes `area` for the next picture.
+/// Notes `area` for the next frame.
 priv fn remember(mut later: Vec<rdp.codec.Rect>, area: rdp.codec.Rect) {
     if later.len() < MAX_LATER { later.push(area) } else { later[MAX_LATER - 1] = later[MAX_LATER - 1].union(area) }
 }
 
-/// Carries what was copied from either side to the other. The client's picture follows when a program
+/// Carries what was copied from either side to the other. The client's image follows when a program
 /// here wants to paste it, and what is in its files when one reads them from the folder that `mount` shows.
 priv fn exchange(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, mut mount: rdp.mount.Mount) needs { std.sys.Stdio, rdp.seat.Sys, rdp.mount.Sys, std.os.Libc } fails { rdp.seat.Error } {
     while peer.take_clipboard() is .Some(news) {
@@ -177,7 +177,7 @@ priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Op
         }
         microphone.listen(mut peer)?
         if sound_listener is .Some(sl) {
-            // Drain at most two chunks per turn so neither sound nor a large picture starves the other.
+            // Drain at most two chunks per turn so neither sound nor a large image starves the other.
             for _ in 0..2 {
                 if peer.is_full() { break }
                 let (got, closed) = sl.read(mut pcm_buf)
@@ -228,7 +228,7 @@ priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Op
         if screen.take_pointer() is .Some(shape) { peer.point(shape)? }
         for area in areas { remember(mut later, area) }
         let rest = peer.rest()
-        if peer.is_drawing() && !peer.is_full() && begun.elapsed_ms() < MAX_PICTURE_MS {
+        if peer.is_drawing() && !peer.is_full() && begun.elapsed_ms() < MAX_FRAME_MS {
             totals.bytes += peer.draw(image)?
             continue
         }
@@ -256,7 +256,7 @@ priv fn share_loop(mut peer: rdp.server.Peer, mut screen: rdp.seat.Seat, own: Op
     }
 }
 
-/// Shows a moving test picture until the client leaves.
+/// Shows a moving test pattern until the client leaves.
 pub fn show_demo(mut peer: rdp.server.Peer, mut totals: Totals) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { rdp.link.Error, rdp.Error } {
     let size = peer.session.desktop
     let demo = Demo.new(size)

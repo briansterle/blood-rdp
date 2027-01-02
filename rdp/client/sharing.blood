@@ -1,5 +1,5 @@
 /// Shared folders over a session. Requests wait here until the caller has time for them, and answers
-/// leave in pieces, so neither holds up input or pictures.
+/// leave in pieces, so neither holds up input or frames.
 namespace rdp.client
 
 /// Most requests that wait, and most bytes in them.

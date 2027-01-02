@@ -5,7 +5,7 @@ test "video is small on a slow network, and not on a large desktop" {
     assert should_be_small(usual, .Some(12_000), false)
     assert !should_be_small(usual, .None, true)
     assert !should_be_small(large, .Some(12_000), true)
-    // In between it stays as it is, as each change costs a large picture.
+    // In between it stays as it is, as each change costs a large frame.
     assert !should_be_small(usual, .Some(64_000), false) && should_be_small(usual, .Some(64_000), true)
 }
 

@@ -93,7 +93,7 @@ test "the same text can be copied again after the peer copied something else" {
     to_server.clear()
     client.set_local(.Text("again"), mut to_server)
     assert to_server.len() == 0
-    // A format list without text: the peer copied a picture, say.
+    // A format list without text: the peer copied an image, say.
     assert client.receive(b"\x02\x00\x00\x00\x00\x00\x00\x00", false, mut to_server)? == .None
     to_server.clear()
     client.set_local(.Text("again"), mut to_server)
@@ -205,8 +205,8 @@ priv fn painting(width: u32, height: u32, clear: bool) -> Vec<u8> {
 }
 
 priv fn pixels_of(png: [u8]) -> Option<Vec<u8>> {
-    let picture: Option<image.Image> = try image.decode(png, image.Caps {})
-    .Some(picture?.pixels)
+    let decoded: Option<image.Image> = try image.decode(png, image.Caps {})
+    .Some(decoded?.pixels)
 }
 
 /// A message with this type, flags and content.
@@ -219,21 +219,21 @@ priv fn message(kind: u16, flags: u16, body: [u8]) -> Vec<u8> {
     out
 }
 
-test "a picture moves only when it is fetched" {
+test "an image moves only when it is fetched" {
     let (client, server) = connected()?
     let png = painting(13, 7, false)
     let (to_client, to_server) = (Vec<Vec<u8>>.new(), Vec<Vec<u8>>.new())
-    client.set_local(.Picture(png.clone()), mut to_server)
+    client.set_local(.Image(png.clone()), mut to_server)
     let (_, offered) = exchange(mut client, mut server, mut to_server, mut to_client)?
     assert offered == .Some(.Offered)
 
     assert server.fetch(mut to_client) == .None
-    assert server.limit() > MAX_CLIPBOARD_PICTURE
+    assert server.limit() > MAX_CLIPBOARD_IMAGE
     let (_, arrived) = exchange(mut client, mut server, mut to_server, mut to_client)?
-    assert arrived == .Some(.Arrived(.Picture(png.clone())))
-    assert server.limit() < MAX_CLIPBOARD_PICTURE
+    assert arrived == .Some(.Arrived(.Image(png.clone())))
+    assert server.limit() < MAX_CLIPBOARD_IMAGE
     // It is not news to the client.
-    server.set_local(.Picture(png), mut to_client)
+    server.set_local(.Image(png), mut to_client)
     assert to_client.is_empty()
 
     // Text replaces it, and then there is none to fetch.
@@ -242,11 +242,11 @@ test "a picture moves only when it is fetched" {
     assert words == copied("words")
 }
 
-test "a picture that is gone is missing" {
+test "an image that is gone is missing" {
     let (client, _) = connected()?
     let out: Vec<Vec<u8>> = []
     assert client.fetch(mut out) == .Some(.Missing)
-    // A bitmap is offered, and then a file without text or a picture of it.
+    // A bitmap is offered, and then a file without text or an image of it.
     assert client.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)? == .Some(.Offered)
     assert client.receive(message(2, 0, [15, 0, 0, 0, 0, 0]), false, mut out)? == .Some(.Missing)
     // One that the peer fails to give can be asked for again.
@@ -278,12 +278,12 @@ test "the small format is chosen by either of its names" {
     assert best_format(list([(49300, "FileGroupDescriptorW")]), Skills { long_names: true })? == .Nothing
 }
 
-test "a picture survives the way to a program that only knows bitmaps, and back" {
+test "an image survives the way to a program that only knows bitmaps, and back" {
     for (width, height) in [(1u32, 1u32), (2, 3), (5, 4), (64, 33)] {
         let png = painting(width, height, false)
         let (client, _) = connected()?
         let out: Vec<Vec<u8>> = []
-        client.set_local(.Picture(png.clone()), mut out)
+        client.set_local(.Image(png.clone()), mut out)
         out.clear()
         let _ = client.receive(message(4, 0, [8, 0, 0, 0]), false, mut out)?
         let dib = out[0][8..].to_vec()
@@ -292,7 +292,7 @@ test "a picture survives the way to a program that only knows bitmaps, and back"
         let (_, server) = connected()?
         let _ = server.receive(message(2, 0, [8, 0, 0, 0, 0, 0]), false, mut out)?
         let _ = server.fetch(mut out)
-        let Option.Some(ClipboardNews.Arrived(.Picture(back))) = server.receive(message(5, 1, dib), false, mut out)? else {
+        let Option.Some(ClipboardNews.Arrived(.Image(back))) = server.receive(message(5, 1, dib), false, mut out)? else {
             assert false
             return
         }

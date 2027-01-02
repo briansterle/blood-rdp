@@ -5,7 +5,7 @@ namespace rdp.link
 const READ_SIZE: u64 = 256 * 1024
 
 /// How much unsent data the kernel may hold once the link no longer waits. Whatever lies there is
-/// already old when it leaves, so this trades a little CPU for always sending the newest picture.
+/// already old when it leaves, so this trades a little CPU for always sending the newest frame.
 const MAX_UNSENT: i32 = 16 * 1024
 
 pub linear struct Wire {

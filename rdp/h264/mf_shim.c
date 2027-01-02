@@ -122,7 +122,7 @@ struct rh_mf_decoder {
     IMFTransform *transform;
     LONGLONG time;
     UINT32 stride, rows;       /* of the luma plane */
-    IMFSample *shown;          /* the last picture, whose buffer is locked */
+    IMFSample *shown;          /* the last frame, whose buffer is locked */
     IMFMediaBuffer *buffer;
 };
 
@@ -133,7 +133,7 @@ static void let_go(rh_mf_decoder *d) {
     d->shown = NULL;
 }
 
-/* Asks for pictures in three planes and learns how large they are. */
+/* Asks for frames in three planes and learns how large they are. */
 static bool choose_output(rh_mf_decoder *d) {
     IMFMediaType *type = NULL;
     for (DWORD i = 0; SUCCEEDED(IMFTransform_GetOutputAvailableType(d->transform, 0, i, &type)); i++) {
@@ -176,8 +176,8 @@ void rh_mf_decoder_close(rh_mf_decoder *d) {
     free(d);
 }
 
-/* Keeps the newest picture that is ready. Returns 1 if there was one, 0 if not, -1 if the stream is broken. */
-static int32_t take_pictures(rh_mf_decoder *d) {
+/* Keeps the newest frame that is ready. Returns 1 if there was one, 0 if not, -1 if the stream is broken. */
+static int32_t take_frames(rh_mf_decoder *d) {
     int32_t found = 0;
     for (;;) {
         IMFSample *sample;
@@ -194,16 +194,16 @@ static int32_t take_pictures(rh_mf_decoder *d) {
     }
 }
 
-int32_t rh_mf_decode(rh_mf_decoder *d, const uint8_t *data, size_t size, rh_picture *picture) {
+int32_t rh_mf_decode(rh_mf_decoder *d, const uint8_t *data, size_t size, rh_frame *frame) {
     if (size == 0 || size > INT32_MAX) return -1;
     let_go(d);
     IMFSample *sample = sample_of(data, (DWORD)size, d->time);
     if (!sample) return -1;
     d->time += TICKS / FRAMES_PER_SECOND;
     HRESULT hr = IMFTransform_ProcessInput(d->transform, 0, sample, 0);
-    if (hr == MF_E_NOTACCEPTING && take_pictures(d) >= 0) hr = IMFTransform_ProcessInput(d->transform, 0, sample, 0);
+    if (hr == MF_E_NOTACCEPTING && take_frames(d) >= 0) hr = IMFTransform_ProcessInput(d->transform, 0, sample, 0);
     IMFSample_Release(sample);
-    if (FAILED(hr) || take_pictures(d) < 0) return -1;
+    if (FAILED(hr) || take_frames(d) < 0) return -1;
     if (!d->shown) return 0;
     BYTE *bytes = NULL;
     DWORD length = 0;
@@ -215,7 +215,7 @@ int32_t rh_mf_decode(rh_mf_decoder *d, const uint8_t *data, size_t size, rh_pict
     }
     size_t luma = (size_t)d->stride * d->rows, half = d->stride / 2, chroma = half * (d->rows / 2);
     if (length < luma + 2 * chroma) return -1;
-    *picture = (rh_picture){{bytes, bytes + luma, bytes + luma + chroma}, d->stride, (uint32_t)half, d->stride, d->rows};
+    *frame = (rh_frame){{bytes, bytes + luma, bytes + luma + chroma}, d->stride, (uint32_t)half, d->stride, d->rows};
     return 1;
 }
 
@@ -223,7 +223,7 @@ struct rh_mf_encoder {
     IMFTransform *transform;
     ICodecAPI *settings;
     LONGLONG time;
-    size_t picture_bytes;
+    size_t frame_bytes;
     uint8_t *coded;
     size_t used, room;
 };
@@ -261,7 +261,7 @@ static bool set_types(rh_mf_encoder *e, uint32_t width, uint32_t height) {
 rh_mf_encoder *rh_mf_encoder_open(uint32_t width, uint32_t height, uint32_t quantizer, uint32_t threads) {
     rh_mf_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
-    e->picture_bytes = (size_t)width * height * 3 / 2;
+    e->frame_bytes = (size_t)width * height * 3 / 2;
     e->transform = make_transform(&encoder_class);
     bool ok = e->transform && SUCCEEDED(IMFTransform_QueryInterface(e->transform, &codec_api_id, (void **)&e->settings));
     if (ok) {
@@ -321,9 +321,9 @@ static bool take_coded(rh_mf_encoder *e) {
 }
 
 int64_t rh_mf_encode(rh_mf_encoder *e, const uint8_t *planes, size_t count) {
-    if (count < e->picture_bytes) return -1;
+    if (count < e->frame_bytes) return -1;
     e->used = 0;
-    IMFSample *sample = sample_of(planes, (DWORD)e->picture_bytes, e->time);
+    IMFSample *sample = sample_of(planes, (DWORD)e->frame_bytes, e->time);
     if (!sample) return -1;
     e->time += TICKS / FRAMES_PER_SECOND;
     HRESULT hr = IMFTransform_ProcessInput(e->transform, 0, sample, 0);

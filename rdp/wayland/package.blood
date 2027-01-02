@@ -1,7 +1,7 @@
-/// `rdp.wayland`: the desktop that this user has on Wayland: its picture, pointer, input and clipboard.
+/// `rdp.wayland`: the desktop that this user has on Wayland: its screen, pointer, input and clipboard.
 ///
 /// Wayland has no protocol for that which all desktops share. GNOME gives it to us directly, and the others
-/// through the desktop portals, which ask the user first. Both speak D-Bus, and the picture comes over PipeWire.
+/// through the desktop portals, which ask the user first. Both speak D-Bus, and the video comes over PipeWire.
 ///
 /// `keysym` of libxkbcommon runs as trusted native code.
 Package {

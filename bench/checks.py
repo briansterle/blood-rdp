@@ -112,11 +112,11 @@ def check_frames(lab):
     r = stats.frames(session.run(lab, None, None, "video", seconds=5, trials=0, wants=["frames"], show_args=["--freeze-at", 200, "--freeze-ms", 600]))
     yield "scene that stops for 600 ms, longest gap, ms", "600 to 625", f"{r['gap']:.1f}", 595 <= r["gap"] <= 625
     yield "frames seen before they were drawn", "0", str(r["impossible"]), r["impossible"] == 0
-    yield "picture quality without RDP", "exact (99)", f"{min(r['psnr'])}", min(r["psnr"]) == 99
+    yield "image quality without RDP", "exact (99)", f"{min(r['psnr'])}", min(r["psnr"]) == 99
 
 
-def check_picture(lab):
-    """A wrong first picture is not taken for the right one."""
+def check_frame(lab):
+    """A wrong first frame is not taken for the right one."""
     screen = session.Screen(lab, "server", session.free_displays(1)[0])
     screen.ready()
     show = lab.start("show", [session.TOOLS / "show", "--seed", 1], env={"DISPLAY": screen.display})

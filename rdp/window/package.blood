@@ -1,4 +1,4 @@
-/// `rdp.window`: a desktop window that shows a picture and reports input, over SDL 3.
+/// `rdp.window`: a desktop window that shows an image and reports input, over SDL 3.
 ///
 /// `window_shim.c` and SDL run as trusted native code.
 Package {

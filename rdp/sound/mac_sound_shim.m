@@ -148,7 +148,7 @@ static void push(rp_listener *l, const uint8_t *data, size_t n, int close_now) {
     setup.excludesCurrentProcessAudio = YES;
     setup.sampleRate = CAPTURE_RATE;
     setup.channelCount = 2;
-    /* A stream always has pictures, which nobody takes here. */
+    /* A stream always has frames, which nobody takes here. */
     setup.width = 2;
     setup.height = 2;
     setup.minimumFrameInterval = CMTimeMake(1, 1);

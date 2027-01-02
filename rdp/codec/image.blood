@@ -7,7 +7,7 @@ pub enum Error {
     Unsupported,
 }
 
-/// A picture of `0xFFRRGGBB` pixels, top row first, with no padding between rows.
+/// An image of `0xFFRRGGBB` pixels, top row first, with no padding between rows.
 pub struct Image { pub width: u64, pub height: u64, pub pixels: Vec<u32> }
 
 pub const OPAQUE: u32 = 0xFF00_0000

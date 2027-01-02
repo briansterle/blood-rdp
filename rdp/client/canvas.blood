@@ -26,7 +26,7 @@ priv struct Surface {
     steps: Option<rdp.codec.Progressive>
 }
 
-/// A picture of a video stream that is not decoded yet.
+/// A frame of a video stream that is not decoded yet.
 priv struct Film { surface: u16, areas: Vec<rdp.codec.Rect>, stream: Vec<u8> }
 
 /// Most of them to collect, which is as many streams as can be open.
@@ -337,7 +337,7 @@ priv fn Canvas.develop(mut c: Canvas) needs { std.tasks.Tasks, rdp.h264.Sys } fa
     }
 }
 
-/// Returns whether there was a picture, or `.None` if the stream is broken.
+/// Returns whether there was a frame, or `.None` if the stream is broken.
 priv fn Film.draw(f: Film, decoder: rdp.h264.Decoder, mut image: rdp.codec.Image) -> Option<bool> needs { rdp.h264.Sys } {
     let rects: Vec<u32> = []
     for area in f.areas { for side in [area.x, area.y, area.width, area.height] { rects.push(side.to_u32()) } }

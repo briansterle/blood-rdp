@@ -2,7 +2,7 @@
 ///
 /// What moved up or down is found here, and what moved in any other way in `drag_moves`.
 ///
-/// Rows of one tile column are matched by key between the old and the new picture, and the distance
+/// Rows of one tile column are matched by key between the old and the new frame, and the distance
 /// most of them agree on is then checked against the pixels themselves, in every column.
 namespace rdp.codec
 
@@ -18,14 +18,14 @@ const TWICE: u32 = 1 << 31
 /// How many columns are asked for a distance. Some may be empty, or not part of what scrolled.
 const PROBES: u64 = 4
 
-/// The content of `to` is at `(x, y)` in the older picture.
+/// The content of `to` is at `(x, y)` in the older frame.
 @derive(Copy, Eq, Show)
 pub struct Move { pub to: Rect, pub x: u64, pub y: u64 }
 
-/// What moved. If that `is_exact`, each copy gives what the new picture has there.
+/// What moved. If that `is_exact`, each copy gives what the new frame has there.
 struct Found { moves: Vec<Move>, is_exact: bool }
 
-/// Scratch tables, kept between pictures so that looking for moves does not allocate.
+/// Scratch tables, kept between frames so that looking for moves does not allocate.
 struct Matcher {
     /// Keys of the old rows, and a hash table from key to row, counted from 1. In both, 0 stands for none.
     priv keys: Vec<u64>

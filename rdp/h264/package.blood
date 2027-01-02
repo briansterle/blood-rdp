@@ -1,4 +1,4 @@
-/// `rdp.h264`: moving pictures with OpenH264, if the system has it, or else with what Windows has.
+/// `rdp.h264`: video with OpenH264, if the system has it, or else with what Windows has.
 ///
 /// The shims and the libraries run as trusted native code.
 Package {

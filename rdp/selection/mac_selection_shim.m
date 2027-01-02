@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <unistd.h>
 
-enum { TEXT, PICTURE, FILES, KINDS };
+enum { TEXT, IMAGE, FILES, KINDS };
 enum { LOOK_MS = 250, LEEWAY_MS = 100 };
 
 @interface RXClipboard : NSObject
@@ -47,7 +47,7 @@ enum { LOOK_MS = 250, LEEWAY_MS = 100 };
     pthread_mutex_unlock(&lock);
 }
 
-/* Files come before their names, and text before a picture of it, as from a spreadsheet. */
+/* Files come before their names, and text before an image of it, as from a spreadsheet. */
 - (void)fetch {
     NSArray<NSURL *> *files = [board readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
     if (files.count) {
@@ -62,7 +62,7 @@ enum { LOOK_MS = 250, LEEWAY_MS = 100 };
         ready = [board dataForType:NSPasteboardTypePNG];
         NSData *tiff = ready ? nil : [board dataForType:NSPasteboardTypeTIFF];
         if (tiff) ready = [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        ready_kind = PICTURE;
+        ready_kind = IMAGE;
     }
     if (ready.length > limits[ready_kind]) ready = nil;
 }
@@ -75,7 +75,7 @@ enum { LOOK_MS = 250, LEEWAY_MS = 100 };
 
 static RXClipboard *of(void *s) { return (__bridge RXClipboard *)s; }
 
-void *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t picture_limit,
+void *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cookies, uint64_t text_limit, uint64_t image_limit,
               uint64_t files_limit) {
     (void)name; (void)cookie; (void)cookies;
     if (n) return NULL;
@@ -84,7 +84,7 @@ void *rx_open(const uint8_t *name, size_t n, const uint8_t *cookie, size_t cooki
         pthread_mutex_init(&c->lock, NULL);
         c->pipe[0] = c->pipe[1] = -1;
         c->limits[TEXT] = text_limit;
-        c->limits[PICTURE] = picture_limit;
+        c->limits[IMAGE] = image_limit;
         c->limits[FILES] = files_limit;
         c->board = NSPasteboard.generalPasteboard;
         c->known = c->board.changeCount;
@@ -157,7 +157,7 @@ void rx_set(void *s, uint32_t kind, const uint8_t *data, size_t n, const uint8_t
     RXClipboard *c = of(s);
     if (kind >= KINDS || n > c->limits[kind]) return;
     @autoreleasepool {
-        if (kind == PICTURE) {
+        if (kind == IMAGE) {
             NSData *png = [NSData dataWithBytes:data length:n];
             [c own:^{ [c->board setData:png forType:NSPasteboardTypePNG]; }];
             return;
@@ -177,7 +177,7 @@ void rx_set(void *s, uint32_t kind, const uint8_t *data, size_t n, const uint8_t
     }
 }
 
-/* Handing out a picture later takes an application's main loop, which the server has not. So it is wanted now. */
+/* Handing out an image later takes an application's main loop, which the server has not. So it is wanted now. */
 void rx_promise(void *s) { of(s)->wanted = YES; }
 
 int32_t rx_is_wanted(void *s) {

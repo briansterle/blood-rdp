@@ -1,14 +1,14 @@
 /// How to speak with a desktop.
 namespace rdp.wayland
 
-/// Where a session is, and what its picture has to be called for the pointer.
+/// Where a session is, and what its stream has to be called for the pointer.
 @derive(Eq, Show)
 enum Route {
     /// GNOME itself. The pointer counts in pixels on a monitor. On a screen that was made for the session it counts in
     /// units of `scale` pixels.
     Mutter { session: str, stream: str, scale: f64 },
     /// The desktop portals. The pointer counts in the units of the desktop, of which `width` and `height` make the
-    /// whole picture.
+    /// whole stream.
     Portal { session: str, node: u32, width: f64, height: f64 },
 }
 

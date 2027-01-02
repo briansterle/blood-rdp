@@ -7,19 +7,19 @@ const FORMS: [(str, Kind); 7] = [
     ("text/plain;charset=utf-8", .Text),
     ("UTF8_STRING", .Text),
     ("text/plain", .Text),
-    ("image/png", .Picture),
+    ("image/png", .Image),
     ("x-special/gnome-copied-files", .CopiedFiles),
     ("x-special/mate-copied-files", .CopiedFiles),
 ]
 
 /// The last one is a list of files that says whether they are copied or cut. We give it and do not ask for it.
 @derive(Copy, Eq, Show)
-priv enum Kind { Files, Text, Picture, CopiedFiles }
+priv enum Kind { Files, Text, Image, CopiedFiles }
 
 priv fn Kind.limit(k: Kind) -> u64 {
     match k {
         .Text => rdp.MAX_CLIPBOARD_TEXT,
-        .Picture => rdp.MAX_CLIPBOARD_PICTURE,
+        .Image => rdp.MAX_CLIPBOARD_IMAGE,
         .Files | .CopiedFiles => rdp.MAX_URI_LIST,
     }
 }
@@ -44,7 +44,7 @@ priv fn forms_of(kinds: [Kind]) -> Vec<str> {
 
 priv fn clip_of(kind: Kind, move bytes: Vec<u8>) -> rdp.Clip {
     match kind {
-        .Picture => .Picture(bytes),
+        .Image => .Image(bytes),
         .Files | .CopiedFiles => .Files(rdp.paths_of_uris(std.text.from_utf8_lossy(bytes))),
         .Text => .Text(std.text.from_utf8_lossy(bytes)),
     }
@@ -54,7 +54,7 @@ priv fn clip_of(kind: Kind, move bytes: Vec<u8>) -> rdp.Clip {
 fn bytes_of(clip: rdp.Clip, form: str) -> Option<Vec<u8>> {
     match (clip, Kind.of(form)?) {
         (.Text(text), .Text) => .Some(of_text(text)),
-        (.Picture(png), .Picture) => .Some(png.clone()),
+        (.Image(png), .Image) => .Some(png.clone()),
         (.Files(paths), .Files) => .Some(of_text(rdp.uris_of_paths(paths))),
         (.Files(paths), .CopiedFiles) => .Some(of_text(rdp.copied_uris(paths))),
         _ => .None,
@@ -70,7 +70,7 @@ priv fn of_text(text: str) -> Vec<u8> {
 /// What we have for the desktop.
 priv enum Offer {
     Nothing,
-    /// A picture that is not here yet.
+    /// An image that is not here yet.
     Promised,
     Here(rdp.Clip),
 }
@@ -138,12 +138,12 @@ priv fn Board.end_delivery(mut b: Board) needs { rdp.bus.Sys } {
     put(mut b.sink, .None)
 }
 
-/// Offers `clip` to all programs, also to those who wait for a promised picture.
+/// Offers `clip` to all programs, also to those who wait for a promised image.
 fn Board.set(mut b: Board, clip: rdp.Clip, mut line: Line) needs { rdp.bus.Sys } fails { rdp.bus.Error } {
-    let is_promised = b.offer is .Promised && clip is .Picture(_)
+    let is_promised = b.offer is .Promised && clip is .Image(_)
     let kinds: Vec<Kind> = match clip {
         .Text(_) => [.Text],
-        .Picture(_) => [.Picture],
+        .Image(_) => [.Image],
         .Files(_) => [.Files, .CopiedFiles],
     }
     b.offer = .Here(clip.clone())
@@ -151,10 +151,10 @@ fn Board.set(mut b: Board, clip: rdp.Clip, mut line: Line) needs { rdp.bus.Sys }
     b.deliver(mut line)?
 }
 
-/// Offers a picture that is not here yet.
+/// Offers an image that is not here yet.
 fn Board.promise(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
     b.offer = .Promised
-    b.claim([.Picture], mut line)
+    b.claim([.Image], mut line)
 }
 
 priv fn Board.claim(mut b: Board, kinds: [Kind], mut line: Line) needs { rdp.bus.Sys } {
@@ -171,21 +171,21 @@ priv fn Board.claim(mut b: Board, kinds: [Kind], mut line: Line) needs { rdp.bus
 fn Board.offer_again(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
     match b.offer {
         .Nothing => {}
-        .Promised => b.claim([.Picture], mut line),
+        .Promised => b.claim([.Image], mut line),
         .Here(.Text(_)) => b.claim([.Text], mut line),
-        .Here(.Picture(_)) => b.claim([.Picture], mut line),
+        .Here(.Image(_)) => b.claim([.Image], mut line),
         .Here(.Files(_)) => b.claim([.Files, .CopiedFiles], mut line),
     }
 }
 
-/// Tells those who wait that the promised picture does not come.
+/// Tells those who wait that the promised image does not come.
 fn Board.refuse(mut b: Board, mut line: Line) needs { rdp.bus.Sys } {
     if b.offer is .Promised { b.offer = .Nothing }
     for (_, serial) in b.waiting { line.ask("SelectionWriteDone", [.U32(serial), .Bool(false)]) }
     b.waiting.clear()
 }
 
-/// Whether somebody began to wait for the promised picture since the last call.
+/// Whether somebody began to wait for the promised image since the last call.
 fn Board.take_wanted(mut b: Board) -> bool { std.mem.replace(mut b.is_wanted, false) }
 
 fn Board.take_clip(mut b: Board) -> Option<rdp.Clip> { std.mem.replace(mut b.clip, .None) }

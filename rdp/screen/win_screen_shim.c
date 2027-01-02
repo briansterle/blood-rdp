@@ -441,7 +441,7 @@ static void capture_desktop(rs_capture *s, IDXGIResource *res, const DXGI_OUTDUP
         s->has_frame = s->pixels != NULL;
         tell_all(s);
         LeaveCriticalSection(&s->lock);
-        /* A frame that only brings the pointer may come first, with nothing in the picture yet. */
+        /* A frame that only brings the pointer may come first, with no image yet. */
         s->whole = info->LastPresentTime.QuadPart == 0 || !s->has_frame;
     }
     ID3D11Texture2D_Release(frame);
