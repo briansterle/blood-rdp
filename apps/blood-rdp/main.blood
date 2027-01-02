@@ -224,7 +224,7 @@ priv fn remember(folder: str, server: str, known: Option<str>, fingerprint: str)
 /// Nobody types into a screenshot.
 const US_KEYBOARD: u32 = 0x409
 
-priv fn screenshot(args: Plan, path: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
+priv fn screenshot(args: Plan, path: str) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, rdp.tls.Sys, rdp.h264.Sys, rdp.link.Sys } fails { Stop, rdp.link.Error, rdp.Error, rdp.nla.Error, rdp.codec.Error } {
     let client = connect(args, surroundings(args, US_KEYBOARD)?, args.size, [], args.limit_ms, .None)?
     defer client.close()
     let drawing = std.time.Timer.start()
@@ -676,7 +676,7 @@ priv fn talk(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.W
     }
 }
 
-priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted, win_state: std.sync.Atomic<u64>, win_waker: Option<std.sys.Waker>) needs { std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
+priv fn talk_loop(args: Plan, mut client: rdp.client.Client, mut window: rdp.window.Window, mut folders: rdp.drive.Folders, mut printers: rdp.printer.Printers, mut known_printers: Option<Vec<rdp.PrinterInfo>>, names: [str], audio: Option<rdp.window.Audio>, mic: Option<rdp.window.Mic>, mut wanted: Wanted, win_state: std.sync.Atomic<u64>, win_waker: Option<std.sys.Waker>) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, rdp.tls.Sys, rdp.h264.Sys, rdp.window.Sys, rdp.window.AudioSys, rdp.window.MicSys, rdp.drive.Sys, rdp.printer.Sys, rdp.link.Sys, std.os.Libc, std.sys.Stdio, rdp.mount.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error, rdp.window.Error } {
     client.share(names)
     if printers.is_enabled() {
         client.enable_printers()

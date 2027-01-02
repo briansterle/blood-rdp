@@ -350,7 +350,7 @@ priv fn Pipeline.make_surfaces(mut p: Pipeline) {
 priv fn strip_surface(i: u64) -> u16 { SURFACE + 1 + i.to_u16() }
 
 /// Draws the `tiles` of strip `i` from its video.
-fn Pipeline.draw_video(mut p: Pipeline, i: u64, tiles: [rdp.codec.Rect], data: [u8], mut tx: Vec<u8>) {
+fn Pipeline.draw_video(mut p: Pipeline, i: u64, data: [u8], mut tx: Vec<u8>) {
     let band = bands(p.size)[i]
     let area = rdp.codec.Rect { x: 0, y: 0, width: p.size.width.to_u64(), height: band.height }
     if p.strips == 0 {
@@ -359,6 +359,13 @@ fn Pipeline.draw_video(mut p: Pipeline, i: u64, tiles: [rdp.codec.Rect], data: [
     }
     p.enter()
     p.push(.Draw { surface: strip_surface(i), codec: .H264, area, data })
+    if p.commands.len() >= PIECE { p.wrap(mut tx) }
+}
+
+/// Shows `tiles` of strip `i`. All strips should be drawn before that, as a client can then decode them side by side.
+fn Pipeline.show_video(mut p: Pipeline, i: u64, tiles: [rdp.codec.Rect], mut tx: Vec<u8>) {
+    if p.strips == 0 { return }
+    let band = bands(p.size)[i]
     let point = std.mem.take(mut p.point)
     for part in joined(tiles) {
         point.clear()

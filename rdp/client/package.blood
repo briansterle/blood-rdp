@@ -2,6 +2,7 @@
 Package {
     name: "rdp.client"
     caps: [.Net, .Random]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "rdp" },
         Dep { name: "rdp.codec" },

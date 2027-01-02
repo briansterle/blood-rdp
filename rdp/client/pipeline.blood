@@ -82,7 +82,7 @@ fn Pipeline.carries(p: Pipeline, channel: rdp.ChannelId) -> bool { p.via == .Som
 
 /// Takes what the server sent on the static channel, and draws what it says on `screen`.
 /// Messages about sound and about the microphone are appended to `sound_out` and `mic_out`.
-fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Vec<u8>, mut sound_out: Vec<Vec<u8>>, mut mic_out: Vec<Vec<u8>>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+fn Pipeline.receive(mut p: Pipeline, chunk: [u8], mut screen: Screen, mut tx: Vec<u8>, mut sound_out: Vec<Vec<u8>>, mut mic_out: Vec<Vec<u8>>) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     let .Some(message) = p.chunks.take(chunk)? else { return }
     match rdp.DynamicRequest.decode(message)? {
         .Capabilities { version } => {
@@ -266,7 +266,7 @@ priv fn Pipeline.report(p: Pipeline, report: rdp.graphics.Report, mut tx: Vec<u8
 }
 
 /// Draws the message that came in parts, if it is whole.
-priv fn Pipeline.finish_parts(mut p: Pipeline, mut screen: Screen, mut tx: Vec<u8>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+priv fn Pipeline.finish_parts(mut p: Pipeline, mut screen: Screen, mut tx: Vec<u8>) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     if p.parts.len() < p.expected { return }
     let whole = std.mem.take(mut p.parts)
     p.expected = 0
@@ -274,7 +274,7 @@ priv fn Pipeline.finish_parts(mut p: Pipeline, mut screen: Screen, mut tx: Vec<u
     p.parts = whole // to use its memory again
 }
 
-priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx: Vec<u8>) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+priv fn Pipeline.draw(mut p: Pipeline, wrapped: [u8], mut screen: Screen, mut tx: Vec<u8>) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     let commands = std.mem.take(mut p.commands)
     commands.clear()
     p.bulk.unwrap(wrapped, mut commands)?

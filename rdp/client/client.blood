@@ -187,13 +187,13 @@ pub fn Client.send(mut c: Client, events: [rdp.Input]) needs { std.sys.Net, rdp.
 pub fn Client.fd(c: Client) -> std.os.BorrowedFd { c.link.fd() }
 
 /// Waits for the server, then handles everything that has arrived. Fails `Closed` at the end.
-pub fn Client.pump(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump(mut c: Client) needs { std.tasks.Tasks, std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     c.link.fill()?
     c.process()?
 }
 
 /// Handles every whole PDU received, then sends the replies.
-priv fn Client.process(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.process(mut c: Client) needs { std.tasks.Tasks, std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let rx = std.mem.take(mut c.link.rx)
     let at: u64 = 0
     while true {
@@ -371,7 +371,7 @@ pub fn Client.request(mut c: Client, monitors: [rdp.MonitorLayout]) -> bool need
     true
 }
 
-priv fn Client.slow(mut c: Client, pdu: [u8]) needs { rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+priv fn Client.slow(mut c: Client, pdu: [u8]) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let body = rdp.data_payload(pdu)?
     match rdp.Mcs.decode(body)? {
         .Disconnect => {
@@ -428,7 +428,7 @@ priv fn Client.restart(mut c: Client, share: u32, peer: rdp.Capabilities) {
 }
 
 /// Like `pump`, but gives up after `limit`. Returns whether anything arrived.
-pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     if !c.link.take_buffered()? {
         if !c.link.wait(limit)? { return false }
         c.link.fill()?
@@ -438,13 +438,13 @@ pub fn Client.pump_for(mut c: Client, limit: std.time.Duration) -> bool needs { 
 }
 
 /// Handles what has arrived on a socket known to be readable, without waiting for more.
-pub fn Client.pump_ready(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.pump_ready(mut c: Client) needs { std.tasks.Tasks, std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     let _ = c.link.receive()?
     c.drain()?
 }
 
 /// Handles what is already in memory, such as pictures that came with the end of the handshake.
-pub fn Client.drain(mut c: Client) needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
+pub fn Client.drain(mut c: Client) needs { std.tasks.Tasks, std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } fails { rdp.link.Error, rdp.Error, rdp.codec.Error } {
     // A batch may end with the server's goodbye: handle what came before it first.
     let ended = false
     while !ended && (c.link.take_buffered() catch {
@@ -463,7 +463,7 @@ pub fn Client.take_redirection(mut c: Client) -> Option<rdp.Redirection> { std.m
 
 /// Whether the server ended the session on purpose, asked once the connection has failed. What the
 /// server said last may still lie unread.
-pub fn Client.was_dismissed(mut c: Client) -> bool needs { std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } {
+pub fn Client.was_dismissed(mut c: Client) -> bool needs { std.tasks.Tasks, std.sys.Net, rdp.tls.Sys, rdp.h264.Sys, std.sys.Clock, rdp.link.Sys } {
     let _rest: Option<()> = try c.pump_ready()
     c.dismissed || c.reason != 0
 }

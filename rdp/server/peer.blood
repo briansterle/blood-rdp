@@ -625,7 +625,12 @@ priv fn Peer.draw_moving(mut p: Peer, image: rdp.codec.Image, now: u64) needs { 
         for i in 0..p.strips.len() {
             let .Some(drawn) = p.strips.take(i) else { continue }
             size += drawn.coded.len()
-            p.pipeline.draw_video(i, drawn.tiles, drawn.coded, mut p.link.tx)
+            p.pipeline.draw_video(i, drawn.coded, mut p.link.tx)
+            p.strips.put_back(i, drawn)
+        }
+        for i in 0..p.strips.len() {
+            let .Some(drawn) = p.strips.take(i) else { continue }
+            p.pipeline.show_video(i, drawn.tiles, mut p.link.tx)
             p.strips.put_back(i, drawn)
         }
         p.quantizer = next_quantizer(p.quantizer, size, budget)

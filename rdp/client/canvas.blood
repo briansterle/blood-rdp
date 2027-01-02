@@ -26,6 +26,12 @@ priv struct Surface {
     steps: Option<rdp.codec.Progressive>
 }
 
+/// A picture of a video stream that is not decoded yet.
+priv struct Film { surface: u16, areas: Vec<rdp.codec.Rect>, stream: Vec<u8> }
+
+/// Most of them to collect, which is as many streams as can be open.
+const MOST_FILMS: u64 = 16
+
 linear struct Canvas {
     priv surfaces: Vec<Surface>
     priv kept: Vec<Option<rdp.codec.Image>>
@@ -36,8 +42,9 @@ linear struct Canvas {
     priv tile: rdp.codec.Image
     priv copy_buf: rdp.codec.Image
     priv copy_line: Vec<u32>
-    priv video_rects: Vec<u32>
     priv video: Option<rdp.h264.Decoder>
+    /// At most one for each surface. They are decoded side by side once anything needs one of them.
+    priv films: Vec<Film>
 }
 
 /// An empty canvas. Without a usable H.264 library it does everything else.
@@ -56,8 +63,8 @@ fn Canvas.open() -> Canvas needs { rdp.h264.Sys } {
         tile: rdp.codec.Image.new(0, 0)
         copy_buf: rdp.codec.Image.new(0, 0)
         copy_line: []
-        video_rects: []
         video
+        films: []
     }
 }
 
@@ -123,7 +130,8 @@ priv fn Canvas.backed_id(c: Canvas) -> Option<u16> {
 }
 
 /// Carries out `command`. What it draws reaches `screen` when the frame ends.
-fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+    if c.needs_film(command) { c.develop()? }
     match command {
         .Reset { width, height } => {
             if !valid_surface_size(width, height) { fail rdp.codec.Error.Malformed }
@@ -187,10 +195,21 @@ fn Canvas.obey(mut c: Canvas, command: rdp.graphics.Command, mut screen: Screen)
                 c.copy_line = line
                 c.changed(i, painted)
             } else {
-                let buf = std.mem.replace(mut c.copy_buf, rdp.codec.Image.new(0, 0))
-                c.surfaces[c.find(from)?].image.cut_into(area, mut buf)
-                c.stamp(c.find(to)?, buf, rdp.graphics.read_points(points)?)
-                c.copy_buf = buf
+                let (f, t) = (c.find(from)?, c.find(to)?)
+                let places = rdp.graphics.read_points(points)?
+                if f == t {
+                    let buf = std.mem.replace(mut c.copy_buf, rdp.codec.Image.new(0, 0))
+                    c.surfaces[f].image.cut_into(area, mut buf)
+                    c.stamp(t, buf, places)
+                    c.copy_buf = buf
+                } else {
+                    let source = std.mem.replace(mut c.surfaces[f].image, rdp.codec.Image.new(0, 0))
+                    for (x, y) in places {
+                        let painted = c.surfaces[t].image.blit_from(x, y, source, area)
+                        c.changed(t, painted)
+                    }
+                    c.surfaces[f].image = source
+                }
             }
         }
         .Keep { surface, slot, area } => {
@@ -244,11 +263,14 @@ priv fn Canvas.stamp(mut c: Canvas, i: u64, source: rdp.codec.Image, points: Vec
     }
 }
 
-priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.codec.Rect, data: [u8]) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
+priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.codec.Rect, data: [u8]) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
     if area.is_empty() { return }
     match codec {
         .H264 => {
-            c.draw_video(i, data)?
+            let (areas, stream) = rdp.graphics.read_h264_areas(data)?
+            if c.video is .None { fail rdp.codec.Error.Unsupported }
+            if c.films.len() == MOST_FILMS { c.develop()? }
+            c.films.push(Film { surface: c.surfaces[i].id, areas: [c.surfaces[i].image.clip(area) for area in areas], stream: stream.to_vec() })
             return
         }
         .Planar => c.planar.decode(data, area.width, area.height, .TopDown, mut c.tile)?,
@@ -276,23 +298,52 @@ priv fn Canvas.draw(mut c: Canvas, i: u64, codec: rdp.graphics.Codec, area: rdp.
     c.changed(i, painted)
 }
 
-priv fn Canvas.draw_video(mut c: Canvas, i: u64, data: [u8]) needs { rdp.h264.Sys } fails { rdp.Error, rdp.codec.Error } {
-    let (areas, stream) = rdp.graphics.read_h264_areas(data)?
-    let id = c.surfaces[i].id.to_u32()
-    let .Some(decoder) = c.video else { fail rdp.codec.Error.Unsupported }
-    c.video_rects.clear()
-    for area in areas {
-        let r = c.surfaces[i].image.clip(area)
-        c.video_rects.push(r.x.to_u32())
-        c.video_rects.push(r.y.to_u32())
-        c.video_rects.push(r.width.to_u32())
-        c.video_rects.push(r.height.to_u32())
+/// Whether `command` has to do with a surface that a film is still to be drawn on.
+priv fn Canvas.needs_film(c: Canvas, command: rdp.graphics.Command) -> bool {
+    if c.films.is_empty() { return false }
+    match command {
+        .Draw { surface, .. } | .Fill { surface, .. } | .Keep { surface, .. } | .Recall { surface, .. } | .Refine { surface, .. } => c.has_film(surface),
+        .Copy { from, to, .. } => c.has_film(from) || c.has_film(to),
+        .Drop { .. } | .EndRefine { .. } | .Confirm(_) | .Start { .. } | .DeclineCache | .Other => false,
+        _ => true,
     }
-    let complete = decoder.decode_show(id, stream, mut c.surfaces[i].image, c.video_rects) catch { _ => fail rdp.codec.Error.Malformed }
-    if !complete { return }
-    for area in areas {
-        let r = c.surfaces[i].image.clip(area)
-        c.changed(i, r)
+}
+
+priv fn Canvas.has_film(c: Canvas, surface: u16) -> bool { c.films.any { film => film.surface == surface } }
+
+/// Decodes all films, and draws them on their surfaces.
+priv fn Canvas.develop(mut c: Canvas) needs { std.tasks.Tasks, rdp.h264.Sys } fails { rdp.codec.Error } {
+    let films = std.mem.take(mut c.films)
+    let .Some(decoder) = c.video else { fail .Unsupported }
+    // Streams begin one after another, and the system's decoders stay on this thread.
+    let is_apart = true
+    for film in films { if !(decoder.prepare(film.surface.to_u32()) catch { _ => fail .Malformed }) { is_apart = false } }
+    let places: Vec<u64> = []
+    for film in films { places.push(c.find(film.surface)?) }
+    let images: Vec<std.sync.Mutex<rdp.codec.Image>> = Vec.new_linear()
+    for at in places { images.push_linear(std.sync.Mutex.new(std.mem.replace(mut c.surfaces[at].image, rdp.codec.Image.new(0, 0)))) }
+    let order = [i for i in 0..films.len()]
+    let drawn = if is_apart && order.len() > 1 {
+        std.tasks.par_map(order) { i => images[i].with { mut image => films[i].draw(decoder, mut image) } }
+    } else {
+        [images[i].with { mut image => films[i].draw(decoder, mut image) } for i in order]
+    }
+    let back: Vec<rdp.codec.Image> = []
+    images.drain_with { move one => back.push(std.sync.Mutex.into_inner(move one)) }
+    for i in order { c.surfaces[places[i]].image = std.mem.replace(mut back[i], rdp.codec.Image.new(0, 0)) }
+    for i in order {
+        let .Some(is_whole) = drawn[i] else { fail .Malformed }
+        if is_whole { for area in films[i].areas { c.changed(places[i], area) } }
+    }
+}
+
+/// Returns whether there was a picture, or `.None` if the stream is broken.
+priv fn Film.draw(f: Film, decoder: rdp.h264.Decoder, mut image: rdp.codec.Image) -> Option<bool> needs { rdp.h264.Sys } {
+    let rects: Vec<u32> = []
+    for area in f.areas { for side in [area.x, area.y, area.width, area.height] { rects.push(side.to_u32()) } }
+    match try decoder.decode_show(f.surface.to_u32(), f.stream, mut image, rects) {
+        .Ok(is_whole) => .Some(is_whole),
+        .Err(_) => .None,
     }
 }
 

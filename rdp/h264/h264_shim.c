@@ -233,6 +233,13 @@ static int find_stream(rh_decoders *d, uint32_t id) {
     return -1;
 }
 
+/* Begins stream `id` if it is new. Returns 1 if it can then be decoded at the same time as others, 0 if not, or -1 if
+ * there is no room for it. */
+int32_t rh_prepare(rh_decoders *d, uint32_t id) {
+    int at = find_stream(d, id);
+    return at < 0 ? -1 : d->stream[at].decoder != NULL;
+}
+
 /* Returns 1 and the next picture of stream `id`, which stays until the next call, 0 if the stream needs more
  * data first, or -1 if it is broken. */
 static int32_t next_picture(rh_decoders *d, uint32_t id, const uint8_t *data, size_t size, rh_picture *picture) {

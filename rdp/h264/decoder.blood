@@ -13,6 +13,15 @@ pub fn Decoder.close(move d: Decoder) needs { Sys } {
     Sys.close_decoders(handle)
 }
 
+/// Begins `stream` if it is new. Returns whether several streams can be decoded at the same time from then on.
+pub fn Decoder.prepare(d: Decoder, stream: u32) -> bool needs { Sys } fails { Error } {
+    match Sys.prepare(d.handle, stream) {
+        1 => true,
+        0 => false,
+        _ => fail .Failed,
+    }
+}
+
 /// Ends a stream. Its number can be used for a new one.
 pub fn Decoder.forget(d: Decoder, stream: u32) needs { Sys } { Sys.forget(d.handle, stream) }
 

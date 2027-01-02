@@ -10,7 +10,7 @@ priv fn chunk(message: [u8]) -> Vec<u8> {
 }
 
 test "frames are counted, as a server may leave out numbers" {
-    provide { rdp.h264.Sys } {
+    provide { rdp.h264.Sys, std.tasks.PoolTasks } {
         let via = rdp.ChannelId { raw: 1004 }
         let p = Pipeline.open(rdp.Session {
             sender: rdp.Sender { side: .Client, user: rdp.UserId(1007), channel: rdp.ChannelId { raw: 1003 } }

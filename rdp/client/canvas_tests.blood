@@ -8,3 +8,45 @@ test "oversized reset and surface commands are rejected before allocating" {
     assert valid_surface_size(7680, 4320)
     assert valid_surface_size(15_360, 2160)
 }
+
+/// A stream's first picture, all of it in `color`, for a surface of 64 by 64. `.None` where there is no encoder.
+priv fn film(color: u32) -> Option<Vec<u8>> needs { rdp.h264.Sys } {
+    let whole = rdp.codec.Rect { x: 0, y: 0, width: 64, height: 64 }
+    let planes = rdp.h264.Planes.new(64, 64)
+    planes.draw(rdp.codec.Image { width: 64, height: 64, pixels: Vec.filled(64 * 64, rdp.codec.OPAQUE | color) }, whole)
+    let encoder = rdp.h264.Encoder.open(planes, 12, 1, false) catch { _ => return .None }
+    defer encoder.close()
+    let out: Vec<u8> = []
+    rdp.graphics.push_h264_areas(mut out, [whole], 12)
+    encoder.encode(planes, mut out) catch { _ => return .None }
+    .Some(out)
+}
+
+test "films for several surfaces are all shown, also if they are copied from before the frame ends" {
+    provide { rdp.h264.Sys, std.tasks.PoolTasks } {
+        let .Some(dark) = film(0x20_4060) else { return }
+        let .Some(light) = film(0xE0_C0A0) else { return }
+        let c = Canvas.open()
+        defer c.close()
+        let screen = Screen.new(rdp.Desktop { width: 64, height: 128 })
+        let whole = rdp.codec.Rect { x: 0, y: 0, width: 64, height: 64 }
+        c.obey(.CreateSurface { surface: 0, width: 64, height: 128 }, mut screen)?
+        c.obey(.ShowSurface { surface: 0, x: 0, y: 0 }, mut screen)?
+        for id in [1u16, 2] { c.obey(.CreateSurface { surface: id, width: 64, height: 64 }, mut screen)? }
+        c.obey(.Draw { surface: 1, codec: .H264, area: whole, data: dark }, mut screen)?
+        c.obey(.Draw { surface: 2, codec: .H264, area: whole, data: light }, mut screen)?
+        c.obey(.Copy { from: 1, to: 0, area: whole, points: [0, 0, 0, 0] }, mut screen)?
+        c.obey(.Copy { from: 2, to: 0, area: whole, points: [0, 0, 64, 0] }, mut screen)?
+        c.obey(.End { frame: 1 }, mut screen)?
+        c.detach(mut screen)
+        assert is_near(screen.image.pixels[32 * 64 + 32], 0x20_4060) && is_near(screen.image.pixels[96 * 64 + 32], 0xE0_C0A0)
+    }
+}
+
+priv fn is_near(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8, 16] {
+        let (x, y) = ((a >> shift & 255).to_i32(), (b >> shift & 255).to_i32())
+        if x - y > 4 || y - x > 4 { return false }
+    }
+    true
+}

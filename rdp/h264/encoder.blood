@@ -13,6 +13,7 @@ pub shareable extern service Sys {
     priv fn open_decoders() -> Option<Handle> = "rh_decoders_open"
     priv fn close_decoders(d: Handle) = "rh_decoders_close"
     priv fn forget(d: Handle, stream: u32) = "rh_forget"
+    priv fn prepare(d: Handle, stream: u32) -> i32 = "rh_prepare"
     priv fn decode(d: Handle, stream: u32, data: [u8], mut planes: [u8], width: u32, height: u32) -> i32 = "rh_decode"
     priv fn decode_show(d: Handle, stream: u32, data: [u8], mut pixels: [u32], img_w: u32, img_h: u32, rects: [u32]) -> i32 = "rh_decode_show"
     priv fn draw_planes(mut planes: [u8], pw: u32, ph: u32, pixels: [u32], img_w: u32, img_h: u32, ax: u32, ay: u32, aw: u32, ah: u32) = "rh_draw_planes"
